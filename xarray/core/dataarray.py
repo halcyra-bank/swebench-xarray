@@ -2822,7 +2822,10 @@ class DataArray(AbstractArray, DataWithCoords):
           * time     (time) datetime64[ns] 2000-01-03 2000-01-04 2000-01-05 ...
         """
         ds = self._to_temp_dataset().sortby(variables, ascending=ascending)
-        return self._from_temp_dataset(ds)
+        result = self._from_temp_dataset(ds)
+        if keep_attrs:
+            result.attrs = self.attrs
+        return result
 
     def quantile(
         self,
@@ -2875,7 +2878,10 @@ class DataArray(AbstractArray, DataWithCoords):
         ds = self._to_temp_dataset().quantile(
             q, dim=dim, keep_attrs=keep_attrs, interpolation=interpolation
         )
-        return self._from_temp_dataset(ds)
+        result = self._from_temp_dataset(ds)
+        if keep_attrs:
+            result.attrs = self.attrs
+        return result
 
     def rank(
         self, dim: Hashable, pct: bool = False, keep_attrs: bool = None
