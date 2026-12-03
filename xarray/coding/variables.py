@@ -316,6 +316,20 @@ class UnsignedIntegerCoder(VariableCoder):
                     if "_FillValue" in attrs:
                         new_fill = unsigned_dtype.type(attrs["_FillValue"])
                         attrs["_FillValue"] = new_fill
+                elif unsigned == "false":
+                    # Handle the OPeNDAP hack for signed bytes
+                    # Manually convert unsigned bytes to signed bytes
+                    signed_dtype = np.dtype("i%s" % data.dtype.itemsize)
+                    def _convert_signed(x):
+                        x = np.asarray(x, dtype=np.uint8)
+                        signed_x = x.astype(signed_dtype)
+                        signed_x[signed_x >= 128] -= 256
+                        return signed_x
+                    transform = partial(_convert_signed)
+                    data = lazy_elemwise_func(data, transform, signed_dtype)
+                    if "_FillValue" in attrs:
+                        new_fill = signed_dtype.type(attrs["_FillValue"])
+                        attrs["_FillValue"] = new_fill
             else:
                 warnings.warn(
                     "variable %r has _Unsigned attribute but is not "
