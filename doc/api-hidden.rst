@@ -12,38 +12,31 @@
    core.coordinates.DatasetCoordinates.get
    core.coordinates.DatasetCoordinates.items
    core.coordinates.DatasetCoordinates.keys
-   core.coordinates.DatasetCoordinates.values
-   core.coordinates.DatasetCoordinates.dims
-   core.coordinates.DatasetCoordinates.sizes
-   core.coordinates.DatasetCoordinates.dtypes
-   core.coordinates.DatasetCoordinates.variables
-   core.coordinates.DatasetCoordinates.xindexes
-   core.coordinates.DatasetCoordinates.indexes
+   core.coordinates.DatasetCoordinates.merge
    core.coordinates.DatasetCoordinates.to_dataset
    core.coordinates.DatasetCoordinates.to_index
    core.coordinates.DatasetCoordinates.update
-   core.coordinates.DatasetCoordinates.assign
-   core.coordinates.DatasetCoordinates.merge
-   core.coordinates.DatasetCoordinates.copy
-   core.coordinates.DatasetCoordinates.equals
-   core.coordinates.DatasetCoordinates.identical
+   core.coordinates.DatasetCoordinates.values
+   core.coordinates.DatasetCoordinates.dims
+   core.coordinates.DatasetCoordinates.indexes
+   core.coordinates.DatasetCoordinates.variables
 
-   computation.rolling.DatasetCoarsen.boundary
-   computation.rolling.DatasetCoarsen.coord_func
-   computation.rolling.DatasetCoarsen.obj
-   computation.rolling.DatasetCoarsen.side
-   computation.rolling.DatasetCoarsen.trim_excess
-   computation.rolling.DatasetCoarsen.windows
+   core.rolling.DatasetCoarsen.boundary
+   core.rolling.DatasetCoarsen.coord_func
+   core.rolling.DatasetCoarsen.obj
+   core.rolling.DatasetCoarsen.side
+   core.rolling.DatasetCoarsen.trim_excess
+   core.rolling.DatasetCoarsen.windows
 
-   computation.rolling.DatasetRolling.center
-   computation.rolling.DatasetRolling.dim
-   computation.rolling.DatasetRolling.min_periods
-   computation.rolling.DatasetRolling.obj
-   computation.rolling.DatasetRolling.rollings
-   computation.rolling.DatasetRolling.window
+   core.rolling.DatasetRolling.center
+   core.rolling.DatasetRolling.dim
+   core.rolling.DatasetRolling.min_periods
+   core.rolling.DatasetRolling.obj
+   core.rolling.DatasetRolling.rollings
+   core.rolling.DatasetRolling.window
 
-   computation.weighted.DatasetWeighted.obj
-   computation.weighted.DatasetWeighted.weights
+   core.weighted.DatasetWeighted.obj
+   core.weighted.DatasetWeighted.weights
 
    Dataset.load_store
    Dataset.dump_to_store
@@ -54,57 +47,31 @@
    core.coordinates.DataArrayCoordinates.get
    core.coordinates.DataArrayCoordinates.items
    core.coordinates.DataArrayCoordinates.keys
-   core.coordinates.DataArrayCoordinates.values
-   core.coordinates.DataArrayCoordinates.dims
-   core.coordinates.DataArrayCoordinates.sizes
-   core.coordinates.DataArrayCoordinates.dtypes
-   core.coordinates.DataArrayCoordinates.variables
-   core.coordinates.DataArrayCoordinates.xindexes
-   core.coordinates.DataArrayCoordinates.indexes
+   core.coordinates.DataArrayCoordinates.merge
    core.coordinates.DataArrayCoordinates.to_dataset
    core.coordinates.DataArrayCoordinates.to_index
    core.coordinates.DataArrayCoordinates.update
-   core.coordinates.DataArrayCoordinates.assign
-   core.coordinates.DataArrayCoordinates.merge
-   core.coordinates.DataArrayCoordinates.copy
-   core.coordinates.DataArrayCoordinates.equals
-   core.coordinates.DataArrayCoordinates.identical
+   core.coordinates.DataArrayCoordinates.values
+   core.coordinates.DataArrayCoordinates.dims
+   core.coordinates.DataArrayCoordinates.indexes
+   core.coordinates.DataArrayCoordinates.variables
 
-   computation.rolling.DataArrayCoarsen.boundary
-   computation.rolling.DataArrayCoarsen.coord_func
-   computation.rolling.DataArrayCoarsen.obj
-   computation.rolling.DataArrayCoarsen.side
-   computation.rolling.DataArrayCoarsen.trim_excess
-   computation.rolling.DataArrayCoarsen.windows
+   core.rolling.DataArrayCoarsen.boundary
+   core.rolling.DataArrayCoarsen.coord_func
+   core.rolling.DataArrayCoarsen.obj
+   core.rolling.DataArrayCoarsen.side
+   core.rolling.DataArrayCoarsen.trim_excess
+   core.rolling.DataArrayCoarsen.windows
 
-   computation.rolling.DataArrayRolling.center
-   computation.rolling.DataArrayRolling.dim
-   computation.rolling.DataArrayRolling.min_periods
-   computation.rolling.DataArrayRolling.obj
-   computation.rolling.DataArrayRolling.window
-   computation.rolling.DataArrayRolling.window_labels
+   core.rolling.DataArrayRolling.center
+   core.rolling.DataArrayRolling.dim
+   core.rolling.DataArrayRolling.min_periods
+   core.rolling.DataArrayRolling.obj
+   core.rolling.DataArrayRolling.window
+   core.rolling.DataArrayRolling.window_labels
 
-   computation.weighted.DataArrayWeighted.obj
-   computation.weighted.DataArrayWeighted.weights
-
-   core.coordinates.DataTreeCoordinates.get
-   core.coordinates.DataTreeCoordinates.items
-   core.coordinates.DataTreeCoordinates.keys
-   core.coordinates.DataTreeCoordinates.values
-   core.coordinates.DataTreeCoordinates.dims
-   core.coordinates.DataTreeCoordinates.sizes
-   core.coordinates.DataTreeCoordinates.dtypes
-   core.coordinates.DataTreeCoordinates.variables
-   core.coordinates.DataTreeCoordinates.xindexes
-   core.coordinates.DataTreeCoordinates.indexes
-   core.coordinates.DataTreeCoordinates.to_dataset
-   core.coordinates.DataTreeCoordinates.to_index
-   core.coordinates.DataTreeCoordinates.update
-   core.coordinates.DataTreeCoordinates.assign
-   core.coordinates.DataTreeCoordinates.merge
-   core.coordinates.DataTreeCoordinates.copy
-   core.coordinates.DataTreeCoordinates.equals
-   core.coordinates.DataTreeCoordinates.identical
+   core.weighted.DataArrayWeighted.obj
+   core.weighted.DataArrayWeighted.weights
 
    core.accessor_dt.DatetimeAccessor.ceil
    core.accessor_dt.DatetimeAccessor.floor
@@ -114,9 +81,7 @@
    core.accessor_dt.DatetimeAccessor.date
    core.accessor_dt.DatetimeAccessor.day
    core.accessor_dt.DatetimeAccessor.dayofweek
-   core.accessor_dt.DatetimeAccessor.day_of_week
    core.accessor_dt.DatetimeAccessor.dayofyear
-   core.accessor_dt.DatetimeAccessor.day_of_year
    core.accessor_dt.DatetimeAccessor.days_in_month
    core.accessor_dt.DatetimeAccessor.daysinmonth
    core.accessor_dt.DatetimeAccessor.hour
@@ -136,7 +101,10 @@
    core.accessor_dt.DatetimeAccessor.season
    core.accessor_dt.DatetimeAccessor.second
    core.accessor_dt.DatetimeAccessor.time
+   core.accessor_dt.DatetimeAccessor.week
    core.accessor_dt.DatetimeAccessor.weekday
+   core.accessor_dt.DatetimeAccessor.weekday_name
+   core.accessor_dt.DatetimeAccessor.weekofyear
    core.accessor_dt.DatetimeAccessor.year
 
    core.accessor_dt.TimedeltaAccessor.ceil
@@ -228,7 +196,6 @@
    Variable.isnull
    Variable.item
    Variable.load
-   Variable.load_async
    Variable.max
    Variable.mean
    Variable.median
@@ -251,9 +218,11 @@
    Variable.std
    Variable.sum
    Variable.to_base_variable
+   Variable.to_coord
    Variable.to_dict
    Variable.to_index
    Variable.to_index_variable
+   Variable.to_variable
    Variable.transpose
    Variable.unstack
    Variable.var
@@ -265,7 +234,6 @@
    Variable.dims
    Variable.dtype
    Variable.encoding
-   Variable.drop_encoding
    Variable.imag
    Variable.nbytes
    Variable.ndim
@@ -324,9 +292,11 @@
    IndexVariable.std
    IndexVariable.sum
    IndexVariable.to_base_variable
+   IndexVariable.to_coord
    IndexVariable.to_dict
    IndexVariable.to_index
    IndexVariable.to_index_variable
+   IndexVariable.to_variable
    IndexVariable.transpose
    IndexVariable.unstack
    IndexVariable.var
@@ -349,38 +319,6 @@
    IndexVariable.sizes
    IndexVariable.values
 
-
-   NamedArray.all
-   NamedArray.any
-   NamedArray.attrs
-   NamedArray.broadcast_to
-   NamedArray.chunks
-   NamedArray.chunksizes
-   NamedArray.copy
-   NamedArray.count
-   NamedArray.cumprod
-   NamedArray.cumsum
-   NamedArray.data
-   NamedArray.dims
-   NamedArray.dtype
-   NamedArray.expand_dims
-   NamedArray.get_axis_num
-   NamedArray.max
-   NamedArray.mean
-   NamedArray.median
-   NamedArray.min
-   NamedArray.nbytes
-   NamedArray.ndim
-   NamedArray.prod
-   NamedArray.reduce
-   NamedArray.shape
-   NamedArray.size
-   NamedArray.sizes
-   NamedArray.std
-   NamedArray.sum
-   NamedArray.var
-
-
    plot.plot
    plot.line
    plot.step
@@ -390,7 +328,6 @@
    plot.imshow
    plot.pcolormesh
    plot.scatter
-   plot.lines
    plot.surface
 
    CFTimeIndex.all
@@ -406,8 +343,6 @@
    CFTimeIndex.ceil
    CFTimeIndex.contains
    CFTimeIndex.copy
-   CFTimeIndex.day_of_week
-   CFTimeIndex.day_of_year
    CFTimeIndex.days_in_month
    CFTimeIndex.delete
    CFTimeIndex.difference
@@ -420,6 +355,7 @@
    CFTimeIndex.factorize
    CFTimeIndex.fillna
    CFTimeIndex.floor
+   CFTimeIndex.format
    CFTimeIndex.get_indexer
    CFTimeIndex.get_indexer_for
    CFTimeIndex.get_indexer_non_unique
@@ -428,10 +364,20 @@
    CFTimeIndex.get_slice_bound
    CFTimeIndex.get_value
    CFTimeIndex.groupby
+   CFTimeIndex.holds_integer
    CFTimeIndex.identical
    CFTimeIndex.insert
    CFTimeIndex.intersection
    CFTimeIndex.is_
+   CFTimeIndex.is_boolean
+   CFTimeIndex.is_categorical
+   CFTimeIndex.is_floating
+   CFTimeIndex.is_integer
+   CFTimeIndex.is_interval
+   CFTimeIndex.is_mixed
+   CFTimeIndex.is_numeric
+   CFTimeIndex.is_object
+   CFTimeIndex.is_type_compatible
    CFTimeIndex.isin
    CFTimeIndex.isna
    CFTimeIndex.isnull
@@ -452,9 +398,11 @@
    CFTimeIndex.round
    CFTimeIndex.searchsorted
    CFTimeIndex.set_names
+   CFTimeIndex.set_value
    CFTimeIndex.shift
    CFTimeIndex.slice_indexer
    CFTimeIndex.slice_locs
+   CFTimeIndex.sort
    CFTimeIndex.sort_values
    CFTimeIndex.sortlevel
    CFTimeIndex.strftime
@@ -464,6 +412,7 @@
    CFTimeIndex.to_flat_index
    CFTimeIndex.to_frame
    CFTimeIndex.to_list
+   CFTimeIndex.to_native_types
    CFTimeIndex.to_numpy
    CFTimeIndex.to_series
    CFTimeIndex.tolist
@@ -488,6 +437,8 @@
    CFTimeIndex.hasnans
    CFTimeIndex.hour
    CFTimeIndex.inferred_type
+   CFTimeIndex.is_all_dates
+   CFTimeIndex.is_monotonic
    CFTimeIndex.is_monotonic_increasing
    CFTimeIndex.is_monotonic_decreasing
    CFTimeIndex.is_unique
@@ -504,10 +455,6 @@
    CFTimeIndex.size
    CFTimeIndex.values
    CFTimeIndex.year
-
-   indexes.RangeIndex.start
-   indexes.RangeIndex.stop
-   indexes.RangeIndex.step
 
    backends.NetCDF4DataStore.close
    backends.NetCDF4DataStore.encode
@@ -536,6 +483,7 @@
    backends.NetCDF4DataStore.is_remote
    backends.NetCDF4DataStore.lock
 
+   backends.NetCDF4BackendEntrypoint.available
    backends.NetCDF4BackendEntrypoint.description
    backends.NetCDF4BackendEntrypoint.url
    backends.NetCDF4BackendEntrypoint.guess_can_open
@@ -568,10 +516,26 @@
    backends.H5NetCDFStore.sync
    backends.H5NetCDFStore.ds
 
+   backends.H5netcdfBackendEntrypoint.available
    backends.H5netcdfBackendEntrypoint.description
    backends.H5netcdfBackendEntrypoint.url
    backends.H5netcdfBackendEntrypoint.guess_can_open
    backends.H5netcdfBackendEntrypoint.open_dataset
+
+   backends.PseudoNetCDFDataStore.close
+   backends.PseudoNetCDFDataStore.get_attrs
+   backends.PseudoNetCDFDataStore.get_dimensions
+   backends.PseudoNetCDFDataStore.get_encoding
+   backends.PseudoNetCDFDataStore.get_variables
+   backends.PseudoNetCDFDataStore.open
+   backends.PseudoNetCDFDataStore.open_store_variable
+   backends.PseudoNetCDFDataStore.ds
+
+   backends.PseudoNetCDFBackendEntrypoint.available
+   backends.PseudoNetCDFBackendEntrypoint.description
+   backends.PseudoNetCDFBackendEntrypoint.url
+   backends.PseudoNetCDFBackendEntrypoint.guess_can_open
+   backends.PseudoNetCDFBackendEntrypoint.open_dataset
 
    backends.PydapDataStore.close
    backends.PydapDataStore.get_attrs
@@ -582,6 +546,7 @@
    backends.PydapDataStore.open
    backends.PydapDataStore.open_store_variable
 
+   backends.PydapBackendEntrypoint.available
    backends.PydapBackendEntrypoint.description
    backends.PydapBackendEntrypoint.url
    backends.PydapBackendEntrypoint.guess_can_open
@@ -609,6 +574,7 @@
    backends.ScipyDataStore.sync
    backends.ScipyDataStore.ds
 
+   backends.ScipyBackendEntrypoint.available
    backends.ScipyBackendEntrypoint.description
    backends.ScipyBackendEntrypoint.url
    backends.ScipyBackendEntrypoint.guess_can_open
@@ -629,11 +595,13 @@
    backends.ZarrStore.sync
    backends.ZarrStore.ds
 
+   backends.ZarrBackendEntrypoint.available
    backends.ZarrBackendEntrypoint.description
    backends.ZarrBackendEntrypoint.url
    backends.ZarrBackendEntrypoint.guess_can_open
    backends.ZarrBackendEntrypoint.open_dataset
 
+   backends.StoreBackendEntrypoint.available
    backends.StoreBackendEntrypoint.description
    backends.StoreBackendEntrypoint.url
    backends.StoreBackendEntrypoint.guess_can_open
@@ -654,8 +622,6 @@
    backends.BackendArray
    backends.BackendEntrypoint.guess_can_open
    backends.BackendEntrypoint.open_dataset
-   backends.BackendEntrypoint.open_datatree
-   backends.BackendEntrypoint.open_groups_as_dict
 
    core.indexing.IndexingSupport
    core.indexing.explicit_indexing_adapter
@@ -667,6 +633,7 @@
 
    conventions.decode_cf_variables
 
+   coding.variables.UnsignedIntegerCoder
    coding.variables.CFMaskCoder
    coding.variables.CFScaleOffsetCoder
 
@@ -675,7 +642,3 @@
 
    coding.times.CFTimedeltaCoder
    coding.times.CFDatetimeCoder
-
-   groupers.Grouper
-   groupers.Resampler
-   groupers.EncodedGroups

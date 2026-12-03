@@ -6,13 +6,10 @@ import pytest
 
 import xarray as xr
 from xarray.tests import (
-    _CFTIME_CALENDARS,
-    _all_cftime_date_types,
     assert_array_equal,
     assert_chunks_equal,
     assert_equal,
     assert_identical,
-    dask_array_type,
     raise_if_dask_computes,
     requires_cftime,
     requires_dask,
@@ -26,7 +23,7 @@ class TestDatetimeAccessor:
         data = np.random.rand(10, 10, nt)
         lons = np.linspace(0, 11, 10)
         lats = np.linspace(0, 20, 10)
-        self.times = pd.date_range(start="2000/01/01", freq="h", periods=nt)
+        self.times = pd.date_range(start="2000/01/01", freq="H", periods=nt)
 
         self.data = xr.DataArray(
             data,
@@ -54,16 +51,14 @@ class TestDatetimeAccessor:
             "second",
             "microsecond",
             "nanosecond",
+            "week",
+            "weekofyear",
             "dayofweek",
             "weekday",
-            "day_of_week",
             "dayofyear",
-            "day_of_year",
             "quarter",
             "date",
             "time",
-            "daysinmonth",
-            "days_in_month",
             "is_month_start",
             "is_month_end",
             "is_quarter_start",
@@ -74,38 +69,23 @@ class TestDatetimeAccessor:
         ],
     )
     def test_field_access(self, field) -> None:
-        pandas_translations = {
-            "weekday": "day_of_week",
-            "dayofweek": "day_of_week",
-            "daysinmonth": "days_in_month",
-            "dayofyear": "day_of_year",
-        }
-        pandas_name = pandas_translations.get(field, field)
-        data = getattr(self.times, pandas_name)
 
-        if data.dtype.kind != "b" and field not in ("date", "time"):
-            # pandas 2.0 returns int32 for integer fields now
-            data = data.astype("int64")
+        if field in ["week", "weekofyear"]:
+            data = self.times.isocalendar()["week"]
+        else:
+            data = getattr(self.times, field)
 
         expected = xr.DataArray(data, name=field, coords=[self.times], dims=["time"])
 
-        actual = getattr(self.data.time.dt, field)
-        assert not isinstance(actual.variable, xr.IndexVariable)
+        if field in ["week", "weekofyear"]:
+            with pytest.warns(
+                FutureWarning, match="dt.weekofyear and dt.week have been deprecated"
+            ):
+                actual = getattr(self.data.time.dt, field)
+        else:
+            actual = getattr(self.data.time.dt, field)
 
-        assert expected.dtype == actual.dtype
-        assert_identical(expected, actual)
-
-    def test_total_seconds(self) -> None:
-        # Subtract a value in the middle of the range to ensure that some values
-        # are negative
-        delta = self.data.time - np.datetime64("2000-01-03")
-        actual = delta.dt.total_seconds()
-        expected = xr.DataArray(
-            np.arange(-48, 52, dtype=np.float64) * 3600,
-            name="total_seconds",
-            coords=[self.data.time],
-        )
-        assert_identical(expected, actual)
+        assert_equal(expected, actual)
 
     @pytest.mark.parametrize(
         "field, pandas_field",
@@ -116,6 +96,7 @@ class TestDatetimeAccessor:
         ],
     )
     def test_isocalendar(self, field, pandas_field) -> None:
+
         # pandas isocalendar has dtypy UInt32Dtype, convert to Int64
         expected = pd.Index(getattr(self.times.isocalendar(), pandas_field).astype(int))
         expected = xr.DataArray(
@@ -134,24 +115,14 @@ class TestDatetimeAccessor:
             "2000-01-01 01:00:00" == self.data.time.dt.strftime("%Y-%m-%d %H:%M:%S")[1]
         )
 
-    @requires_cftime
-    @pytest.mark.parametrize(
-        "calendar,expected",
-        [("standard", 366), ("noleap", 365), ("360_day", 360), ("all_leap", 366)],
-    )
-    def test_days_in_year(self, calendar, expected) -> None:
-        assert (
-            self.data.convert_calendar(calendar, align_on="year").time.dt.days_in_year
-            == expected
-        ).all()
-
     def test_not_datetime_type(self) -> None:
         nontime_data = self.data.copy()
         int_data = np.arange(len(self.data.time)).astype("int8")
         nontime_data = nontime_data.assign_coords(time=int_data)
-        with pytest.raises(AttributeError, match=r"dt"):
-            _ = nontime_data.time.dt
+        with pytest.raises(TypeError, match=r"dt"):
+            nontime_data.time.dt
 
+    @pytest.mark.filterwarnings("ignore:dt.weekofyear and dt.week have been deprecated")
     @requires_dask
     @pytest.mark.parametrize(
         "field",
@@ -164,11 +135,11 @@ class TestDatetimeAccessor:
             "second",
             "microsecond",
             "nanosecond",
+            "week",
+            "weekofyear",
             "dayofweek",
             "weekday",
-            "day_of_week",
             "dayofyear",
-            "day_of_year",
             "quarter",
             "date",
             "time",
@@ -179,17 +150,22 @@ class TestDatetimeAccessor:
             "is_year_start",
             "is_year_end",
             "is_leap_year",
-            "days_in_year",
         ],
     )
     def test_dask_field_access(self, field) -> None:
+        import dask.array as da
+
         expected = getattr(self.times_data.dt, field)
-        dask_times_2d = self.times_data.chunk({"lon": 5, "lat": 5, "time": 50})
+
+        dask_times_arr = da.from_array(self.times_arr, chunks=(5, 5, 50))
+        dask_times_2d = xr.DataArray(
+            dask_times_arr, coords=self.data.coords, dims=self.data.dims, name="data"
+        )
 
         with raise_if_dask_computes():
             actual = getattr(dask_times_2d.dt, field)
 
-        assert isinstance(actual.data, dask_array_type)
+        assert isinstance(actual.data, da.Array)
         assert_chunks_equal(actual, dask_times_2d)
         assert_equal(actual.compute(), expected.compute())
 
@@ -203,13 +179,19 @@ class TestDatetimeAccessor:
         ],
     )
     def test_isocalendar_dask(self, field) -> None:
+        import dask.array as da
+
         expected = getattr(self.times_data.dt.isocalendar(), field)
-        dask_times_2d = self.times_data.chunk({"lon": 5, "lat": 5, "time": 50})
+
+        dask_times_arr = da.from_array(self.times_arr, chunks=(5, 5, 50))
+        dask_times_2d = xr.DataArray(
+            dask_times_arr, coords=self.data.coords, dims=self.data.dims, name="data"
+        )
 
         with raise_if_dask_computes():
             actual = dask_times_2d.dt.isocalendar()[field]
 
-        assert isinstance(actual.data, dask_array_type)
+        assert isinstance(actual.data, da.Array)
         assert_chunks_equal(actual, dask_times_2d)
         assert_equal(actual.compute(), expected.compute())
 
@@ -224,21 +206,24 @@ class TestDatetimeAccessor:
         ],
     )
     def test_dask_accessor_method(self, method, parameters) -> None:
+        import dask.array as da
+
         expected = getattr(self.times_data.dt, method)(parameters)
-        dask_times_2d = self.times_data.chunk({"lon": 5, "lat": 5, "time": 50})
+        dask_times_arr = da.from_array(self.times_arr, chunks=(5, 5, 50))
+        dask_times_2d = xr.DataArray(
+            dask_times_arr, coords=self.data.coords, dims=self.data.dims, name="data"
+        )
 
         with raise_if_dask_computes():
             actual = getattr(dask_times_2d.dt, method)(parameters)
 
-        assert isinstance(actual.data, dask_array_type)
+        assert isinstance(actual.data, da.Array)
         assert_chunks_equal(actual, dask_times_2d)
         assert_equal(actual.compute(), expected.compute())
 
     def test_seasons(self) -> None:
-        dates = xr.date_range(
-            start="2000/01/01", freq="ME", periods=12, use_cftime=False
-        )
-        dates = dates.append(pd.Index([np.datetime64("NaT", "us")]))
+        dates = pd.date_range(start="2000/01/01", freq="M", periods=12)
+        dates = dates.append(pd.Index([np.datetime64("NaT")]))
         dates = xr.DataArray(dates)
         seasons = xr.DataArray(
             [
@@ -264,7 +249,7 @@ class TestDatetimeAccessor:
         "method, parameters", [("floor", "D"), ("ceil", "D"), ("round", "D")]
     )
     def test_accessor_method(self, method, parameters) -> None:
-        dates = pd.date_range("2014-01-01", "2014-05-01", freq="h")
+        dates = pd.date_range("2014-01-01", "2014-05-01", freq="H")
         xdates = xr.DataArray(dates, dims=["time"])
         expected = getattr(dates, method)(parameters)
         actual = getattr(xdates.dt, method)(parameters)
@@ -278,7 +263,7 @@ class TestTimedeltaAccessor:
         data = np.random.rand(10, 10, nt)
         lons = np.linspace(0, 11, 10)
         lats = np.linspace(0, 20, 10)
-        self.times = pd.timedelta_range(start="1 day", freq="6h", periods=nt)
+        self.times = pd.timedelta_range(start="1 day", freq="6H", periods=nt)
 
         self.data = xr.DataArray(
             data,
@@ -299,8 +284,8 @@ class TestTimedeltaAccessor:
         nontime_data = self.data.copy()
         int_data = np.arange(len(self.data.time)).astype("int8")
         nontime_data = nontime_data.assign_coords(time=int_data)
-        with pytest.raises(AttributeError, match=r"dt"):
-            _ = nontime_data.time.dt
+        with pytest.raises(TypeError, match=r"dt"):
+            nontime_data.time.dt
 
     @pytest.mark.parametrize(
         "field", ["days", "seconds", "microseconds", "nanoseconds"]
@@ -316,7 +301,7 @@ class TestTimedeltaAccessor:
         "method, parameters", [("floor", "D"), ("ceil", "D"), ("round", "D")]
     )
     def test_accessor_methods(self, method, parameters) -> None:
-        dates = pd.timedelta_range(start="1 day", end="30 days", freq="6h")
+        dates = pd.timedelta_range(start="1 day", end="30 days", freq="6H")
         xdates = xr.DataArray(dates, dims=["time"])
         expected = getattr(dates, method)(parameters)
         actual = getattr(xdates.dt, method)(parameters)
@@ -327,13 +312,19 @@ class TestTimedeltaAccessor:
         "field", ["days", "seconds", "microseconds", "nanoseconds"]
     )
     def test_dask_field_access(self, field) -> None:
+        import dask.array as da
+
         expected = getattr(self.times_data.dt, field)
-        dask_times_2d = self.times_data.chunk({"lon": 5, "lat": 5, "time": 50})
+
+        dask_times_arr = da.from_array(self.times_arr, chunks=(5, 5, 50))
+        dask_times_2d = xr.DataArray(
+            dask_times_arr, coords=self.data.coords, dims=self.data.dims, name="data"
+        )
 
         with raise_if_dask_computes():
             actual = getattr(dask_times_2d.dt, field)
 
-        assert isinstance(actual.data, dask_array_type)
+        assert isinstance(actual.data, da.Array)
         assert_chunks_equal(actual, dask_times_2d)
         assert_equal(actual, expected)
 
@@ -342,17 +333,31 @@ class TestTimedeltaAccessor:
         "method, parameters", [("floor", "D"), ("ceil", "D"), ("round", "D")]
     )
     def test_dask_accessor_method(self, method, parameters) -> None:
+        import dask.array as da
+
         expected = getattr(self.times_data.dt, method)(parameters)
-        dask_times_2d = self.times_data.chunk({"lon": 5, "lat": 5, "time": 50})
+        dask_times_arr = da.from_array(self.times_arr, chunks=(5, 5, 50))
+        dask_times_2d = xr.DataArray(
+            dask_times_arr, coords=self.data.coords, dims=self.data.dims, name="data"
+        )
 
         with raise_if_dask_computes():
             actual = getattr(dask_times_2d.dt, method)(parameters)
 
-        assert isinstance(actual.data, dask_array_type)
+        assert isinstance(actual.data, da.Array)
         assert_chunks_equal(actual, dask_times_2d)
         assert_equal(actual.compute(), expected.compute())
 
 
+_CFTIME_CALENDARS = [
+    "365_day",
+    "360_day",
+    "julian",
+    "all_leap",
+    "366_day",
+    "gregorian",
+    "proleptic_gregorian",
+]
 _NT = 100
 
 
@@ -361,14 +366,7 @@ def calendar(request):
     return request.param
 
 
-@pytest.fixture
-def cftime_date_type(calendar):
-    if calendar == "standard":
-        calendar = "proleptic_gregorian"
-    return _all_cftime_date_types()[calendar]
-
-
-@pytest.fixture
+@pytest.fixture()
 def times(calendar):
     import cftime
 
@@ -380,7 +378,7 @@ def times(calendar):
     )
 
 
-@pytest.fixture
+@pytest.fixture()
 def data(times):
     data = np.random.rand(10, 10, _NT)
     lons = np.linspace(0, 11, 10)
@@ -390,7 +388,7 @@ def data(times):
     )
 
 
-@pytest.fixture
+@pytest.fixture()
 def times_3d(times):
     lons = np.linspace(0, 11, 10)
     lats = np.linspace(0, 20, 10)
@@ -402,9 +400,10 @@ def times_3d(times):
 
 @requires_cftime
 @pytest.mark.parametrize(
-    "field", ["year", "month", "day", "hour", "day_of_year", "day_of_week"]
+    "field", ["year", "month", "day", "hour", "dayofyear", "dayofweek"]
 )
 def test_field_access(data, field) -> None:
+
     result = getattr(data.time.dt, field)
     expected = xr.DataArray(
         getattr(xr.coding.cftimeindex.CFTimeIndex(data.time.values), field),
@@ -422,6 +421,7 @@ def test_calendar_cftime(data) -> None:
     assert data.time.dt.calendar == expected
 
 
+@requires_cftime
 def test_calendar_datetime64_2d() -> None:
     data = xr.DataArray(np.zeros((4, 5), dtype="datetime64[ns]"), dims=("x", "y"))
     assert data.dt.calendar == "proleptic_gregorian"
@@ -429,9 +429,11 @@ def test_calendar_datetime64_2d() -> None:
 
 @requires_dask
 def test_calendar_datetime64_3d_dask() -> None:
+    import dask.array as da
+
     data = xr.DataArray(
-        np.zeros((4, 5, 6), dtype="datetime64[ns]"), dims=("x", "y", "z")
-    ).chunk({"x": 2})
+        da.zeros((4, 5, 6), dtype="datetime64[ns]"), dims=("x", "y", "z")
+    )
     with raise_if_dask_computes():
         assert data.dt.calendar == "proleptic_gregorian"
 
@@ -456,6 +458,7 @@ def test_calendar_dask_cftime() -> None:
 
 @requires_cftime
 def test_isocalendar_cftime(data) -> None:
+
     with pytest.raises(
         AttributeError, match=r"'CFTimeIndex' object has no attribute 'isocalendar'"
     ):
@@ -464,6 +467,7 @@ def test_isocalendar_cftime(data) -> None:
 
 @requires_cftime
 def test_date_cftime(data) -> None:
+
     with pytest.raises(
         AttributeError,
         match=r"'CFTimeIndex' object has no attribute `date`. Consider using the floor method instead, for instance: `.time.dt.floor\('D'\)`.",
@@ -474,13 +478,11 @@ def test_date_cftime(data) -> None:
 @requires_cftime
 @pytest.mark.filterwarnings("ignore::RuntimeWarning")
 def test_cftime_strftime_access(data) -> None:
-    """Compare cftime formatting against datetime formatting."""
+    """compare cftime formatting against datetime formatting"""
     date_format = "%Y%m%d%H"
     result = data.time.dt.strftime(date_format)
     datetime_array = xr.DataArray(
-        xr.coding.cftimeindex.CFTimeIndex(data.time.values).to_datetimeindex(
-            time_unit="ns"
-        ),
+        xr.coding.cftimeindex.CFTimeIndex(data.time.values).to_datetimeindex(),
         name="stftime",
         coords=data.time.coords,
         dims=data.time.dims,
@@ -492,9 +494,11 @@ def test_cftime_strftime_access(data) -> None:
 @requires_cftime
 @requires_dask
 @pytest.mark.parametrize(
-    "field", ["year", "month", "day", "hour", "day_of_year", "day_of_week"]
+    "field", ["year", "month", "day", "hour", "dayofyear", "dayofweek"]
 )
 def test_dask_field_access_1d(data, field) -> None:
+    import dask.array as da
+
     expected = xr.DataArray(
         getattr(xr.coding.cftimeindex.CFTimeIndex(data.time.values), field),
         name=field,
@@ -502,7 +506,7 @@ def test_dask_field_access_1d(data, field) -> None:
     )
     times = xr.DataArray(data.time.values, dims=["time"]).chunk({"time": 50})
     result = getattr(times.dt, field)
-    assert isinstance(result.data, dask_array_type)
+    assert isinstance(result.data, da.Array)
     assert result.chunks == times.chunks
     assert_equal(result.compute(), expected)
 
@@ -510,9 +514,11 @@ def test_dask_field_access_1d(data, field) -> None:
 @requires_cftime
 @requires_dask
 @pytest.mark.parametrize(
-    "field", ["year", "month", "day", "hour", "day_of_year", "day_of_week"]
+    "field", ["year", "month", "day", "hour", "dayofyear", "dayofweek"]
 )
 def test_dask_field_access(times_3d, data, field) -> None:
+    import dask.array as da
+
     expected = xr.DataArray(
         getattr(
             xr.coding.cftimeindex.CFTimeIndex(times_3d.values.ravel()), field
@@ -523,9 +529,16 @@ def test_dask_field_access(times_3d, data, field) -> None:
     )
     times_3d = times_3d.chunk({"lon": 5, "lat": 5, "time": 50})
     result = getattr(times_3d.dt, field)
-    assert isinstance(result.data, dask_array_type)
+    assert isinstance(result.data, da.Array)
     assert result.chunks == times_3d.chunks
     assert_equal(result.compute(), expected)
+
+
+@pytest.fixture()
+def cftime_date_type(calendar):
+    from xarray.tests.test_coding_times import _all_cftime_date_types
+
+    return _all_cftime_date_types()[calendar]
 
 
 @requires_cftime
@@ -564,9 +577,13 @@ def cftime_rounding_dataarray(cftime_date_type):
 
 
 @requires_cftime
+@requires_dask
+@pytest.mark.parametrize("use_dask", [False, True])
 def test_cftime_floor_accessor(
     cftime_rounding_dataarray, cftime_date_type, use_dask
 ) -> None:
+    import dask.array as da
+
     freq = "D"
     expected = xr.DataArray(
         [
@@ -584,7 +601,7 @@ def test_cftime_floor_accessor(
         with raise_if_dask_computes(max_computes=1):
             result = cftime_rounding_dataarray.chunk(chunks).dt.floor(freq)
         expected = expected.chunk(chunks)
-        assert isinstance(result.data, dask_array_type)
+        assert isinstance(result.data, da.Array)
         assert result.chunks == expected.chunks
     else:
         result = cftime_rounding_dataarray.dt.floor(freq)
@@ -593,9 +610,13 @@ def test_cftime_floor_accessor(
 
 
 @requires_cftime
+@requires_dask
+@pytest.mark.parametrize("use_dask", [False, True])
 def test_cftime_ceil_accessor(
     cftime_rounding_dataarray, cftime_date_type, use_dask
 ) -> None:
+    import dask.array as da
+
     freq = "D"
     expected = xr.DataArray(
         [
@@ -613,7 +634,7 @@ def test_cftime_ceil_accessor(
         with raise_if_dask_computes(max_computes=1):
             result = cftime_rounding_dataarray.chunk(chunks).dt.ceil(freq)
         expected = expected.chunk(chunks)
-        assert isinstance(result.data, dask_array_type)
+        assert isinstance(result.data, da.Array)
         assert result.chunks == expected.chunks
     else:
         result = cftime_rounding_dataarray.dt.ceil(freq)
@@ -622,9 +643,13 @@ def test_cftime_ceil_accessor(
 
 
 @requires_cftime
+@requires_dask
+@pytest.mark.parametrize("use_dask", [False, True])
 def test_cftime_round_accessor(
     cftime_rounding_dataarray, cftime_date_type, use_dask
 ) -> None:
+    import dask.array as da
+
     freq = "D"
     expected = xr.DataArray(
         [
@@ -642,61 +667,9 @@ def test_cftime_round_accessor(
         with raise_if_dask_computes(max_computes=1):
             result = cftime_rounding_dataarray.chunk(chunks).dt.round(freq)
         expected = expected.chunk(chunks)
-        assert isinstance(result.data, dask_array_type)
+        assert isinstance(result.data, da.Array)
         assert result.chunks == expected.chunks
     else:
         result = cftime_rounding_dataarray.dt.round(freq)
 
     assert_identical(result, expected)
-
-
-def test_decimal_year(use_cftime, use_dask) -> None:
-    year = 2000
-    periods = 10
-    freq = "h"
-
-    shape = (2, 5)
-    dims = ["x", "y"]
-    hours_in_year = 24 * 366
-
-    times = xr.date_range(f"{year}", periods=periods, freq=freq, use_cftime=use_cftime)
-
-    da = xr.DataArray(times.values.reshape(shape), dims=dims)
-
-    if use_dask:
-        da = da.chunk({"y": 2})
-        # Computing the decimal year for a cftime datetime array requires a
-        # number of small computes (6):
-        # - 4x one compute per .dt accessor call (requires inspecting one
-        #   object-dtype array element to see if it is time-like)
-        # - 2x one compute per calendar inference (requires inspecting one
-        #   array element to read off the calendar)
-        max_computes = 6 * use_cftime
-        with raise_if_dask_computes(max_computes=max_computes):
-            result = da.dt.decimal_year
-    else:
-        result = da.dt.decimal_year
-
-    expected = xr.DataArray(
-        year + np.arange(periods).reshape(shape) / hours_in_year, dims=dims
-    )
-    xr.testing.assert_equal(result, expected)
-
-
-def test_decimal_year_nat(use_dask: bool) -> None:
-    times = np.array(["2000-01-01", "NaT", "2000-07-02"], dtype="datetime64[ns]")
-    da = xr.DataArray(times, dims="time")
-    if use_dask:
-        da = da.chunk({"time": 2})
-
-    result = da.dt.decimal_year
-
-    expected = xr.DataArray([2000.0, np.nan, 2000.5], dims="time")
-    xr.testing.assert_equal(result, expected)
-
-
-def test_decimal_year_all_nat() -> None:
-    da = xr.DataArray(np.array(["NaT", "NaT"], dtype="datetime64[ns]"), dims="time")
-    expected = xr.DataArray([np.nan, np.nan], dims="time")
-    xr.testing.assert_equal(da.dt.decimal_year, expected)
-    xr.testing.assert_equal(da[0].dt.decimal_year, expected[0])

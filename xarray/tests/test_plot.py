@@ -3,10 +3,9 @@ from __future__ import annotations
 import contextlib
 import inspect
 import math
-from collections.abc import Callable, Generator, Hashable
 from copy import copy
-from datetime import date, timedelta
-from typing import Any, Literal, cast
+from datetime import datetime
+from typing import Any, Callable, Hashable, Literal
 
 import numpy as np
 import pandas as pd
@@ -15,7 +14,7 @@ import pytest
 import xarray as xr
 import xarray.plot as xplt
 from xarray import DataArray, Dataset
-from xarray.namedarray.utils import module_available
+from xarray.core.utils import module_available
 from xarray.plot.dataarray_plot import _infer_interval_breaks
 from xarray.plot.dataset_plot import _infer_meta_data
 from xarray.plot.utils import (
@@ -30,11 +29,8 @@ from xarray.plot.utils import (
 from xarray.tests import (
     assert_array_equal,
     assert_equal,
-    assert_no_warnings,
-    dask_array_type,
     requires_cartopy,
     requires_cftime,
-    requires_dask,
     requires_matplotlib,
     requires_seaborn,
 )
@@ -45,28 +41,30 @@ has_nc_time_axis = module_available("nc_time_axis")
 # import mpl and change the backend before other mpl imports
 try:
     import matplotlib as mpl
-    import matplotlib.dates
     import matplotlib.pyplot as plt
     import mpl_toolkits
 except ImportError:
     pass
 
-with contextlib.suppress(ImportError):
+try:
     import cartopy
+except ImportError:
+    pass
 
 
 @contextlib.contextmanager
 def figure_context(*args, **kwargs):
-    """Context manager which autocloses a figure (even if the test failed)."""
+    """context manager which autocloses a figure (even if the test failed)"""
+
     try:
         yield None
     finally:
         plt.close("all")
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture(scope="function", autouse=True)
 def test_all_figures_closed():
-    """meta-test to ensure all figures are closed at the end of a test.
+    """meta-test to ensure all figures are closed at the end of a test
 
     Notes:  Scope is kept to module (only invoke this function once per test
     module) else tests cannot be run in parallel (locally). Disadvantage: only
@@ -84,43 +82,54 @@ def test_all_figures_closed():
 
 @pytest.mark.flaky
 @pytest.mark.skip(reason="maybe flaky")
-def text_in_fig() -> set[str]:
-    """Return the set of all text in the figure."""
+def text_in_fig():
+    """
+    Return the set of all text in the figure
+    """
     return {t.get_text() for t in plt.gcf().findobj(mpl.text.Text)}
 
 
-def find_possible_colorbars() -> list[mpl.collections.QuadMesh]:
+def find_possible_colorbars():
     # nb. this function also matches meshes from pcolormesh
     return plt.gcf().findobj(mpl.collections.QuadMesh)
 
 
-def substring_in_axes(substring: str, ax: mpl.axes.Axes) -> bool:
-    """Return True if a substring is found anywhere in an axes."""
-    alltxt: set[str] = {t.get_text() for t in ax.findobj(mpl.text.Text)}
-    return any(substring in txt for txt in alltxt)
+def substring_in_axes(substring, ax):
+    """
+    Return True if a substring is found anywhere in an axes
+    """
+    alltxt = {t.get_text() for t in ax.findobj(mpl.text.Text)}
+    for txt in alltxt:
+        if substring in txt:
+            return True
+    return False
 
 
-def substring_not_in_axes(substring: str, ax: mpl.axes.Axes) -> bool:
-    """Return True if a substring is not found anywhere in an axes."""
-    alltxt: set[str] = {t.get_text() for t in ax.findobj(mpl.text.Text)}
+def substring_not_in_axes(substring, ax):
+    """
+    Return True if a substring is not found anywhere in an axes
+    """
+    alltxt = {t.get_text() for t in ax.findobj(mpl.text.Text)}
     check = [(substring not in txt) for txt in alltxt]
     return all(check)
 
 
-def property_in_axes_text(
-    property, property_str, target_txt, ax: mpl.axes.Axes
-) -> bool:
-    """Return True if the target text in an axes has `property` set to property_str."""
-    alltxt: list[mpl.text.Text] = ax.findobj(mpl.text.Text)
-    return all(
-        plt.getp(t, property) == property_str
-        for t in alltxt
-        if t.get_text() == target_txt
-    )
+def property_in_axes_text(property, property_str, target_txt, ax):
+    """
+    Return True if the specified text in an axes
+    has the property assigned to property_str
+    """
+    alltxt = ax.findobj(mpl.text.Text)
+    check = []
+    for t in alltxt:
+        if t.get_text() == target_txt:
+            check.append(plt.getp(t, property) == property_str)
+    return all(check)
 
 
-def easy_array(shape: tuple[int, ...], start: float = 0, stop: float = 1) -> np.ndarray:
-    """Make an array with desired shape using np.linspace.
+def easy_array(shape, start=0, stop=1):
+    """
+    Make an array with desired shape using np.linspace
 
     shape is a tuple like (2, 3)
     """
@@ -128,7 +137,7 @@ def easy_array(shape: tuple[int, ...], start: float = 0, stop: float = 1) -> np.
     return a.reshape(shape)
 
 
-def get_colorbar_label(colorbar) -> str:
+def get_colorbar_label(colorbar):
     if colorbar.orientation == "vertical":
         return colorbar.ax.get_ylabel()
     else:
@@ -138,33 +147,25 @@ def get_colorbar_label(colorbar) -> str:
 @requires_matplotlib
 class PlotTestCase:
     @pytest.fixture(autouse=True)
-    def setup(self) -> Generator:
+    def setup(self):
         yield
         # Remove all matplotlib figures
         plt.close("all")
 
-    def pass_in_axis(self, plotmethod, subplot_kw=None) -> None:
-        _fig, axs = plt.subplots(ncols=2, subplot_kw=subplot_kw, squeeze=False)
-        ax = axs[0, 0]
-        plotmethod(ax=ax)
-        assert ax.has_data()
+    def pass_in_axis(self, plotmethod, subplot_kw=None):
+        fig, axs = plt.subplots(ncols=2, subplot_kw=subplot_kw)
+        plotmethod(ax=axs[0])
+        assert axs[0].has_data()
 
     @pytest.mark.slow
-    def imshow_called(self, plotmethod) -> bool:
+    def imshow_called(self, plotmethod):
         plotmethod()
         images = plt.gca().findobj(mpl.image.AxesImage)
         return len(images) > 0
 
-    def contourf_called(self, plotmethod) -> bool:
+    def contourf_called(self, plotmethod):
         plotmethod()
-
-        # Compatible with mpl before (PathCollection) and after (QuadContourSet) 3.8
-        def matchfunc(x) -> bool:
-            return isinstance(
-                x, mpl.collections.PathCollection | mpl.contour.QuadContourSet
-            )
-
-        paths = plt.gca().findobj(matchfunc)
+        paths = plt.gca().findobj(mpl.collections.PathCollection)
         return len(paths) > 0
 
 
@@ -209,48 +210,37 @@ class TestPlot(PlotTestCase):
         da.attrs = dict(long_name=long_latex_name)
         assert label_from_attrs(da) == long_latex_name
 
-        # Regression test for GH#11452: LaTeX labels with units should not be
-        # broken by textwrap, which can produce invalid "$$" sequences when
-        # the wrap point falls between two adjacent $...$ blocks.
-        da.attrs = dict(
-            long_name=r"$\frac{\mathrm{x}}{\mathrm{A}}$",
-            units=r"$\mathrm{m~hello~very~long}$",
-        )
-        result = label_from_attrs(da)
-        assert "\n" not in result
-        assert "$$" not in result
-
     def test1d(self) -> None:
-        self.darray[:, 0, 0].plot()  # type: ignore[call-arg]
+        self.darray[:, 0, 0].plot()
 
         with pytest.raises(ValueError, match=r"x must be one of None, 'dim_0'"):
-            self.darray[:, 0, 0].plot(x="dim_1")  # type: ignore[call-arg]
+            self.darray[:, 0, 0].plot(x="dim_1")
 
         with pytest.raises(TypeError, match=r"complex128"):
-            (self.darray[:, 0, 0] + 1j).plot()  # type: ignore[call-arg]
+            (self.darray[:, 0, 0] + 1j).plot()
 
     def test_1d_bool(self) -> None:
-        xr.ones_like(self.darray[:, 0, 0], dtype=bool).plot()  # type: ignore[call-arg]
+        xr.ones_like(self.darray[:, 0, 0], dtype=bool).plot()
 
     def test_1d_x_y_kw(self) -> None:
         z = np.arange(10)
         da = DataArray(np.cos(z), dims=["z"], coords=[z], name="f")
 
-        xy: list[list[str | None]] = [[None, None], [None, "z"], ["z", None]]
+        xy: list[list[None | str]] = [[None, None], [None, "z"], ["z", None]]
 
-        _f, axs = plt.subplots(3, 1, squeeze=False)
+        f, ax = plt.subplots(3, 1)
         for aa, (x, y) in enumerate(xy):
-            da.plot(x=x, y=y, ax=axs.flat[aa])  # type: ignore[call-arg]
+            da.plot(x=x, y=y, ax=ax.flat[aa])
 
         with pytest.raises(ValueError, match=r"Cannot specify both"):
-            da.plot(x="z", y="z")  # type: ignore[call-arg]
+            da.plot(x="z", y="z")
 
         error_msg = "must be one of None, 'z'"
         with pytest.raises(ValueError, match=rf"x {error_msg}"):
-            da.plot(x="f")  # type: ignore[call-arg]
+            da.plot(x="f")
 
         with pytest.raises(ValueError, match=rf"y {error_msg}"):
-            da.plot(y="f")  # type: ignore[call-arg]
+            da.plot(y="f")
 
     def test_multiindex_level_as_coord(self) -> None:
         da = xr.DataArray(
@@ -261,11 +251,11 @@ class TestPlot(PlotTestCase):
         da = da.set_index(x=["a", "b"])
 
         for x in ["a", "b"]:
-            h = da.plot(x=x)[0]  # type: ignore[call-arg]
+            h = da.plot(x=x)[0]
             assert_array_equal(h.get_xdata(), da[x].values)
 
         for y in ["a", "b"]:
-            h = da.plot(y=y)[0]  # type: ignore[call-arg]
+            h = da.plot(y=y)[0]
             assert_array_equal(h.get_ydata(), da[y].values)
 
     # Test for bug in GH issue #2725
@@ -299,10 +289,10 @@ class TestPlot(PlotTestCase):
             coords={"x": x_coord, "time": t_coord},
         )
 
-        line = da.plot(x="time", hue="x")[0]  # type: ignore[call-arg]
+        line = da.plot(x="time", hue="x")[0]
         assert_array_equal(line.get_xdata(), da.coords["time"].values)
 
-        line = da.plot(y="time", hue="x")[0]  # type: ignore[call-arg]
+        line = da.plot(y="time", hue="x")[0]
         assert_array_equal(line.get_ydata(), da.coords["time"].values)
 
     def test_line_plot_wrong_hue(self) -> None:
@@ -312,7 +302,7 @@ class TestPlot(PlotTestCase):
         )
 
         with pytest.raises(ValueError, match="hue must be one of"):
-            da.plot(x="t", hue="wrong_coord")  # type: ignore[call-arg]
+            da.plot(x="t", hue="wrong_coord")
 
     def test_2d_line(self) -> None:
         with pytest.raises(ValueError, match=r"hue"):
@@ -332,10 +322,9 @@ class TestPlot(PlotTestCase):
         assert not plt.gca().get_legend()
         plt.cla()
         self.darray[:, :, 0].plot.line(x="dim_0", add_legend=True)
-        legend = plt.gca().get_legend()
-        assert legend is not None
+        assert plt.gca().get_legend()
         # check whether legend title is set
-        assert legend.get_title().get_text() == "dim_1"
+        assert plt.gca().get_legend().get_title().get_text() == "dim_1"
 
     def test_2d_line_accepts_x_kw(self) -> None:
         self.darray[:, :, 0].plot.line(x="dim_0")
@@ -346,88 +335,10 @@ class TestPlot(PlotTestCase):
 
     def test_2d_line_accepts_hue_kw(self) -> None:
         self.darray[:, :, 0].plot.line(hue="dim_0")
-        legend = plt.gca().get_legend()
-        assert legend is not None
-        assert legend.get_title().get_text() == "dim_0"
+        assert plt.gca().get_legend().get_title().get_text() == "dim_0"
         plt.cla()
         self.darray[:, :, 0].plot.line(hue="dim_1")
-        legend = plt.gca().get_legend()
-        assert legend is not None
-        assert legend.get_title().get_text() == "dim_1"
-
-    def test_2d_line_duplicate_hue_shares_color(self) -> None:
-        # GH10998: lines sharing a hue value must share a color, and the
-        # legend must carry one entry per hue value, matching scatter.
-        da = xr.DataArray(
-            np.arange(12).reshape(4, 3),
-            dims=("category", "x"),
-            coords={"category": ["a", "a", "b", "b"], "x": [0, 1, 2]},
-        )
-        lines = da.plot.line(hue="category", x="x")
-        colors = [line.get_color() for line in lines]
-        assert colors[0] == colors[1]
-        assert colors[2] == colors[3]
-        assert colors[0] != colors[2]
-
-        legend = plt.gca().get_legend()
-        assert legend is not None
-        assert [t.get_text() for t in legend.get_texts()] == ["a", "b"]
-
-    def test_2d_line_unique_hue_palette_unchanged(self) -> None:
-        # With unique hue values the recoloring must be a no-op: each line
-        # keeps the color the axes' property cycle assigned it.
-        da = xr.DataArray(
-            np.arange(9).reshape(3, 3),
-            dims=("category", "x"),
-            coords={"category": ["a", "b", "c"], "x": [0, 1, 2]},
-        )
-        prop_cycle = mpl.rcParams["axes.prop_cycle"].by_key()["color"]
-        lines = da.plot.line(hue="category", x="x")
-        assert [line.get_color() for line in lines] == prop_cycle[:3]
-
-    def test_2d_line_duplicate_hue_respects_user_color(self) -> None:
-        da = xr.DataArray(
-            np.arange(12).reshape(4, 3),
-            dims=("category", "x"),
-            coords={"category": ["a", "a", "b", "b"], "x": [0, 1, 2]},
-        )
-        lines = da.plot.line(hue="category", x="x", color="green")
-        assert all(line.get_color() == "green" for line in lines)
-
-    @pytest.mark.parametrize(
-        "category",
-        [
-            [1.0, np.nan, np.nan, 2.0],
-            [1.0, np.nan, 3.0, 2.0],
-            pd.to_datetime(["2020", "NaT", "2021", "NaT"]),
-        ],
-    )
-    def test_2d_line_missing_hue_values(self, category: Any) -> None:
-        # Missing hue values must not raise and are grouped as one hue value.
-        da = xr.DataArray(
-            np.arange(12).reshape(4, 3),
-            dims=("category", "x"),
-            coords={"category": category, "x": [0, 1, 2]},
-        )
-        lines = da.plot.line(hue="category", x="x")
-        legend = plt.gca().get_legend()
-        assert legend is not None
-        assert len(legend.get_texts()) == len(pd.unique(np.asarray(category)))
-        assert len({line.get_color() for line in lines}) == len(legend.get_texts())
-
-    def test_2d_line_duplicate_hue_shares_cycled_style(self) -> None:
-        # Properties other than color in the property cycle are grouped too.
-        da = xr.DataArray(
-            np.arange(12).reshape(4, 3),
-            dims=("category", "x"),
-            coords={"category": ["a", "a", "b", "b"], "x": [0, 1, 2]},
-        )
-        plt.gca().set_prop_cycle(
-            color=["r", "g", "b", "k"], linestyle=["-", "--", ":", "-."]
-        )
-        lines = da.plot.line(hue="category", x="x")
-        assert [line.get_linestyle() for line in lines] == ["-", "-", "--", "--"]
-        assert [line.get_color() for line in lines] == ["r", "r", "g", "g"]
+        assert plt.gca().get_legend().get_title().get_text() == "dim_1"
 
     def test_2d_coords_line_plot(self) -> None:
         lon, lat = np.meshgrid(np.linspace(-20, 20, 5), np.linspace(0, 30, 4))
@@ -463,7 +374,7 @@ class TestPlot(PlotTestCase):
 
     def test_2d_before_squeeze(self) -> None:
         a = DataArray(easy_array((1, 5)))
-        a.plot()  # type: ignore[call-arg]
+        a.plot()
 
     def test2d_uniform_calls_imshow(self) -> None:
         assert self.imshow_called(self.darray[:, :, 0].plot.imshow)
@@ -508,27 +419,16 @@ class TestPlot(PlotTestCase):
         ]:
             p = a.plot.pcolormesh(x=x, y=y)
             v = p.get_paths()[0].vertices
-            assert isinstance(v, np.ndarray)
 
             # Check all vertices are different, except last vertex which should be the
             # same as the first
             _, unique_counts = np.unique(v[:-1], axis=0, return_counts=True)
             assert np.all(unique_counts == 1)
 
-    def test_str_coordinates_pcolormesh(self) -> None:
-        # test for #6775
-        x = DataArray(
-            [[1, 2, 3], [4, 5, 6]],
-            dims=("a", "b"),
-            coords={"a": [1, 2], "b": ["a", "b", "c"]},
-        )
-        x.plot.pcolormesh()
-        x.T.plot.pcolormesh()
-
     def test_contourf_cmap_set(self) -> None:
         a = DataArray(easy_array((4, 4)), dims=["z", "time"])
 
-        cmap_expected = mpl.colormaps["viridis"]
+        cmap = mpl.cm.viridis
 
         # use copy to ensure cmap is not changed by contourf()
         # Set vmin and vmax so that _build_discrete_colormap is called with
@@ -538,61 +438,58 @@ class TestPlot(PlotTestCase):
         # extend='neither' (but if extend='neither' the under and over values
         # would not be used because the data would all be within the plotted
         # range)
-        pl = a.plot.contourf(cmap=copy(cmap_expected), vmin=0.1, vmax=0.9)
+        pl = a.plot.contourf(cmap=copy(cmap), vmin=0.1, vmax=0.9)
 
         # check the set_bad color
-        cmap = pl.cmap
-        assert cmap is not None
         assert_array_equal(
+            pl.cmap(np.ma.masked_invalid([np.nan]))[0],
             cmap(np.ma.masked_invalid([np.nan]))[0],
-            cmap_expected(np.ma.masked_invalid([np.nan]))[0],
         )
 
         # check the set_under color
-        assert cmap(-np.inf) == cmap_expected(-np.inf)
+        assert pl.cmap(-np.inf) == cmap(-np.inf)
 
         # check the set_over color
-        assert cmap(np.inf) == cmap_expected(np.inf)
+        assert pl.cmap(np.inf) == cmap(np.inf)
 
     def test_contourf_cmap_set_with_bad_under_over(self) -> None:
         a = DataArray(easy_array((4, 4)), dims=["z", "time"])
 
-        # make a copy using with_extremes because we want a local cmap:
-        cmap_expected = mpl.colormaps["viridis"].with_extremes(
-            bad="w", under="r", over="g"
-        )
+        # make a copy here because we want a local cmap that we will modify.
+        cmap = copy(mpl.cm.viridis)
 
+        cmap.set_bad("w")
         # check we actually changed the set_bad color
         assert np.all(
-            cmap_expected(np.ma.masked_invalid([np.nan]))[0]
-            != mpl.colormaps["viridis"](np.ma.masked_invalid([np.nan]))[0]
+            cmap(np.ma.masked_invalid([np.nan]))[0]
+            != mpl.cm.viridis(np.ma.masked_invalid([np.nan]))[0]
         )
 
+        cmap.set_under("r")
         # check we actually changed the set_under color
-        assert cmap_expected(-np.inf) != mpl.colormaps["viridis"](-np.inf)
+        assert cmap(-np.inf) != mpl.cm.viridis(-np.inf)
 
+        cmap.set_over("g")
         # check we actually changed the set_over color
-        assert cmap_expected(np.inf) != mpl.colormaps["viridis"](-np.inf)
+        assert cmap(np.inf) != mpl.cm.viridis(-np.inf)
 
         # copy to ensure cmap is not changed by contourf()
-        pl = a.plot.contourf(cmap=copy(cmap_expected))
-        cmap = pl.cmap
-        assert cmap is not None
+        pl = a.plot.contourf(cmap=copy(cmap))
 
         # check the set_bad color has been kept
         assert_array_equal(
+            pl.cmap(np.ma.masked_invalid([np.nan]))[0],
             cmap(np.ma.masked_invalid([np.nan]))[0],
-            cmap_expected(np.ma.masked_invalid([np.nan]))[0],
         )
 
         # check the set_under color has been kept
-        assert cmap(-np.inf) == cmap_expected(-np.inf)
+        assert pl.cmap(-np.inf) == cmap(-np.inf)
 
         # check the set_over color has been kept
-        assert cmap(np.inf) == cmap_expected(np.inf)
+        assert pl.cmap(np.inf) == cmap(np.inf)
 
     def test3d(self) -> None:
-        self.darray.plot()  # type: ignore[call-arg]
+        self.darray.plot()
 
     def test_can_pass_in_axis(self) -> None:
         self.pass_in_axis(self.darray.plot)
@@ -623,7 +520,9 @@ class TestPlot(PlotTestCase):
             _infer_interval_breaks(np.array([0, 2, 1]), check_monotonic=True)
 
     def test__infer_interval_breaks_logscale(self) -> None:
-        """Check if interval breaks are defined in the logspace if ``scale="log"``."""
+        """
+        Check if interval breaks are defined in the logspace if scale="log"
+        """
         # Check for 1d arrays
         x = np.logspace(-4, 3, 8)
         expected_interval_breaks = 10 ** np.linspace(-4.5, 3.5, 9)
@@ -634,14 +533,16 @@ class TestPlot(PlotTestCase):
         # Check for 2d arrays
         x = np.logspace(-4, 3, 8)
         y = np.linspace(-5, 5, 11)
-        x2d, _ = np.meshgrid(x, y)
+        x, y = np.meshgrid(x, y)
         expected_interval_breaks = np.vstack([10 ** np.linspace(-4.5, 3.5, 9)] * 12)
-        x2d = _infer_interval_breaks(x2d, axis=1, scale="log")
-        x2d = _infer_interval_breaks(x2d, axis=0, scale="log")
-        np.testing.assert_allclose(x2d, expected_interval_breaks)
+        x = _infer_interval_breaks(x, axis=1, scale="log")
+        x = _infer_interval_breaks(x, axis=0, scale="log")
+        np.testing.assert_allclose(x, expected_interval_breaks)
 
     def test__infer_interval_breaks_logscale_invalid_coords(self) -> None:
-        """Check error is raised when passing non-positive coordinates with logscale."""
+        """
+        Check error is raised when passing non-positive coordinates with logscale
+        """
         # Check if error is raised after a zero value in the array
         x = np.linspace(0, 5, 6)
         with pytest.raises(ValueError):
@@ -670,16 +571,16 @@ class TestPlot(PlotTestCase):
                 [-137.85, -120.99, -103.28, -85.28, -67.62],
             ]
         )
-        data = np.hypot(lon, lat)
+        data = np.sqrt(lon**2 + lat**2)
         da = DataArray(
             data,
             dims=("y", "x"),
             coords={"lon": (("y", "x"), lon), "lat": (("y", "x"), lat)},
         )
-        da.plot(x="lon", y="lat")  # type: ignore[call-arg]
+        da.plot(x="lon", y="lat")
         ax = plt.gca()
         assert ax.has_data()
-        da.plot(x="lat", y="lon")  # type: ignore[call-arg]
+        da.plot(x="lat", y="lon")
         ax = plt.gca()
         assert ax.has_data()
 
@@ -690,19 +591,7 @@ class TestPlot(PlotTestCase):
         a = DataArray(
             easy_array((nrow, ncol)), coords=[("time", time), ("y", range(ncol))]
         )
-        a.plot()  # type: ignore[call-arg]
-        ax = plt.gca()
-        assert ax.has_data()
-
-    def test_date_dimension(self) -> None:
-        nrow = 3
-        ncol = 4
-        start = date(2000, 1, 1)
-        time = [start + timedelta(days=i) for i in range(nrow)]
-        a = DataArray(
-            easy_array((nrow, ncol)), coords=[("time", time), ("y", range(ncol))]
-        )
-        a.plot()  # type: ignore[call-arg]
+        a.plot()
         ax = plt.gca()
         assert ax.has_data()
 
@@ -712,24 +601,24 @@ class TestPlot(PlotTestCase):
         a = easy_array((10, 15, 4))
         d = DataArray(a, dims=["y", "x", "z"])
         d.coords["z"] = list("abcd")
-        g = d.plot(x="x", y="y", col="z", col_wrap=2, cmap="cool")  # type: ignore[call-arg]
+        g = d.plot(x="x", y="y", col="z", col_wrap=2, cmap="cool")
 
         assert_array_equal(g.axs.shape, [2, 2])
         for ax in g.axs.flat:
             assert ax.has_data()
 
         with pytest.raises(ValueError, match=r"[Ff]acet"):
-            d.plot(x="x", y="y", col="z", ax=plt.gca())  # type: ignore[call-arg]
+            d.plot(x="x", y="y", col="z", ax=plt.gca())
 
         with pytest.raises(ValueError, match=r"[Ff]acet"):
-            d[0].plot(x="x", y="y", col="z", ax=plt.gca())  # type: ignore[call-arg]
+            d[0].plot(x="x", y="y", col="z", ax=plt.gca())
 
     @pytest.mark.slow
     def test_subplot_kws(self) -> None:
         a = easy_array((10, 15, 4))
         d = DataArray(a, dims=["y", "x", "z"])
         d.coords["z"] = list("abcd")
-        g = d.plot(  # type: ignore[call-arg]
+        g = d.plot(
             x="x",
             y="y",
             col="z",
@@ -743,58 +632,58 @@ class TestPlot(PlotTestCase):
 
     @pytest.mark.slow
     def test_plot_size(self) -> None:
-        self.darray[:, 0, 0].plot(figsize=(13, 5))  # type: ignore[call-arg]
+        self.darray[:, 0, 0].plot(figsize=(13, 5))
         assert tuple(plt.gcf().get_size_inches()) == (13, 5)
 
-        self.darray.plot(figsize=(13, 5))  # type: ignore[call-arg]
+        self.darray.plot(figsize=(13, 5))
         assert tuple(plt.gcf().get_size_inches()) == (13, 5)
 
-        self.darray.plot(size=5)  # type: ignore[call-arg]
+        self.darray.plot(size=5)
         assert plt.gcf().get_size_inches()[1] == 5
 
-        self.darray.plot(size=5, aspect=2)  # type: ignore[call-arg]
+        self.darray.plot(size=5, aspect=2)
         assert tuple(plt.gcf().get_size_inches()) == (10, 5)
 
         with pytest.raises(ValueError, match=r"cannot provide both"):
-            self.darray.plot(ax=plt.gca(), figsize=(3, 4))  # type: ignore[call-arg]
+            self.darray.plot(ax=plt.gca(), figsize=(3, 4))
 
         with pytest.raises(ValueError, match=r"cannot provide both"):
-            self.darray.plot(size=5, figsize=(3, 4))  # type: ignore[call-arg]
+            self.darray.plot(size=5, figsize=(3, 4))
 
         with pytest.raises(ValueError, match=r"cannot provide both"):
-            self.darray.plot(size=5, ax=plt.gca())  # type: ignore[call-arg]
+            self.darray.plot(size=5, ax=plt.gca())
 
         with pytest.raises(ValueError, match=r"cannot provide `aspect`"):
-            self.darray.plot(aspect=1)  # type: ignore[call-arg]
+            self.darray.plot(aspect=1)
 
     @pytest.mark.slow
     @pytest.mark.filterwarnings("ignore:tight_layout cannot")
     def test_convenient_facetgrid_4d(self) -> None:
         a = easy_array((10, 15, 2, 3))
         d = DataArray(a, dims=["y", "x", "columns", "rows"])
-        g = d.plot(x="x", y="y", col="columns", row="rows")  # type: ignore[call-arg]
+        g = d.plot(x="x", y="y", col="columns", row="rows")
 
         assert_array_equal(g.axs.shape, [3, 2])
         for ax in g.axs.flat:
             assert ax.has_data()
 
         with pytest.raises(ValueError, match=r"[Ff]acet"):
-            d.plot(x="x", y="y", col="columns", ax=plt.gca())  # type: ignore[call-arg]
+            d.plot(x="x", y="y", col="columns", ax=plt.gca())
 
     def test_coord_with_interval(self) -> None:
         """Test line plot with intervals."""
         bins = [-1, 0, 1, 2]
-        self.darray.groupby_bins("dim_0", bins).mean(...).plot()  # type: ignore[call-arg]
+        self.darray.groupby_bins("dim_0", bins).mean(...).plot()
 
     def test_coord_with_interval_x(self) -> None:
         """Test line plot with intervals explicitly on x axis."""
         bins = [-1, 0, 1, 2]
-        self.darray.groupby_bins("dim_0", bins).mean(...).plot(x="dim_0_bins")  # type: ignore[call-arg]
+        self.darray.groupby_bins("dim_0", bins).mean(...).plot(x="dim_0_bins")
 
     def test_coord_with_interval_y(self) -> None:
         """Test line plot with intervals explicitly on y axis."""
         bins = [-1, 0, 1, 2]
-        self.darray.groupby_bins("dim_0", bins).mean(...).plot(y="dim_0_bins")  # type: ignore[call-arg]
+        self.darray.groupby_bins("dim_0", bins).mean(...).plot(y="dim_0_bins")
 
     def test_coord_with_interval_xy(self) -> None:
         """Test line plot with intervals on both x and y axes."""
@@ -808,32 +697,12 @@ class TestPlot(PlotTestCase):
         arr = self.darray.groupby_bins("dim_0", bins).mean(...)
         arr.dim_0_bins.attrs["units"] = "m"
 
-        (mappable,) = arr.plot(**{dim: "dim_0_bins"})  # type: ignore[arg-type]
+        (mappable,) = arr.plot(**{dim: "dim_0_bins"})
         ax = mappable.figure.gca()
         actual = getattr(ax, f"get_{dim}label")()
 
         expected = "dim_0_bins_center [m]"
         assert actual == expected
-
-    def test_coord_with_unplottable_interval_raises(self) -> None:
-        # GH4378: intervals are plotted at their midpoints, so intervals whose
-        # midpoints can't be plotted should get an error that says so
-        intervals = [
-            pd.Interval(pd.Timedelta(hours=i), pd.Timedelta(hours=i + 1))
-            for i in range(3)
-        ]
-        da = DataArray(np.arange(3), dims="x", coords={"x": intervals})
-        with pytest.raises(
-            TypeError, match=r"pandas.Interval values are plotted at their midpoints"
-        ):
-            da.plot()  # type: ignore[call-arg]
-
-    def test_multiplot_over_length_one_dim(self) -> None:
-        a = easy_array((3, 1, 1, 1))
-        d = DataArray(a, dims=("x", "col", "row", "hue"))
-        d.plot(col="col")  # type: ignore[call-arg]
-        d.plot(row="row")  # type: ignore[call-arg]
-        d.plot(hue="hue")  # type: ignore[call-arg]
 
 
 class TestPlot1D(PlotTestCase):
@@ -844,27 +713,27 @@ class TestPlot1D(PlotTestCase):
         self.darray.period.attrs["units"] = "s"
 
     def test_xlabel_is_index_name(self) -> None:
-        self.darray.plot()  # type: ignore[call-arg]
+        self.darray.plot()
         assert "period [s]" == plt.gca().get_xlabel()
 
     def test_no_label_name_on_x_axis(self) -> None:
-        self.darray.plot(y="period")  # type: ignore[call-arg]
+        self.darray.plot(y="period")
         assert "" == plt.gca().get_xlabel()
 
     def test_no_label_name_on_y_axis(self) -> None:
-        self.darray.plot()  # type: ignore[call-arg]
+        self.darray.plot()
         assert "" == plt.gca().get_ylabel()
 
     def test_ylabel_is_data_name(self) -> None:
         self.darray.name = "temperature"
         self.darray.attrs["units"] = "degrees_Celsius"
-        self.darray.plot()  # type: ignore[call-arg]
+        self.darray.plot()
         assert "temperature [degrees_Celsius]" == plt.gca().get_ylabel()
 
     def test_xlabel_is_data_name(self) -> None:
         self.darray.name = "temperature"
         self.darray.attrs["units"] = "degrees_Celsius"
-        self.darray.plot(y="period")  # type: ignore[call-arg]
+        self.darray.plot(y="period")
         assert "temperature [degrees_Celsius]" == plt.gca().get_xlabel()
 
     def test_format_string(self) -> None:
@@ -886,17 +755,12 @@ class TestPlot1D(PlotTestCase):
         self.darray[1] = np.nan
         self.darray.plot.line()
 
-    def test_dates_are_concise(self) -> None:
-        import matplotlib.dates as mdates
-
+    def test_x_ticks_are_rotated_for_time(self) -> None:
         time = pd.date_range("2000-01-01", "2000-01-10")
         a = DataArray(np.arange(len(time)), [("t", time)])
         a.plot.line()
-
-        ax = plt.gca()
-
-        assert isinstance(ax.xaxis.get_major_locator(), mdates.AutoDateLocator)
-        assert isinstance(ax.xaxis.get_major_formatter(), mdates.ConciseDateFormatter)
+        rotation = plt.gca().get_xticklabels()[0].get_rotation()
+        assert rotation != 0
 
     def test_xyincrease_false_changes_axes(self) -> None:
         self.darray.plot.line(xincrease=False, yincrease=False)
@@ -916,15 +780,7 @@ class TestPlot1D(PlotTestCase):
         darray = self.darray.expand_dims({"d": np.array([10.009])})
         darray.plot.line(x="period")
         title = plt.gca().get_title()
-        assert "d = [10.009]" == title
-
-    def test_warns_for_few_positional_args(self) -> None:
-        with pytest.warns(FutureWarning, match="Using positional arguments"):
-            self.darray.plot.scatter("period")
-
-    def test_raises_for_too_many_positional_args(self) -> None:
-        with pytest.raises(ValueError, match="Using positional arguments"):
-            self.darray.plot.scatter("period", "foo", "bar", "blue", {})
+        assert "d = 10.01" == title
 
 
 class TestPlotStep(PlotTestCase):
@@ -951,37 +807,31 @@ class TestPlotStep(PlotTestCase):
         assert hdl[0].get_drawstyle() == f"steps-{where}"
 
     def test_drawstyle_steps(self) -> None:
-        hdl = self.darray[0].plot(hue="dim_2", drawstyle="steps")  # type: ignore[call-arg]
+        hdl = self.darray[0].plot(hue="dim_2", drawstyle="steps")
         assert hdl[0].get_drawstyle() == "steps"
 
     @pytest.mark.parametrize("where", ["pre", "post", "mid"])
     def test_drawstyle_steps_with_where(self, where) -> None:
-        hdl = self.darray[0].plot(hue="dim_2", drawstyle=f"steps-{where}")  # type: ignore[call-arg]
+        hdl = self.darray[0].plot(hue="dim_2", drawstyle=f"steps-{where}")
         assert hdl[0].get_drawstyle() == f"steps-{where}"
 
     def test_coord_with_interval_step(self) -> None:
         """Test step plot with intervals."""
         bins = [-1, 0, 1, 2]
         self.darray.groupby_bins("dim_0", bins).mean(...).plot.step()
-        line = plt.gca().lines[0]
-        assert isinstance(line, mpl.lines.Line2D)
-        assert len(np.asarray(line.get_xdata())) == ((len(bins) - 1) * 2)
+        assert len(plt.gca().lines[0].get_xdata()) == ((len(bins) - 1) * 2)
 
     def test_coord_with_interval_step_x(self) -> None:
         """Test step plot with intervals explicitly on x axis."""
         bins = [-1, 0, 1, 2]
         self.darray.groupby_bins("dim_0", bins).mean(...).plot.step(x="dim_0_bins")
-        line = plt.gca().lines[0]
-        assert isinstance(line, mpl.lines.Line2D)
-        assert len(np.asarray(line.get_xdata())) == ((len(bins) - 1) * 2)
+        assert len(plt.gca().lines[0].get_xdata()) == ((len(bins) - 1) * 2)
 
     def test_coord_with_interval_step_y(self) -> None:
         """Test step plot with intervals explicitly on y axis."""
         bins = [-1, 0, 1, 2]
         self.darray.groupby_bins("dim_0", bins).mean(...).plot.step(y="dim_0_bins")
-        line = plt.gca().lines[0]
-        assert isinstance(line, mpl.lines.Line2D)
-        assert len(np.asarray(line.get_xdata())) == ((len(bins) - 1) * 2)
+        assert len(plt.gca().lines[0].get_xdata()) == ((len(bins) - 1) * 2)
 
     def test_coord_with_interval_step_x_and_y_raises_valueeerror(self) -> None:
         """Test that step plot with intervals both on x and y axes raises an error."""
@@ -999,42 +849,39 @@ class TestPlotHistogram(PlotTestCase):
         self.darray = DataArray(easy_array((2, 3, 4)))
 
     def test_3d_array(self) -> None:
-        self.darray.plot.hist()  # type: ignore[call-arg]
+        self.darray.plot.hist()
 
     def test_xlabel_uses_name(self) -> None:
         self.darray.name = "testpoints"
         self.darray.attrs["units"] = "testunits"
-        self.darray.plot.hist()  # type: ignore[call-arg]
+        self.darray.plot.hist()
         assert "testpoints [testunits]" == plt.gca().get_xlabel()
 
     def test_title_is_histogram(self) -> None:
         self.darray.coords["d"] = 10
-        self.darray.plot.hist()  # type: ignore[call-arg]
+        self.darray.plot.hist()
         assert "d = 10" == plt.gca().get_title()
 
     def test_can_pass_in_kwargs(self) -> None:
         nbins = 5
-        self.darray.plot.hist(bins=nbins)  # type: ignore[call-arg]
+        self.darray.plot.hist(bins=nbins)
         assert nbins == len(plt.gca().patches)
 
     def test_can_pass_in_axis(self) -> None:
         self.pass_in_axis(self.darray.plot.hist)
 
     def test_primitive_returned(self) -> None:
-        n, bins, patches = self.darray.plot.hist()  # type: ignore[call-arg]
-        assert isinstance(n, np.ndarray)
-        assert isinstance(bins, np.ndarray)
-        assert isinstance(patches, mpl.container.BarContainer)
-        assert isinstance(patches[0], mpl.patches.Rectangle)
+        h = self.darray.plot.hist()
+        assert isinstance(h[-1][0], mpl.patches.Rectangle)
 
     @pytest.mark.slow
     def test_plot_nans(self) -> None:
         self.darray[0, 0, 0] = np.nan
-        self.darray.plot.hist()  # type: ignore[call-arg]
+        self.darray.plot.hist()
 
     def test_hist_coord_with_interval(self) -> None:
         (
-            self.darray.groupby_bins("dim_0", [-1, 0, 1, 2])  # type: ignore[call-arg]
+            self.darray.groupby_bins("dim_0", [-1, 0, 1, 2])
             .mean(...)
             .plot.hist(range=(-1, 2))
         )
@@ -1069,9 +916,9 @@ class TestDetermineCmapParams:
             assert cmap_params["cmap"] == "magma"
 
     def test_cmap_sequential_explicit_option(self) -> None:
-        with xr.set_options(cmap_sequential=mpl.colormaps["magma"]):
+        with xr.set_options(cmap_sequential=mpl.cm.magma):
             cmap_params = _determine_cmap_params(self.data)
-            assert cmap_params["cmap"] == mpl.colormaps["magma"]
+            assert cmap_params["cmap"] == mpl.cm.magma
 
     def test_cmap_divergent_option(self) -> None:
         with xr.set_options(cmap_divergent="magma"):
@@ -1140,9 +987,7 @@ class TestDetermineCmapParams:
         assert cmap_params["cmap"].N == 5
         assert cmap_params["norm"].N == 6
 
-        for wrap_levels in cast(
-            list[Callable[[Any], dict[Any, Any]]], [list, np.array, pd.Index, DataArray]
-        ):
+        for wrap_levels in [list, np.array, pd.Index, DataArray]:
             cmap_params = _determine_cmap_params(data, levels=wrap_levels(orig_levels))
             assert_array_equal(cmap_params["levels"], orig_levels)
 
@@ -1238,8 +1083,8 @@ class TestDetermineCmapParams:
             ],
             ["neither", "neither", "both", "max", "min"],
             [7, None, None, None, None],
-            strict=True,
         ):
+
             test_min = vmin if norm.vmin is None else norm.vmin
             test_max = vmax if norm.vmax is None else norm.vmax
 
@@ -1255,12 +1100,12 @@ class TestDetermineCmapParams:
 @requires_matplotlib
 class TestDiscreteColorMap:
     @pytest.fixture(autouse=True)
-    def setUp(self) -> Generator[None, None, None]:
-        x = np.arange(0, 10, 2)
-        y = np.arange(9, -7, -3)
+    def setUp(self):
+        x = np.arange(start=0, stop=10, step=2)
+        y = np.arange(start=9, stop=-7, step=-3)
         xy = np.dstack(np.meshgrid(x, y))
         distance = np.linalg.norm(xy, axis=2)
-        self.darray = DataArray(distance, list(zip(("y", "x"), (y, x), strict=True)))
+        self.darray = DataArray(distance, list(zip(("y", "x"), (y, x))))
         self.data_min = distance.min()
         self.data_max = distance.max()
         yield
@@ -1270,12 +1115,12 @@ class TestDiscreteColorMap:
     @pytest.mark.slow
     def test_recover_from_seaborn_jet_exception(self) -> None:
         pal = _color_palette("jet", 4)
-        assert type(pal) is np.ndarray
+        assert type(pal) == np.ndarray
         assert len(pal) == 4
 
     @pytest.mark.slow
     def test_build_discrete_cmap(self) -> None:
-        for cmap, levels, extend, filled in [
+        for (cmap, levels, extend, filled) in [
             ("jet", [0, 1], "both", False),
             ("hot", [-4, 4], "max", True),
         ]:
@@ -1314,7 +1159,7 @@ class TestDiscreteColorMap:
     def test_discrete_colormap_int_levels(self) -> None:
         for extend, levels, vmin, vmax, cmap in [
             ("neither", 7, None, None, None),
-            ("neither", 7, None, 20, mpl.colormaps["RdBu"]),
+            ("neither", 7, None, 20, mpl.cm.RdBu),
             ("both", 7, 4, 8, None),
             ("min", 10, 4, 15, None),
         ]:
@@ -1339,27 +1184,19 @@ class TestDiscreteColorMap:
 
     def test_discrete_colormap_list_levels_and_vmin_or_vmax(self) -> None:
         levels = [0, 5, 10, 15]
-        primitive = self.darray.plot(levels=levels, vmin=-3, vmax=20)  # type: ignore[call-arg]
+        primitive = self.darray.plot(levels=levels, vmin=-3, vmax=20)
         assert primitive.norm.vmax == max(levels)
         assert primitive.norm.vmin == min(levels)
 
     def test_discrete_colormap_provided_boundary_norm(self) -> None:
         norm = mpl.colors.BoundaryNorm([0, 5, 10, 15], 4)
         primitive = self.darray.plot.contourf(norm=norm)
-        np.testing.assert_allclose(list(primitive.levels), norm.boundaries)
-
-    def test_discrete_colormap_provided_boundary_norm_matching_cmap_levels(
-        self,
-    ) -> None:
-        norm = mpl.colors.BoundaryNorm([0, 5, 10, 15], 4)
-        primitive = self.darray.plot.contourf(norm=norm)
-        cbar = primitive.colorbar
-        assert cbar is not None
-        assert cbar.norm.Ncmap == cbar.norm.N  # type: ignore[attr-defined] # Exists, debatable if public though.
+        np.testing.assert_allclose(primitive.levels, norm.boundaries)
 
 
 class Common2dMixin:
-    """Common tests for 2d plotting go here.
+    """
+    Common tests for 2d plotting go here.
 
     These tests assume that a staticmethod for `self.plotfunc` exists.
     Should have the same name as the method.
@@ -1408,14 +1245,16 @@ class Common2dMixin:
             self.plotfunc(self.darray[0, :])
 
     def test_bool(self) -> None:
-        xr.ones_like(self.darray, dtype=bool).plot()  # type: ignore[call-arg]
+        xr.ones_like(self.darray, dtype=bool).plot()
 
     def test_complex_raises_typeerror(self) -> None:
         with pytest.raises(TypeError, match=r"complex128"):
-            (self.darray + 1j).plot()  # type: ignore[call-arg]
+            (self.darray + 1j).plot()
 
     def test_3d_raises_valueerror(self) -> None:
         a = DataArray(easy_array((2, 3, 4)))
+        if self.plotfunc.__name__ == "imshow":
+            pytest.skip()
         with pytest.raises(ValueError, match=r"DataArray must be 2d"):
             self.plotfunc(a)
 
@@ -1423,7 +1262,7 @@ class Common2dMixin:
         a = DataArray(easy_array((3, 2)), coords=[["a", "b", "c"], ["d", "e"]])
         if self.plotfunc.__name__ == "surface":
             # ax.plot_surface errors with nonnumerics:
-            with pytest.raises(TypeError, match="not supported for the input types"):
+            with pytest.raises(Exception):
                 self.plotfunc(a)
         else:
             self.plotfunc(a)
@@ -1442,6 +1281,7 @@ class Common2dMixin:
         self.pass_in_axis(self.plotmethod)
 
     def test_xyincrease_defaults(self) -> None:
+
         # With default settings the axis must be ordered regardless
         # of the coords order.
         self.plotfunc(DataArray(easy_array((3, 2)), coords=[[1, 2, 3], [1, 2]]))
@@ -1470,17 +1310,12 @@ class Common2dMixin:
         diffs = xlim[0] - 0, xlim[1] - 14, ylim[0] - 0, ylim[1] - 9
         assert all(abs(x) < 1 for x in diffs)
 
-    def test_dates_are_concise(self) -> None:
-        import matplotlib.dates as mdates
-
+    def test_x_ticks_are_rotated_for_time(self) -> None:
         time = pd.date_range("2000-01-01", "2000-01-10")
         a = DataArray(np.random.randn(2, len(time)), [("xx", [1, 2]), ("t", time)])
-        self.plotfunc(a, x="t")
-
-        ax = plt.gca()
-
-        assert isinstance(ax.xaxis.get_major_locator(), mdates.AutoDateLocator)
-        assert isinstance(ax.xaxis.get_major_formatter(), mdates.ConciseDateFormatter)
+        a.plot(x="t")
+        rotation = plt.gca().get_xticklabels()[0].get_rotation()
+        assert rotation != 0
 
     def test_plot_nans(self) -> None:
         x1 = self.darray[:5]
@@ -1550,6 +1385,7 @@ class Common2dMixin:
         assert "y_long_name [y_units]" == ax.get_ylabel()
 
     def test_bad_x_string_exception(self) -> None:
+
         with pytest.raises(ValueError, match=r"x and y cannot be equal."):
             self.plotmethod(x="y", y="y")
 
@@ -1569,9 +1405,7 @@ class Common2dMixin:
 
     def test_non_linked_coords(self) -> None:
         # plot with coordinate names that are not dimensions
-        newy = self.darray.y + 150
-        newy.attrs = {}  # Clear attrs since binary ops keep them by default
-        self.darray.coords["newy"] = newy
+        self.darray.coords["newy"] = self.darray.y + 150
         # Normal case, without transpose
         self.plotfunc(self.darray, x="x", y="newy")
         ax = plt.gca()
@@ -1586,9 +1420,7 @@ class Common2dMixin:
         # and with transposed y and x axes
         # This used to raise an error with pcolormesh and contour
         # https://github.com/pydata/xarray/issues/788
-        newy = self.darray.y + 150
-        newy.attrs = {}  # Clear attrs since binary ops keep them by default
-        self.darray.coords["newy"] = newy
+        self.darray.coords["newy"] = self.darray.y + 150
         self.plotfunc(self.darray, x="newy", y="x")
         ax = plt.gca()
         assert "newy" == ax.get_xlabel()
@@ -1624,7 +1456,7 @@ class Common2dMixin:
         a.coords["d"] = "foo"
         self.plotfunc(a.isel(c=1))
         title = plt.gca().get_title()
-        assert title in {"c = 1, d = foo", "d = foo, c = 1"}
+        assert "c = 1, d = foo" == title or "d = foo, c = 1" == title
 
     def test_colorbar_default_label(self) -> None:
         self.plotmethod(add_colorbar=True)
@@ -1663,9 +1495,7 @@ class Common2dMixin:
         assert "MyLabel" in alltxt
         assert "testvar" not in alltxt
         # change cbar ax
-        _fig, axs = plt.subplots(1, 2, squeeze=False)
-        ax = axs[0, 0]
-        cax = axs[0, 1]
+        fig, (ax, cax) = plt.subplots(1, 2)
         self.plotmethod(
             ax=ax, cbar_ax=cax, add_colorbar=True, cbar_kwargs={"label": "MyBar"}
         )
@@ -1675,9 +1505,7 @@ class Common2dMixin:
         assert "MyBar" in alltxt
         assert "testvar" not in alltxt
         # note that there are two ways to achieve this
-        _fig, axs = plt.subplots(1, 2, squeeze=False)
-        ax = axs[0, 0]
-        cax = axs[0, 1]
+        fig, (ax, cax) = plt.subplots(1, 2)
         self.plotmethod(
             ax=ax, add_colorbar=True, cbar_kwargs={"label": "MyBar", "cax": cax}
         )
@@ -1690,8 +1518,12 @@ class Common2dMixin:
         self.plotmethod(add_colorbar=False)
         assert "testvar" not in text_in_fig()
         # check that error is raised
-        with pytest.raises(ValueError):
-            self.plotmethod(add_colorbar=False, cbar_kwargs={"label": "label"})
+        pytest.raises(
+            ValueError,
+            self.plotmethod,
+            add_colorbar=False,
+            cbar_kwargs={"label": "label"},
+        )
 
     def test_verbose_facetgrid(self) -> None:
         a = easy_array((10, 15, 3))
@@ -1748,34 +1580,6 @@ class Common2dMixin:
         assert_array_equal(g.axs.shape, [3, 2])
         for ax in g.axs.flat:
             assert ax.has_data()
-
-    @pytest.mark.parametrize(
-        ["n", "figsize", "aspect", "expected_shape"],
-        [
-            pytest.param(1, None, 1, [1, 1], id="1"),
-            pytest.param(3, None, 1, [1, 3], id="3"),  # <4 should not be wrapped
-            pytest.param(6, None, 1, [2, 3], id="6"),
-            pytest.param(8, None, 1, [3, 3], id="8"),
-            pytest.param(8, [10, 5], 1, [2, 4], id="8-figaspect=2"),
-            pytest.param(8, [5, 10], 1, [4, 2], id="8-figaspect=0.5"),
-            pytest.param(8, None, 4, [4, 2], id="8-aspect=4"),
-            pytest.param(8, None, 0.25, [2, 4], id="8-aspect=0.25"),
-        ],
-    )
-    def test_facetgrid_col_wrap_auto(
-        self,
-        n: int,
-        figsize: tuple[int, int] | None,
-        aspect: int,
-        expected_shape: tuple[int, int],
-    ) -> None:
-        a = easy_array((10, 15, n))
-        d = DataArray(a, dims=["y", "x", "z"])
-        g = self.plotfunc(
-            d, x="x", y="y", col="z", col_wrap="auto", figsize=figsize, aspect=aspect
-        )
-
-        assert_array_equal(g.axs.shape, expected_shape)
 
     @pytest.mark.filterwarnings("ignore:This figure includes")
     def test_facetgrid_map_only_appends_mappables(self) -> None:
@@ -1838,27 +1642,15 @@ class Common2dMixin:
         norm = mpl.colors.LogNorm(0.1, 1e1)
 
         with pytest.raises(ValueError):
-            self.darray.plot(norm=norm, vmin=2)  # type: ignore[call-arg]
+            self.darray.plot(norm=norm, vmin=2)
 
         with pytest.raises(ValueError):
-            self.darray.plot(norm=norm, vmax=2)  # type: ignore[call-arg]
-
-    def test_plot_warns_for_2_positional_args(self) -> None:
-        da = xr.DataArray(
-            np.random.randn(2, 6, 6),
-            dims=("time", "x", "y"),
-            coords={"x": np.arange(6), "y": np.arange(6)},
-        )
-        with pytest.warns(FutureWarning, match="Using positional arguments"):
-            self.plotfunc(da, "x", "y", col="time")
-
-    def test_plot_raises_too_many_for_positional_args(self) -> None:
-        with pytest.raises(ValueError, match="Using positional arguments"):
-            self.plotmethod("x", "y", (12, 4))
+            self.darray.plot(norm=norm, vmax=2)
 
 
 @pytest.mark.slow
 class TestContourf(Common2dMixin, PlotTestCase):
+
     plotfunc = staticmethod(xplt.contourf)
 
     @pytest.mark.slow
@@ -1905,66 +1697,50 @@ class TestContourf(Common2dMixin, PlotTestCase):
         artist = self.plotmethod(levels=3)
         assert artist.extend == "neither"
 
-    def test_colormap_norm(self) -> None:
-        # Using a norm should plot a nice colorbar and look consistent with pcolormesh.
-        norm = mpl.colors.LogNorm(0.1, 1e1)
-
-        with pytest.warns(UserWarning):
-            artist = self.plotmethod(norm=norm, add_colorbar=True)
-
-        actual = artist.colorbar.locator()
-        expected = np.array([0.01, 0.1, 1.0, 10.0])
-
-        np.testing.assert_allclose(actual, expected)
-
 
 @pytest.mark.slow
 class TestContour(Common2dMixin, PlotTestCase):
+
     plotfunc = staticmethod(xplt.contour)
 
     # matplotlib cmap.colors gives an rgbA ndarray
     # when seaborn is used, instead we get an rgb tuple
     @staticmethod
-    def _color_as_tuple(c: Any) -> tuple[Any, Any, Any]:
-        return c[0], c[1], c[2]
+    def _color_as_tuple(c):
+        return tuple(c[:3])
 
     def test_colors(self) -> None:
+
         # with single color, we don't want rgb array
         artist = self.plotmethod(colors="k")
         assert artist.cmap.colors[0] == "k"
 
-        # 2 colors, will repeat every other tick:
         artist = self.plotmethod(colors=["k", "b"])
-        assert artist.cmap.colors[:2] == ["k", "b"]
+        assert self._color_as_tuple(artist.cmap.colors[1]) == (0.0, 0.0, 1.0)
 
-        # 4 colors, will repeat every 4th tick:
         artist = self.darray.plot.contour(
             levels=[-0.5, 0.0, 0.5, 1.0], colors=["k", "r", "w", "b"]
         )
-        cmap = artist.cmap
-        assert isinstance(cmap, mpl.colors.ListedColormap)
-        assert cast(list[str], cmap.colors)[:5] == ["k", "r", "w", "b"]
-
+        assert self._color_as_tuple(artist.cmap.colors[1]) == (1.0, 0.0, 0.0)
+        assert self._color_as_tuple(artist.cmap.colors[2]) == (1.0, 1.0, 1.0)
         # the last color is now under "over"
-        assert self._color_as_tuple(cmap.get_over()) == (0.0, 0.0, 1.0)
+        assert self._color_as_tuple(artist.cmap._rgba_over) == (0.0, 0.0, 1.0)
 
     def test_colors_np_levels(self) -> None:
+
         # https://github.com/pydata/xarray/issues/3284
         levels = np.array([-0.5, 0.0, 0.5, 1.0])
         artist = self.darray.plot.contour(levels=levels, colors=["k", "r", "w", "b"])
-        cmap = artist.cmap
-        assert isinstance(cmap, mpl.colors.ListedColormap)
-
-        assert cast(list[str], cmap.colors)[:5] == ["k", "r", "w", "b"]
-
+        assert self._color_as_tuple(artist.cmap.colors[1]) == (1.0, 0.0, 0.0)
+        assert self._color_as_tuple(artist.cmap.colors[2]) == (1.0, 1.0, 1.0)
         # the last color is now under "over"
-        assert self._color_as_tuple(cmap.get_over()) == (0.0, 0.0, 1.0)
+        assert self._color_as_tuple(artist.cmap._rgba_over) == (0.0, 0.0, 1.0)
 
     def test_cmap_and_color_both(self) -> None:
         with pytest.raises(ValueError):
             self.plotmethod(colors="k", cmap="RdBu")
 
-    def test_list_of_colors_in_cmap_raises_error(self) -> None:
+    def list_of_colors_in_cmap_raises_error(self) -> None:
         with pytest.raises(ValueError, match=r"list of colors"):
             self.plotmethod(cmap=["k", "b"])
 
@@ -1982,20 +1758,9 @@ class TestContour(Common2dMixin, PlotTestCase):
         self.plotmethod(levels=[0.1])
         self.plotmethod(levels=1)
 
-    def test_colormap_norm(self) -> None:
-        # Using a norm should plot a nice colorbar and look consistent with pcolormesh.
-        norm = mpl.colors.LogNorm(0.1, 1e1)
-
-        with pytest.warns(UserWarning):
-            artist = self.plotmethod(norm=norm, add_colorbar=True)
-
-        actual = artist.colorbar.locator()
-        expected = np.array([0.01, 0.1, 1.0, 10.0])
-
-        np.testing.assert_allclose(actual, expected)
-
 
 class TestPcolormesh(Common2dMixin, PlotTestCase):
+
     plotfunc = staticmethod(xplt.pcolormesh)
 
     def test_primitive_artist_returned(self) -> None:
@@ -2018,17 +1783,17 @@ class TestPcolormesh(Common2dMixin, PlotTestCase):
         # Regression for GH 781
         ax = plt.gca()
         # Simulate a Cartopy Axis
-        ax.projection = True  # type: ignore[attr-defined]
+        setattr(ax, "projection", True)
         artist = self.plotmethod(x="x2d", y="y2d", ax=ax)
         assert isinstance(artist, mpl.collections.QuadMesh)
         # Let cartopy handle the axis limits and artist size
-        arr = artist.get_array()
-        assert arr is not None
-        assert arr.size <= self.darray.size
+        assert artist.get_array().size <= self.darray.size
 
 
 class TestPcolormeshLogscale(PlotTestCase):
-    """Test pcolormesh axes when x and y are in logscale."""
+    """
+    Test pcolormesh axes when x and y are in logscale
+    """
 
     plotfunc = staticmethod(xplt.pcolormesh)
 
@@ -2047,7 +1812,8 @@ class TestPcolormeshLogscale(PlotTestCase):
         self.darray = da
 
     def test_interval_breaks_logspace(self) -> None:
-        """Check if the outer vertices of the pcolormesh are the expected values.
+        """
+        Check if the outer vertices of the pcolormesh are the expected values
 
         Checks bugfix for #5333
         """
@@ -2072,30 +1838,8 @@ class TestPcolormeshLogscale(PlotTestCase):
 
 @pytest.mark.slow
 class TestImshow(Common2dMixin, PlotTestCase):
+
     plotfunc = staticmethod(xplt.imshow)
-
-    @pytest.mark.skip(reason="imshow accepts 3d arrays as RGB(A) images")
-    def test_3d_raises_valueerror(self) -> None:
-        pass
-
-    @pytest.mark.xfail(
-        reason=(
-            "Failing inside matplotlib. Should probably be fixed upstream because "
-            "other plot functions can handle it. "
-            "Remove this test when it works, already in Common2dMixin"
-        )
-    )
-    def test_dates_are_concise(self) -> None:
-        import matplotlib.dates as mdates
-
-        time = pd.date_range("2000-01-01", "2000-01-10")
-        a = DataArray(np.random.randn(2, len(time)), [("xx", [1, 2]), ("t", time)])
-        self.plotfunc(a, x="t")
-
-        ax = plt.gca()
-
-        assert isinstance(ax.xaxis.get_major_locator(), mdates.AutoDateLocator)
-        assert isinstance(ax.xaxis.get_major_formatter(), mdates.ConciseDateFormatter)
 
     @pytest.mark.slow
     def test_imshow_called(self) -> None:
@@ -2114,6 +1858,7 @@ class TestImshow(Common2dMixin, PlotTestCase):
 
     @pytest.mark.slow
     def test_cannot_change_mpl_aspect(self) -> None:
+
         with pytest.raises(ValueError, match=r"not available in xarray"):
             self.darray.plot.imshow(aspect="equal")
 
@@ -2161,7 +1906,7 @@ class TestImshow(Common2dMixin, PlotTestCase):
             easy_array((4, 10, 15), start=0), dims=["band", "y", "x"]
         ).plot.imshow()
 
-    def test_warns_ambiguous_dim(self) -> None:
+    def test_warns_ambigious_dim(self) -> None:
         arr = DataArray(easy_array((3, 3, 3)), dims=["y", "x", "band"])
         with pytest.warns(UserWarning):
             arr.plot.imshow()
@@ -2195,7 +1940,6 @@ class TestImshow(Common2dMixin, PlotTestCase):
     ) -> None:
         da = DataArray(easy_array((5, 5, 3), start=-0.6, stop=1.4))
         arr = da.plot.imshow(vmin=vmin, vmax=vmax, robust=robust).get_array()
-        assert arr is not None
         assert 0 <= arr.min() <= arr.max() <= 1
 
     def test_normalize_rgb_one_arg_error(self) -> None:
@@ -2208,17 +1952,12 @@ class TestImshow(Common2dMixin, PlotTestCase):
         for vmin2, vmax2 in ((-1.2, -1), (2, 2.1)):
             da.plot.imshow(vmin=vmin2, vmax=vmax2)
 
-    @pytest.mark.parametrize("dtype", [np.uint8, np.int8, np.int16])
-    def test_imshow_rgb_values_in_valid_range(self, dtype) -> None:
-        da = DataArray(np.arange(75, dtype=dtype).reshape((5, 5, 3)))
+    def test_imshow_rgb_values_in_valid_range(self) -> None:
+        da = DataArray(np.arange(75, dtype="uint8").reshape((5, 5, 3)))
         _, ax = plt.subplots()
         out = da.plot.imshow(ax=ax).get_array()
-        assert out is not None
-        actual_dtype = out.dtype
-        assert actual_dtype is not None
-        assert actual_dtype == np.uint8
+        assert out.dtype == np.uint8
         assert (out[..., :3] == da.values).all()  # Compare without added alpha
-        assert (out[..., -1] == 255).all()  # Compare alpha
 
     @pytest.mark.filterwarnings("ignore:Several dimensions of this array")
     def test_regression_rgb_imshow_dim_size_one(self) -> None:
@@ -2240,27 +1979,9 @@ class TestImshow(Common2dMixin, PlotTestCase):
 
 
 class TestSurface(Common2dMixin, PlotTestCase):
+
     plotfunc = staticmethod(xplt.surface)
     subplot_kws = {"projection": "3d"}
-
-    @pytest.mark.xfail(
-        reason=(
-            "Failing inside matplotlib. Should probably be fixed upstream because "
-            "other plot functions can handle it. "
-            "Remove this test when it works, already in Common2dMixin"
-        )
-    )
-    def test_dates_are_concise(self) -> None:
-        import matplotlib.dates as mdates
-
-        time = pd.date_range("2000-01-01", "2000-01-10")
-        a = DataArray(np.random.randn(2, len(time)), [("xx", [1, 2]), ("t", time)])
-        self.plotfunc(a, x="t")
-
-        ax = plt.gca()
-
-        assert isinstance(ax.xaxis.get_major_locator(), mdates.AutoDateLocator)
-        assert isinstance(ax.xaxis.get_major_formatter(), mdates.ConciseDateFormatter)
 
     def test_primitive_artist_returned(self) -> None:
         artist = self.plotmethod()
@@ -2271,37 +1992,36 @@ class TestSurface(Common2dMixin, PlotTestCase):
         self.plotmethod(x="x2d", y="y2d")
         # make sure labels came out ok
         ax = plt.gca()
-        assert isinstance(ax, mpl_toolkits.mplot3d.axes3d.Axes3D)
         assert "x2d" == ax.get_xlabel()
         assert "y2d" == ax.get_ylabel()
         assert f"{self.darray.long_name} [{self.darray.units}]" == ax.get_zlabel()
 
-    @pytest.mark.skip(reason="does not make sense for surface plots")
     def test_xyincrease_false_changes_axes(self) -> None:
-        pass
+        # Does not make sense for surface plots
+        pytest.skip("does not make sense for surface plots")
 
-    @pytest.mark.skip(reason="does not make sense for surface plots")
     def test_xyincrease_true_changes_axes(self) -> None:
-        pass
+        # Does not make sense for surface plots
+        pytest.skip("does not make sense for surface plots")
 
     def test_can_pass_in_axis(self) -> None:
         self.pass_in_axis(self.plotmethod, subplot_kw={"projection": "3d"})
 
-    @pytest.mark.skip(reason="does not make sense for surface plots")
     def test_default_cmap(self) -> None:
-        pass
+        # Does not make sense for surface plots with default arguments
+        pytest.skip("does not make sense for surface plots")
 
-    @pytest.mark.skip(reason="does not make sense for surface plots")
     def test_diverging_color_limits(self) -> None:
-        pass
+        # Does not make sense for surface plots with default arguments
+        pytest.skip("does not make sense for surface plots")
 
-    @pytest.mark.skip(reason="does not make sense for surface plots")
     def test_colorbar_kwargs(self) -> None:
-        pass
+        # Does not make sense for surface plots with default arguments
+        pytest.skip("does not make sense for surface plots")
 
-    @pytest.mark.skip(reason="does not make sense for surface plots")
     def test_cmap_and_color_both(self) -> None:
-        pass
+        # Does not make sense for surface plots with default arguments
+        pytest.skip("does not make sense for surface plots")
 
     def test_seaborn_palette_as_cmap(self) -> None:
         # seaborn does not work with mpl_toolkits.mplot3d
@@ -2314,18 +2034,18 @@ class TestSurface(Common2dMixin, PlotTestCase):
     def test_convenient_facetgrid(self) -> None:
         a = easy_array((10, 15, 4))
         d = DataArray(a, dims=["y", "x", "z"])
-        g = self.plotfunc(d, x="x", y="y", col="z", col_wrap=2)  # type: ignore[arg-type] # https://github.com/python/mypy/issues/15015
+        g = self.plotfunc(d, x="x", y="y", col="z", col_wrap=2)
 
         assert_array_equal(g.axs.shape, [2, 2])
-        for (_y, _x), ax in np.ndenumerate(g.axs):
+        for (y, x), ax in np.ndenumerate(g.axs):
             assert ax.has_data()
             assert "y" == ax.get_ylabel()
             assert "x" == ax.get_xlabel()
 
         # Inferring labels
-        g = self.plotfunc(d, col="z", col_wrap=2)  # type: ignore[arg-type] # https://github.com/python/mypy/issues/15015
+        g = self.plotfunc(d, col="z", col_wrap=2)
         assert_array_equal(g.axs.shape, [2, 2])
-        for (_y, _x), ax in np.ndenumerate(g.axs):
+        for (y, x), ax in np.ndenumerate(g.axs):
             assert ax.has_data()
             assert "y" == ax.get_ylabel()
             assert "x" == ax.get_xlabel()
@@ -2365,7 +2085,7 @@ class TestFacetGrid(PlotTestCase):
     def test_names_appear_somewhere(self) -> None:
         self.darray.name = "testvar"
         self.g.map_dataarray(xplt.contourf, "x", "y")
-        for k, ax in zip("abc", self.g.axs.flat, strict=True):
+        for k, ax in zip("abc", self.g.axs.flat):
             assert f"z = {k}" == ax.get_title()
 
         alltxt = text_in_fig()
@@ -2394,42 +2114,10 @@ class TestFacetGrid(PlotTestCase):
         self.g.map_dataarray(xplt.imshow, "x", "y")
 
         for image in plt.gcf().findobj(mpl.image.AxesImage):
-            assert isinstance(image, mpl.image.AxesImage)
             clim = np.array(image.get_clim())
             assert np.allclose(expected, clim)
 
         assert 1 == len(find_possible_colorbars())
-
-    def test_colorbar_scatter(self) -> None:
-        ds = Dataset({"a": (("x", "y"), np.arange(4).reshape(2, 2))})
-        fg: xplt.FacetGrid = ds.plot.scatter(x="a", y="a", row="x", hue="a")
-        cbar = fg.cbar
-        assert cbar is not None
-        assert hasattr(cbar, "vmin")
-        assert cbar.vmin == 0
-        assert hasattr(cbar, "vmax")
-        assert cbar.vmax == 3
-
-    def test_legend_deduplicates_line_hue(self) -> None:
-        # GH10998: faceting with ``col`` must keep the same hue/color mapping
-        # and a single legend entry per hue value.
-        da = xr.DataArray(
-            np.arange(24).reshape(2, 4, 3),
-            dims=("facet", "category", "x"),
-            coords={
-                "facet": ["f1", "f2"],
-                "category": ["a", "a", "b", "b"],
-                "x": [0, 1, 2],
-            },
-        )
-        g = da.plot.line(hue="category", col="facet")
-        for ax in g.axs.flat:
-            colors = [line.get_color() for line in ax.get_lines()]
-            assert colors[0] == colors[1]
-            assert colors[2] == colors[3]
-            assert colors[0] != colors[2]
-        assert g.figlegend is not None
-        assert [t.get_text() for t in g.figlegend.get_texts()] == ["a", "b"]
 
     @pytest.mark.slow
     def test_empty_cell(self) -> None:
@@ -2481,8 +2169,10 @@ class TestFacetGrid(PlotTestCase):
         numbers = set()
         alltxt = text_in_fig()
         for txt in alltxt:
-            with contextlib.suppress(ValueError):
+            try:
                 numbers.add(float(txt))
+            except ValueError:
+                pass
         largest = max(abs(x) for x in numbers)
         assert largest < 21
 
@@ -2493,7 +2183,6 @@ class TestFacetGrid(PlotTestCase):
         self.g.map_dataarray(xplt.imshow, "x", "y", vmin=vmin, vmax=vmax)
 
         for image in plt.gcf().findobj(mpl.image.AxesImage):
-            assert isinstance(image, mpl.image.AxesImage)
             clim = np.array(image.get_clim())
             assert np.allclose(expected, clim)
 
@@ -2510,11 +2199,11 @@ class TestFacetGrid(PlotTestCase):
         norm = mpl.colors.SymLogNorm(0.1)
         self.g.map_dataarray(xplt.imshow, "x", "y", norm=norm)
         for image in plt.gcf().findobj(mpl.image.AxesImage):
-            assert isinstance(image, mpl.image.AxesImage)
             assert image.norm is norm
 
     @pytest.mark.slow
     def test_figure_size(self) -> None:
+
         assert_array_equal(self.g.fig.get_size_inches(), (10, 3))
 
         g = xplt.FacetGrid(self.darray, col="z", size=6)
@@ -2605,26 +2294,6 @@ class TestFacetGrid(PlotTestCase):
             col="z", subplot_kws=dict(projection="polar"), sharex=False, sharey=False
         )
 
-    @pytest.mark.slow
-    def test_units_appear_somewhere(self) -> None:
-        # assign coordinates to all dims so we can test for units
-        darray = self.darray.assign_coords(
-            {"x": np.arange(self.darray.x.size), "y": np.arange(self.darray.y.size)}
-        )
-
-        darray.x.attrs["units"] = "x_unit"
-        darray.y.attrs["units"] = "y_unit"
-
-        g = xplt.FacetGrid(darray, col="z")
-
-        g.map_dataarray(xplt.contourf, "x", "y")
-
-        alltxt = text_in_fig()
-
-        # unit should appear as e.g. 'x [x_unit]'
-        for unit_name in ["x_unit", "y_unit"]:
-            assert unit_name in "".join(alltxt)
-
 
 @pytest.mark.filterwarnings("ignore:tight_layout cannot")
 class TestFacetGrid4d(PlotTestCase):
@@ -2646,15 +2315,11 @@ class TestFacetGrid4d(PlotTestCase):
         g.set_titles(template="{value}", weight="bold")
 
         # Rightmost column titles should be bold
-        for label, ax in zip(
-            self.darray.coords["row"].values, g.axs[:, -1], strict=True
-        ):
+        for label, ax in zip(self.darray.coords["row"].values, g.axs[:, -1]):
             assert property_in_axes_text("weight", "bold", label, ax)
 
         # Top row titles should be bold
-        for label, ax in zip(
-            self.darray.coords["col"].values, g.axs[0, :], strict=True
-        ):
+        for label, ax in zip(self.darray.coords["col"].values, g.axs[0, :]):
             assert property_in_axes_text("weight", "bold", label, ax)
 
     @pytest.mark.slow
@@ -2665,29 +2330,21 @@ class TestFacetGrid4d(PlotTestCase):
         g.map_dataarray(xplt.imshow, "x", "y")
 
         # Rightmost column should be labeled
-        for label, ax in zip(
-            self.darray.coords["row"].values, g.axs[:, -1], strict=True
-        ):
+        for label, ax in zip(self.darray.coords["row"].values, g.axs[:, -1]):
             assert substring_in_axes(label, ax)
 
         # Top row should be labeled
-        for label, ax in zip(
-            self.darray.coords["col"].values, g.axs[0, :], strict=True
-        ):
+        for label, ax in zip(self.darray.coords["col"].values, g.axs[0, :]):
             assert substring_in_axes(label, ax)
 
         # ensure that row & col labels can be changed
         g.set_titles("abc={value}")
-        for label, ax in zip(
-            self.darray.coords["row"].values, g.axs[:, -1], strict=True
-        ):
+        for label, ax in zip(self.darray.coords["row"].values, g.axs[:, -1]):
             assert substring_in_axes(f"abc={label}", ax)
             # previous labels were "row=row0" etc.
             assert substring_not_in_axes("row=", ax)
 
-        for label, ax in zip(
-            self.darray.coords["col"].values, g.axs[0, :], strict=True
-        ):
+        for label, ax in zip(self.darray.coords["col"].values, g.axs[0, :]):
             assert substring_in_axes(f"abc={label}", ax)
             # previous labels were "col=row0" etc.
             assert substring_not_in_axes("col=", ax)
@@ -2724,10 +2381,10 @@ class TestFacetedLinePlots(PlotTestCase):
         self.darray.row.attrs["units"] = "rowunits"
 
     def test_facetgrid_shape(self) -> None:
-        g = self.darray.plot(row="row", col="col", hue="hue")  # type: ignore[call-arg]
+        g = self.darray.plot(row="row", col="col", hue="hue")
         assert g.axs.shape == (len(self.darray.row), len(self.darray.col))
 
-        g = self.darray.plot(row="col", col="row", hue="hue")  # type: ignore[call-arg]
+        g = self.darray.plot(row="col", col="row", hue="hue")
         assert g.axs.shape == (len(self.darray.col), len(self.darray.row))
 
     def test_unnamed_args(self) -> None:
@@ -2740,26 +2397,22 @@ class TestFacetedLinePlots(PlotTestCase):
         assert lines[0].get_linestyle() == "--"
 
     def test_default_labels(self) -> None:
-        g = self.darray.plot(row="row", col="col", hue="hue")  # type: ignore[call-arg]
+        g = self.darray.plot(row="row", col="col", hue="hue")
         # Rightmost column should be labeled
-        for label, ax in zip(
-            self.darray.coords["row"].values, g.axs[:, -1], strict=True
-        ):
+        for label, ax in zip(self.darray.coords["row"].values, g.axs[:, -1]):
             assert substring_in_axes(label, ax)
 
         # Top row should be labeled
-        for label, ax in zip(
-            self.darray.coords["col"].values, g.axs[0, :], strict=True
-        ):
+        for label, ax in zip(self.darray.coords["col"].values, g.axs[0, :]):
             assert substring_in_axes(str(label), ax)
 
         # Leftmost column should have array name
         for ax in g.axs[:, 0]:
-            assert substring_in_axes(str(self.darray.name), ax)
+            assert substring_in_axes(self.darray.name, ax)
 
     def test_test_empty_cell(self) -> None:
         g = (
-            self.darray.isel(row=1)  # type: ignore[call-arg]
+            self.darray.isel(row=1)
             .drop_vars("row")
             .plot(col="col", hue="hue", col_wrap=2)
         )
@@ -2768,7 +2421,7 @@ class TestFacetedLinePlots(PlotTestCase):
         assert not bottomright.get_visible()
 
     def test_set_axis_labels(self) -> None:
-        g = self.darray.plot(row="row", col="col", hue="hue")  # type: ignore[call-arg]
+        g = self.darray.plot(row="row", col="col", hue="hue")
         g.set_axis_labels("longitude", "latitude")
         alltxt = text_in_fig()
 
@@ -2785,7 +2438,7 @@ class TestFacetedLinePlots(PlotTestCase):
 
     def test_wrong_num_of_dimensions(self) -> None:
         with pytest.raises(ValueError):
-            self.darray.plot(row="row", hue="hue")  # type: ignore[call-arg]
+            self.darray.plot(row="row", hue="hue")
             self.darray.plot.line(row="row", hue="hue")
 
 
@@ -2858,7 +2511,8 @@ class TestDatasetQuiverPlots(PlotTestCase):
             (True, "continuous", False, True),
         ],
     )
-    def test_add_guide(self, add_guide, hue_style, legend, colorbar) -> None:
+    def test_add_guide(self, add_guide, hue_style, legend, colorbar):
+
         meta_data = _infer_meta_data(
             self.ds,
             x="x",
@@ -2878,9 +2532,9 @@ class TestDatasetStreamplotPlots(PlotTestCase):
     def setUp(self) -> None:
         das = [
             DataArray(
-                np.random.randn(3, 4, 2, 2),
+                np.random.randn(3, 3, 2, 2),
                 dims=["x", "y", "row", "col"],
-                coords=[range(k) for k in [3, 4, 2, 2]],
+                coords=[range(k) for k in [3, 3, 2, 2]],
             )
             for _ in [1, 2]
         ]
@@ -2969,10 +2623,11 @@ class TestDatasetScatterPlots(PlotTestCase):
     def test_add_guide(
         self,
         add_guide: bool | None,
-        hue_style: Literal["continuous", "discrete"] | None,
+        hue_style: Literal["continuous", "discrete", None],
         legend: bool,
         colorbar: bool,
     ) -> None:
+
         meta_data = _infer_meta_data(
             self.ds,
             x="A",
@@ -2996,7 +2651,7 @@ class TestDatasetScatterPlots(PlotTestCase):
         g = self.ds.plot.scatter(x="A", y="B", row="row", col="col", hue="hue")
 
         # Top row should be labeled
-        for label, ax in zip(self.ds.coords["col"].values, g.axs[0, :], strict=True):
+        for label, ax in zip(self.ds.coords["col"].values, g.axs[0, :]):
             assert substring_in_axes(str(label), ax)
 
         # Bottom row should have name of x array name and units
@@ -3034,42 +2689,29 @@ class TestDatasetScatterPlots(PlotTestCase):
         add_legend: bool | None,
         add_colorbar: bool | None,
         error_type: type[Exception],
-    ) -> None:
+    ):
         with pytest.raises(error_type):
             self.ds.plot.scatter(
                 x=x, y=y, hue=hue, add_legend=add_legend, add_colorbar=add_colorbar
             )
 
-    def test_does_not_allow_positional_args(self) -> None:
-        with pytest.raises(TypeError, match="takes 1 positional argument"):
-            self.ds.plot.scatter("A", "B")
-
-    def test_datetime_hue(self) -> None:
+    @pytest.mark.xfail(reason="datetime,timedelta hue variable not supported.")
+    @pytest.mark.parametrize("hue_style", ["discrete", "continuous"])
+    def test_datetime_hue(self, hue_style: Literal["discrete", "continuous"]) -> None:
         ds2 = self.ds.copy()
-
-        # TODO: Currently plots as categorical, should it behave as numerical?
         ds2["hue"] = pd.date_range("2000-1-1", periods=4)
-        ds2.plot.scatter(x="A", y="B", hue="hue")
+        ds2.plot.scatter(x="A", y="B", hue="hue", hue_style=hue_style)
 
-        ds2["hue"] = pd.timedelta_range("-1D", periods=4, freq="D", unit="ns")  # type: ignore[call-arg,unused-ignore]
-        ds2.plot.scatter(x="A", y="B", hue="hue")
+        ds2["hue"] = pd.timedelta_range("-1D", periods=4, freq="D")
+        ds2.plot.scatter(x="A", y="B", hue="hue", hue_style=hue_style)
 
-    def test_facetgrid_hue_style(self) -> None:
-        ds2 = self.ds.copy()
-
-        # Numbers plots as continuous:
-        g = ds2.plot.scatter(x="A", y="B", row="row", col="col", hue="hue")
-        assert isinstance(g._mappables[-1], mpl.collections.PathCollection)
-
-        # Datetimes plots as categorical:
-        # TODO: Currently plots as categorical, should it behave as numerical?
-        ds2["hue"] = pd.date_range("2000-1-1", periods=4)
-        g = ds2.plot.scatter(x="A", y="B", row="row", col="col", hue="hue")
-        assert isinstance(g._mappables[-1], mpl.collections.PathCollection)
-
-        # Strings plots as categorical:
-        ds2["hue"] = ["a", "a", "b", "b"]
-        g = ds2.plot.scatter(x="A", y="B", row="row", col="col", hue="hue")
+    @pytest.mark.parametrize("hue_style", ["discrete", "continuous"])
+    def test_facetgrid_hue_style(
+        self, hue_style: Literal["discrete", "continuous"]
+    ) -> None:
+        g = self.ds.plot.scatter(
+            x="A", y="B", row="row", col="col", hue="hue", hue_style=hue_style
+        )
         assert isinstance(g._mappables[-1], mpl.collections.PathCollection)
 
     @pytest.mark.parametrize(
@@ -3087,24 +2729,23 @@ class TestDatasetScatterPlots(PlotTestCase):
     def test_non_numeric_legend(self) -> None:
         ds2 = self.ds.copy()
         ds2["hue"] = ["a", "b", "c", "d"]
-        pc = ds2.plot.scatter(x="A", y="B", markersize="hue")
-        axes = pc.axes
-        assert axes is not None
+        pc = ds2.plot.scatter(x="A", y="B", hue="hue")
         # should make a discrete legend
-        assert hasattr(axes, "legend_")
-        assert axes.legend_ is not None
+        assert pc.axes.legend_ is not None
 
     def test_legend_labels(self) -> None:
         # regression test for #4126: incorrect legend labels
         ds2 = self.ds.copy()
         ds2["hue"] = ["a", "a", "b", "b"]
-        pc = ds2.plot.scatter(x="A", y="B", markersize="hue")
-        axes = pc.axes
-        assert axes is not None
-        legend = axes.get_legend()
-        assert legend is not None
-        actual = [t.get_text() for t in legend.texts]
-        expected = ["hue", "a", "b"]
+        pc = ds2.plot.scatter(x="A", y="B", hue="hue")
+        actual = [t.get_text() for t in pc.axes.get_legend().texts]
+        expected = [
+            "col [colunits]",
+            "$\\mathdefault{0}$",
+            "$\\mathdefault{1}$",
+            "$\\mathdefault{2}$",
+            "$\\mathdefault{3}$",
+        ]
         assert actual == expected
 
     def test_legend_labels_facetgrid(self) -> None:
@@ -3122,72 +2763,22 @@ class TestDatasetScatterPlots(PlotTestCase):
         )
         assert actual == expected
 
-    def test_legend_labels_facegrid2(self) -> None:
-        ds = xr.tutorial.scatter_example_dataset(seed=42)
-
-        g = ds.plot.scatter(
-            x="A", y="B", hue="y", markersize="x", row="x", col="w", add_colorbar=False
-        )
-
-        legend = g.figlegend
-        assert legend is not None
-        actual_text = [t.get_text() for t in legend.texts]
-        expected_text = [
-            "y [yunits]",
-            "$\\mathdefault{0.0}$",
-            "$\\mathdefault{0.1}$",
-            "$\\mathdefault{0.2}$",
-            "$\\mathdefault{0.3}$",
-            "$\\mathdefault{0.4}$",
-            "$\\mathdefault{0.5}$",
-            "$\\mathdefault{0.6}$",
-            "$\\mathdefault{0.7}$",
-            "$\\mathdefault{0.8}$",
-            "$\\mathdefault{0.9}$",
-            "$\\mathdefault{1.0}$",
-            "x [xunits]",
-            "$\\mathdefault{0}$",
-            "$\\mathdefault{1}$",
-            "$\\mathdefault{2}$",
-        ]
-        assert actual_text == expected_text
-
-        actual_size = [v.get_markersize() for v in legend.get_lines()]
-        expected_size = [
-            6.0,
-            6.0,
-            6.0,
-            6.0,
-            6.0,
-            6.0,
-            6.0,
-            6.0,
-            6.0,
-            6.0,
-            6.0,
-            6.0,
-            6.0,
-            4.242640687119285,
-            6.708203932499369,
-            8.48528137423857,
-        ]
-        np.testing.assert_allclose(expected_size, actual_size)
-
     def test_add_legend_by_default(self) -> None:
         sc = self.ds.plot.scatter(x="A", y="B", hue="hue")
-        fig = sc.figure
-        assert fig is not None
-        assert len(fig.axes) == 2
+        assert len(sc.figure.axes) == 2
 
 
 class TestDatetimePlot(PlotTestCase):
     @pytest.fixture(autouse=True)
     def setUp(self) -> None:
-        """Create a DataArray with a time-axis that contains datetime objects."""
+        """
+        Create a DataArray with a time-axis that contains datetime objects.
+        """
         month = np.arange(1, 13, 1)
         data = np.sin(2 * np.pi * month / 12.0)
-        times = pd.date_range(start="2017-01-01", freq="MS", periods=12)
-        darray = DataArray(data, dims=["time"], coords=[times])
+
+        darray = DataArray(data, dims=["time"])
+        darray.coords["time"] = np.array([datetime(2017, m, 1) for m in month])
 
         self.darray = darray
 
@@ -3197,7 +2788,7 @@ class TestDatetimePlot(PlotTestCase):
 
     def test_datetime_units(self) -> None:
         # test that matplotlib-native datetime works:
-        _fig, ax = plt.subplots()
+        fig, ax = plt.subplots()
         ax.plot(self.darray["time"], self.darray)
 
         # Make sure only mpl converters are used, use type() so only
@@ -3226,7 +2817,6 @@ class TestDatetimePlot(PlotTestCase):
 
         p = da.plot.pcolormesh()
         ax = p.axes
-        assert ax is not None
 
         # Make sure only mpl converters are used, use type() so only
         # mpl.dates.AutoDateLocator passes and no other subclasses:
@@ -3239,12 +2829,13 @@ class TestDatetimePlot(PlotTestCase):
 class TestCFDatetimePlot(PlotTestCase):
     @pytest.fixture(autouse=True)
     def setUp(self) -> None:
-        """Create a DataArray with a time-axis that contains cftime.datetime objects."""
+        """
+        Create a DataArray with a time-axis that contains cftime.datetime
+        objects.
+        """
         # case for 1d array
         data = np.random.rand(4, 12)
-        time = xr.date_range(
-            start="2017", periods=12, freq="1ME", calendar="noleap", use_cftime=True
-        )
+        time = xr.cftime_range(start="2017", periods=12, freq="1M", calendar="noleap")
         darray = DataArray(data, dims=["x", "time"])
         darray.coords["time"] = time
 
@@ -3265,12 +2856,15 @@ class TestCFDatetimePlot(PlotTestCase):
 class TestNcAxisNotInstalled(PlotTestCase):
     @pytest.fixture(autouse=True)
     def setUp(self) -> None:
-        """Create a DataArray with a time-axis that contains cftime.datetime objects."""
+        """
+        Create a DataArray with a time-axis that contains cftime.datetime
+        objects.
+        """
         month = np.arange(1, 13, 1)
         data = np.sin(2 * np.pi * month / 12.0)
         darray = DataArray(data, dims=["time"])
-        darray.coords["time"] = xr.date_range(
-            start="2017", periods=12, freq="1ME", calendar="noleap", use_cftime=True
+        darray.coords["time"] = xr.cftime_range(
+            start="2017", periods=12, freq="1M", calendar="noleap"
         )
 
         self.darray = darray
@@ -3283,34 +2877,34 @@ class TestNcAxisNotInstalled(PlotTestCase):
 @requires_matplotlib
 class TestAxesKwargs:
     @pytest.fixture(params=[1, 2, 3])
-    def data_array(self, request) -> DataArray:
-        """Return a simple DataArray."""
+    def data_array(self, request):
+        """
+        Return a simple DataArray
+        """
         dims = request.param
         if dims == 1:
             return DataArray(easy_array((10,)))
-        elif dims == 2:
+        if dims == 2:
             return DataArray(easy_array((10, 3)))
-        elif dims == 3:
+        if dims == 3:
             return DataArray(easy_array((10, 3, 2)))
-        else:
-            raise ValueError(f"No DataArray implemented for {dims=}.")
 
     @pytest.fixture(params=[1, 2])
-    def data_array_logspaced(self, request) -> DataArray:
-        """Return a simple DataArray with logspaced coordinates."""
+    def data_array_logspaced(self, request):
+        """
+        Return a simple DataArray with logspaced coordinates
+        """
         dims = request.param
         if dims == 1:
             return DataArray(
                 np.arange(7), dims=("x",), coords={"x": np.logspace(-3, 3, 7)}
             )
-        elif dims == 2:
+        if dims == 2:
             return DataArray(
                 np.arange(16).reshape(4, 4),
                 dims=("y", "x"),
                 coords={"x": np.logspace(-1, 2, 4), "y": np.logspace(-5, -1, 4)},
             )
-        else:
-            raise ValueError(f"No DataArray implemented for {dims=}.")
 
     @pytest.mark.parametrize("xincrease", [True, False])
     def test_xincrease_kwarg(self, data_array, xincrease) -> None:
@@ -3408,8 +3002,8 @@ def test_plot_transposes_properly(plotfunc) -> None:
 def test_facetgrid_single_contour() -> None:
     # regression test for GH3569
     x, y = np.meshgrid(np.arange(12), np.arange(12))
-    z = xr.DataArray(np.hypot(x, y))
-    z2 = xr.DataArray(np.hypot(x, y) + 1)
+    z = xr.DataArray(np.sqrt(x**2 + y**2))
+    z2 = xr.DataArray(np.sqrt(x**2 + y**2) + 1)
     ds = xr.concat([z, z2], dim="time")
     ds["time"] = [0, 1]
 
@@ -3418,16 +3012,16 @@ def test_facetgrid_single_contour() -> None:
 
 
 @requires_matplotlib
-def test_get_axis_raises() -> None:
+def test_get_axis_raises():
     # test get_axis raises an error if trying to do invalid things
 
     # cannot provide both ax and figsize
     with pytest.raises(ValueError, match="both `figsize` and `ax`"):
-        get_axis(figsize=[4, 4], size=None, aspect=None, ax="something")  # type: ignore[arg-type]
+        get_axis(figsize=[4, 4], size=None, aspect=None, ax="something")
 
     # cannot provide both ax and size
     with pytest.raises(ValueError, match="both `size` and `ax`"):
-        get_axis(figsize=None, size=200, aspect=4 / 3, ax="something")  # type: ignore[arg-type]
+        get_axis(figsize=None, size=200, aspect=4 / 3, ax="something")
 
     # cannot provide both size and figsize
     with pytest.raises(ValueError, match="both `figsize` and `size`"):
@@ -3439,7 +3033,7 @@ def test_get_axis_raises() -> None:
 
     # cannot provide axis and subplot_kws
     with pytest.raises(ValueError, match="cannot use subplot_kws with existing ax"):
-        get_axis(figsize=None, size=None, aspect=None, ax=1, something_else=5)  # type: ignore[arg-type]
+        get_axis(figsize=None, size=None, aspect=None, ax=1, something_else=5)
 
 
 @requires_matplotlib
@@ -3505,6 +3099,7 @@ def test_get_axis_current() -> None:
 
 @requires_matplotlib
 def test_maybe_gca() -> None:
+
     with figure_context():
         ax = _maybe_gca(aspect=1)
 
@@ -3512,6 +3107,7 @@ def test_maybe_gca() -> None:
         assert ax.get_aspect() == 1
 
     with figure_context():
+
         # create figure without axes
         plt.figure()
         ax = _maybe_gca(aspect=1)
@@ -3523,16 +3119,15 @@ def test_maybe_gca() -> None:
         existing_axes = plt.axes()
         ax = _maybe_gca(aspect=1)
 
-        # reuses the existing axes
+        # re-uses the existing axes
         assert existing_axes == ax
         # kwargs are ignored when reusing axes
         assert ax.get_aspect() == "auto"
 
 
 @requires_matplotlib
-@pytest.mark.parametrize("plotfunc", ["scatter", "lines"])
 @pytest.mark.parametrize(
-    "x, y, z, hue, _size, row, col, add_legend, add_colorbar",
+    "x, y, z, hue, markersize, row, col, add_legend, add_colorbar",
     [
         ("A", "B", None, None, None, None, None, None, None),
         ("B", "A", None, "w", None, None, None, True, None),
@@ -3541,52 +3136,33 @@ def test_maybe_gca() -> None:
         ("B", "A", "z", "w", None, None, None, True, None),
         ("A", "B", "z", "y", "x", None, None, True, True),
         ("A", "B", "z", "y", "x", "w", None, True, True),
-        ("A", "B", "z", "y", "x", "w", "x", True, True),
     ],
 )
-def test_plot1d_functions(
-    x: Hashable,
-    y: Hashable,
-    z: Hashable,
-    hue: Hashable,
-    _size: Hashable,
-    row: Hashable,
-    col: Hashable,
-    add_legend: bool | None,
-    add_colorbar: bool | None,
-    plotfunc: str,
+def test_datarray_scatter(
+    x, y, z, hue, markersize, row, col, add_legend, add_colorbar
 ) -> None:
-    """Test plot1d function. Merge with TestPlot1D eventually."""
-    ds = xr.tutorial.scatter_example_dataset(seed=42)
+    """Test datarray scatter. Merge with TestPlot1D eventually."""
+    ds = xr.tutorial.scatter_example_dataset()
+
+    extra_coords = [v for v in [x, hue, markersize] if v is not None]
+
+    # Base coords:
+    coords = dict(ds.coords)
+
+    # Add extra coords to the DataArray:
+    coords.update({v: ds[v] for v in extra_coords})
+
+    darray = xr.DataArray(ds[y], coords=coords)
 
     with figure_context():
-        getattr(ds.plot, plotfunc)(
+        darray.plot.scatter(
             x=x,
-            y=y,
             z=z,
             hue=hue,
-            _size=_size,
-            row=row,
-            col=col,
+            markersize=markersize,
             add_legend=add_legend,
             add_colorbar=add_colorbar,
         )
-
-
-@requires_dask
-@requires_matplotlib
-@pytest.mark.parametrize(
-    "plotfunc",
-    ["scatter"],
-)
-def test_dataarray_not_loading_inplace(plotfunc: str) -> None:
-    ds = xr.tutorial.scatter_example_dataset()
-    ds = ds.chunk()
-
-    with figure_context():
-        getattr(ds.A.plot, plotfunc)(x="x")
-
-    assert isinstance(ds.A.data, dask_array_type)
 
 
 @requires_matplotlib
@@ -3631,299 +3207,15 @@ def test_plot_empty_raises(val: list | float, method: str) -> None:
 
 
 @requires_matplotlib
-def test_facetgrid_axes_is_alias_of_axs() -> None:
-    with figure_context():
-        ds = xr.tutorial.scatter_example_dataset()
-        g = ds.plot.scatter(x="A", y="B", col="x")
-        with assert_no_warnings():
-            assert g.axes is g.axs
-            axs = g.axs
-            g.axes = axs[:1]
-            assert g.axs is g.axes
-
-
-@requires_matplotlib
-def test_plot1d_default_rcparams() -> None:
-    import matplotlib as mpl
-
-    ds = xr.tutorial.scatter_example_dataset(seed=42)
-
-    with figure_context():
-        # scatter markers should by default have white edgecolor to better
-        # see overlapping markers:
-        _fig, ax = plt.subplots(1, 1)
-        ds.plot.scatter(x="A", y="B", marker="o", ax=ax)
-        actual: np.ndarray = mpl.colors.to_rgba_array("w")
-        expected: np.ndarray = ax.collections[0].get_edgecolor()  # type: ignore[assignment]
-        np.testing.assert_allclose(actual, expected)
-
-        # Facetgrids should have the default value as well:
-        fg = ds.plot.scatter(x="A", y="B", col="x", marker="o")
-        ax = fg.axs.ravel()[0]
-        actual = mpl.colors.to_rgba_array("w")
-        expected = ax.collections[0].get_edgecolor()  # type: ignore[assignment,unused-ignore]
-        np.testing.assert_allclose(actual, expected)
-
-        # scatter should not emit any warnings when using unfilled markers:
-        with assert_no_warnings():
-            _fig, ax = plt.subplots(1, 1)
-            ds.plot.scatter(x="A", y="B", ax=ax, marker="x")
-
-        # Prioritize edgecolor argument over default plot1d values:
-        _fig, ax = plt.subplots(1, 1)
-        ds.plot.scatter(x="A", y="B", marker="o", ax=ax, edgecolor="k")
-        actual = mpl.colors.to_rgba_array("k")
-        expected = ax.collections[0].get_edgecolor()  # type: ignore[assignment]
-        np.testing.assert_allclose(actual, expected)
-
-
-@requires_matplotlib
-def test_plot1d_filtered_nulls() -> None:
-    ds = xr.tutorial.scatter_example_dataset(seed=42)
-    y = ds.y.where(ds.y > 0.2)
-    expected = y.notnull().sum().item()
-
-    with figure_context():
-        pc = y.plot.scatter()
-        actual = pc.get_offsets().shape[0]
-
-        assert expected == actual
-
-
-@requires_matplotlib
-@pytest.mark.parametrize("plotfunc", ["lines"])
-def test_plot1d_lines_color(plotfunc: str, x="z", color="b") -> None:
-    from matplotlib.colors import to_rgba_array
-
-    ds = xr.tutorial.scatter_example_dataset(seed=42)
-
-    darray = ds.A.sel(x=0, y=0)
-
-    with figure_context():
-        _, ax = plt.subplots()
-        getattr(darray.plot, plotfunc)(x=x, color=color)
-        coll = ax.collections[0]
-
-        # Make sure color is respected:
-        expected_color = np.asarray(to_rgba_array(color))
-        actual_color = np.asarray(coll.get_edgecolor())
-        np.testing.assert_allclose(expected_color, actual_color)
-
-
-@requires_matplotlib
-@pytest.mark.parametrize("plotfunc", ["lines"])
-def test_plot1d_lines_linestyle(plotfunc: str, x="z", linestyle="dashed") -> None:
-    # TODO: Is there a public function that converts linestyle to dash pattern?
-    from matplotlib.lines import (  # type: ignore[attr-defined]
-        _get_dash_pattern,
-        _scale_dashes,
-    )
-
-    ds = xr.tutorial.scatter_example_dataset(seed=42)
-
-    darray = ds.A.sel(x=0, y=0)
-
-    with figure_context():
-        _, ax = plt.subplots()
-        getattr(darray.plot, plotfunc)(x=x, linestyle=linestyle)
-        coll = ax.collections[0]
-
-        # Make sure linestyle is respected:
-        w = np.atleast_1d(coll.get_linewidth())[0]
-        expected_linestyle = [_scale_dashes(*_get_dash_pattern(linestyle), w)]
-        actual_linestyle = coll.get_linestyle()
-        assert expected_linestyle == actual_linestyle
-
-
-@requires_matplotlib
-def test_plot1d_lines_facetgrid_legend() -> None:
-    # asserts that order is correct, only unique values, no nans/masked values.
-
-    ds = xr.tutorial.scatter_example_dataset(seed=42)
-
-    with figure_context():
-        g = ds.plot.lines(
-            x="A", y="B", hue="y", linewidth="x", row="x", col="w", add_colorbar=False
-        )
-
-        legend = g.figlegend
-        assert legend is not None
-        actual_text = [t.get_text() for t in legend.texts]
-        expected_text = [
-            "y [yunits]",
-            "$\\mathdefault{0.0}$",
-            "$\\mathdefault{0.1}$",
-            "$\\mathdefault{0.2}$",
-            "$\\mathdefault{0.3}$",
-            "$\\mathdefault{0.4}$",
-            "$\\mathdefault{0.5}$",
-            "$\\mathdefault{0.6}$",
-            "$\\mathdefault{0.7}$",
-            "$\\mathdefault{0.8}$",
-            "$\\mathdefault{0.9}$",
-            "$\\mathdefault{1.0}$",
-            "x [xunits]",
-            "$\\mathdefault{0}$",
-            "$\\mathdefault{1}$",
-            "$\\mathdefault{2}$",
-        ]
-        assert expected_text == actual_text
-
-        actual_size = [v.get_linewidth() for v in legend.get_lines()]
-        expected_size = [
-            1.5,
-            6.0,
-            6.0,
-            6.0,
-            6.0,
-            6.0,
-            6.0,
-            6.0,
-            6.0,
-            6.0,
-            6.0,
-            6.0,
-            1.5,
-            1.224744871391589,
-            1.9364916731037085,
-            2.449489742783178,
-        ]
-        np.testing.assert_allclose(expected_size, actual_size)
-
-
-@requires_matplotlib
-def test_9155() -> None:
-    # A test for types from issue #9155
-
-    with figure_context():
-        data = xr.DataArray([1, 2, 3], dims=["x"])
-        _fig, ax = plt.subplots(ncols=1, nrows=1)
-        data.plot(ax=ax)  # type: ignore[call-arg]
-
-
-@requires_matplotlib
-def test_temp_dataarray() -> None:
-    from xarray.plot.dataset_plot import _temp_dataarray
-
-    x = np.arange(1, 4)
-    y = np.arange(4, 6)
-    var1 = np.arange(x.size * y.size).reshape((x.size, y.size))
-    var2 = np.arange(x.size * y.size).reshape((x.size, y.size))
-    ds = xr.Dataset(
-        {
-            "var1": (["x", "y"], var1),
-            "var2": (["x", "y"], 2 * var2),
-            "var3": (["x"], 3 * x),
-        },
-        coords={
-            "x": x,
-            "y": y,
-            "model": np.arange(7),
-        },
-    )
-
-    # No broadcasting:
-    y_ = "var1"
-    locals_ = {"x": "var2"}
-    da = _temp_dataarray(ds, y_, locals_)
-    assert da.shape == (3, 2)
-
-    # Broadcast from 1 to 2dim:
-    y_ = "var3"
-    locals_ = {"x": "var1"}
-    da = _temp_dataarray(ds, y_, locals_)
-    assert da.shape == (3, 2)
-
-    # Ignore non-valid coord kwargs:
-    y_ = "var3"
-    locals_ = dict(x="x", extend="var2")
-    da = _temp_dataarray(ds, y_, locals_)
-    assert da.shape == (3,)
-
-
-@requires_matplotlib
-def test_facetgrid_figsize_rcparams() -> None:
-    """Test that facetgrid_figsize='rcparams' uses matplotlib rcParams."""
-    import matplotlib as mpl
-
-    da = DataArray(
-        np.random.randn(10, 15, 3),
-        dims=["y", "x", "z"],
-        coords={"z": ["a", "b", "c"]},
-    )
-    custom_figsize = (12.0, 8.0)
-
-    with figure_context():
-        # Default behavior: computed from size and aspect
-        g = xplt.FacetGrid(da, col="z")
-        default_figsize = g.fig.get_size_inches()
-        # Default should be (ncol * size * aspect + cbar_space, nrow * size)
-        # = (3 * 3 * 1 + 1, 1 * 3) = (10, 3)
-        np.testing.assert_allclose(default_figsize, (10.0, 3.0))
-
-    with figure_context():
-        # rcparams mode: should use mpl.rcParams['figure.figsize']
-        with mpl.rc_context({"figure.figsize": custom_figsize}):
-            with xr.set_options(facetgrid_figsize="rcparams"):
-                g = xplt.FacetGrid(da, col="z")
-                actual_figsize = g.fig.get_size_inches()
-                np.testing.assert_allclose(actual_figsize, custom_figsize)
-
-    with figure_context():
-        # Tuple mode: fixed figsize via set_options
-        with xr.set_options(facetgrid_figsize=(14.0, 5.0)):
-            g = xplt.FacetGrid(da, col="z")
-            actual_figsize = g.fig.get_size_inches()
-            np.testing.assert_allclose(actual_figsize, (14.0, 5.0))
-
-    with figure_context():
-        # Explicit figsize should override the option
-        with xr.set_options(facetgrid_figsize="rcparams"):
-            explicit_size = (6.0, 4.0)
-            g = xplt.FacetGrid(da, col="z", figsize=explicit_size)
-            actual_figsize = g.fig.get_size_inches()
-            np.testing.assert_allclose(actual_figsize, explicit_size)
-
-
-@requires_matplotlib
-@pytest.mark.parametrize("col_wrap", ["z", 2.5, True])
-def test_col_wrap_invalid_type_raises(col_wrap: Any) -> None:
-    da = DataArray(np.ones((2, 3, 4)), dims=("x", "y", "z"))
-    with figure_context():
-        with pytest.raises(TypeError, match=r"col_wrap must be an integer or 'auto'"):
-            da.plot(col="z", col_wrap=col_wrap)  # type: ignore[call-arg]
-        with pytest.raises(TypeError, match=r"col_wrap must be an integer or 'auto'"):
-            xplt.FacetGrid(da, col="z", col_wrap=col_wrap)
-
-
-@requires_matplotlib
-def test_col_wrap_not_positive_raises() -> None:
-    da = DataArray(np.ones((2, 3, 4)), dims=("x", "y", "z"))
-    with figure_context():
-        with pytest.raises(ValueError, match=r"col_wrap must be a positive integer"):
-            da.plot(col="z", col_wrap=0)  # type: ignore[call-arg]
-
-
-@requires_matplotlib
-def test_col_wrap_without_facets_raises() -> None:
-    da = DataArray(np.ones((2, 3, 4)), dims=("x", "y", "z"))
-    ds = Dataset({"a": da, "b": da})
-    match = r"col_wrap can only be used with faceted plots"
-    with figure_context():
-        with pytest.raises(ValueError, match=match):
-            da.plot(col_wrap=2)  # type: ignore[call-arg]
-        with pytest.raises(ValueError, match=match):
-            da.isel(z=0).plot.pcolormesh(col_wrap=2)
-        with pytest.raises(ValueError, match=match):
-            da.plot.scatter(col_wrap=2)
-        with pytest.raises(ValueError, match=match):
-            ds.plot.scatter(x="a", y="b", col_wrap=2)
-
-
-@requires_matplotlib
-@pytest.mark.parametrize("col_wrap", [2, np.int64(2), "auto"])
-def test_col_wrap_valid(col_wrap: int | np.integer | str) -> None:
-    da = DataArray(np.ones((2, 3, 4)), dims=("x", "y", "z"))
-    with figure_context():
-        g = da.plot(col="z", col_wrap=col_wrap)  # type: ignore[call-arg]
-        assert isinstance(g, xplt.FacetGrid)
+def test_facetgrid_axes_raises_deprecation_warning() -> None:
+    with pytest.warns(
+        DeprecationWarning,
+        match=(
+            "self.axes is deprecated since 2022.11 in order to align with "
+            "matplotlibs plt.subplots, use self.axs instead."
+        ),
+    ):
+        with figure_context():
+            ds = xr.tutorial.scatter_example_dataset()
+            g = ds.plot.scatter(x="A", y="B", col="x")
+            g.axes

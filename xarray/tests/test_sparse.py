@@ -10,15 +10,9 @@ import pytest
 from packaging.version import Version
 
 import xarray as xr
-import xarray.ufuncs as xu
 from xarray import DataArray, Variable
-from xarray.namedarray.pycompat import array_type
-from xarray.tests import (
-    assert_equal,
-    assert_identical,
-    has_dask_array_expr,
-    requires_dask,
-)
+from xarray.core.pycompat import array_type, mod_version
+from xarray.tests import assert_equal, assert_identical, requires_dask
 
 filterwarnings = pytest.mark.filterwarnings
 param = pytest.param
@@ -26,16 +20,7 @@ xfail = pytest.mark.xfail
 
 sparse = pytest.importorskip("sparse")
 sparse_array_type = array_type("sparse")
-
-
-def array_api_scalar() -> bool:
-    # scalars are sparse arrays from 0.19.0 onwards
-    # TODO: remove after sparse<0.19.0 is dropped
-    # (ignore the stylistic error for clarity)
-    if Version(sparse.__version__) >= Version("0.19.0"):  # noqa: SIM103
-        return True
-    else:
-        return False
+sparse_version = mod_version("sparse")
 
 
 def assert_sparse_equal(a, b):
@@ -76,6 +61,7 @@ class do:
         self.kwargs = kwargs
 
     def __call__(self, obj):
+
         # cannot pass np.sum when using pytest-xdist
         kwargs = self.kwargs.copy()
         if "func" in self.kwargs:
@@ -109,28 +95,28 @@ def test_variable_property(prop):
 @pytest.mark.parametrize(
     "func,sparse_output",
     [
-        (do("all"), array_api_scalar()),
-        (do("any"), array_api_scalar()),
+        (do("all"), False),
+        (do("any"), False),
         (do("astype", dtype=int), True),
         (do("clip", min=0, max=1), True),
         (do("coarsen", windows={"x": 2}, func="sum"), True),
         (do("compute"), True),
         (do("conj"), True),
         (do("copy"), True),
-        (do("count"), array_api_scalar()),
+        (do("count"), False),
         (do("get_axis_num", dim="x"), False),
         (do("isel", x=slice(2, 4)), True),
         (do("isnull"), True),
         (do("load"), True),
-        (do("mean"), array_api_scalar()),
+        (do("mean"), False),
         (do("notnull"), True),
         (do("roll"), True),
         (do("round"), True),
-        (do("set_dims", dim=("x", "y", "z")), True),
-        (do("stack", dim={"flat": ("x", "y")}), True),
+        (do("set_dims", dims=("x", "y", "z")), True),
+        (do("stack", dimensions={"flat": ("x", "y")}), True),
         (do("to_base_variable"), True),
         (do("transpose"), True),
-        (do("unstack", dim={"x": {"x1": 5, "x2": 2}}), True),
+        (do("unstack", dimensions={"x": {"x1": 5, "x2": 2}}), True),
         (do("broadcast_equals", make_xrvar({"x": 10, "y": 5})), False),
         (do("equals", make_xrvar({"x": 10, "y": 5})), False),
         (do("identical", make_xrvar({"x": 10, "y": 5})), False),
@@ -164,6 +150,7 @@ def test_variable_property(prop):
                 ],
             ),
             True,
+            marks=xfail(reason="Coercion to dense"),
         ),
         param(
             do("conjugate"),
@@ -188,11 +175,11 @@ def test_variable_property(prop):
         ),
         param(
             do("median"),
-            array_api_scalar(),
+            False,
             marks=xfail(reason="Missing implementation for np.nanmedian"),
         ),
-        param(do("max"), array_api_scalar()),
-        param(do("min"), array_api_scalar()),
+        param(do("max"), False),
+        param(do("min"), False),
         param(
             do("no_conflicts", other=make_xrvar({"x": 10, "y": 5})),
             True,
@@ -203,7 +190,7 @@ def test_variable_property(prop):
             True,
             marks=xfail(reason="Missing implementation for np.pad"),
         ),
-        (do("prod"), array_api_scalar()),
+        (do("prod"), False),
         param(
             do("quantile", q=0.5),
             True,
@@ -217,6 +204,7 @@ def test_variable_property(prop):
         param(
             do("reduce", func="sum", dim="x"),
             True,
+            marks=xfail(reason="Coercion to dense"),
         ),
         param(
             do("rolling_window", dim="x", window=2, window_dim="x_win"),
@@ -227,17 +215,13 @@ def test_variable_property(prop):
             do("shift", x=2), True, marks=xfail(reason="mixed sparse-dense operation")
         ),
         param(
-            do("std"),
-            array_api_scalar(),
-            marks=xfail(reason="Missing implementation for np.nanstd"),
+            do("std"), False, marks=xfail(reason="Missing implementation for np.nanstd")
         ),
-        (do("sum"), array_api_scalar()),
+        (do("sum"), False),
         param(
-            do("var"),
-            array_api_scalar(),
-            marks=xfail(reason="Missing implementation for np.nanvar"),
+            do("var"), False, marks=xfail(reason="Missing implementation for np.nanvar")
         ),
-        param(do("to_dict"), False),
+        param(do("to_dict"), False, marks=xfail(reason="Coercion to dense")),
         (do("where", cond=make_xrvar({"x": 10, "y": 5}) > 0.5), True),
     ],
     ids=repr,
@@ -255,14 +239,8 @@ def test_variable_method(func, sparse_output):
     if sparse_output:
         assert isinstance(ret_s.data, sparse.SparseArray)
         assert np.allclose(ret_s.data.todense(), ret_d.data, equal_nan=True)
-    elif func.meth != "to_dict":
-        assert np.allclose(ret_s, ret_d)
     else:
-        # pop the arrays from the dict
-        arr_s, arr_d = ret_s.pop("data"), ret_d.pop("data")
-
-        assert np.allclose(arr_s, arr_d)
-        assert ret_s == ret_d
+        assert np.allclose(ret_s, ret_d, equal_nan=True)
 
 
 @pytest.mark.parametrize(
@@ -314,17 +292,10 @@ class TestSparseVariable:
         assert_sparse_equal(np.maximum(self.data, 0), np.maximum(self.var, 0).data)
         assert_sparse_equal(np.maximum(self.data, 0), np.maximum(0, self.var).data)
 
-    def test_univariate_xufunc(self):
-        assert_sparse_equal(xu.sin(self.var).data, np.sin(self.data))
-
-    def test_bivariate_xufunc(self):
-        assert_sparse_equal(xu.multiply(self.var, 0).data, np.multiply(self.data, 0))
-        assert_sparse_equal(xu.multiply(0, self.var).data, np.multiply(0, self.data))
-
     def test_repr(self):
         expected = dedent(
             """\
-            <xarray.Variable (x: 4, y: 6)> Size: 288B
+            <xarray.Variable (x: 4, y: 6)>
             <COO: shape=(4, 6), dtype=float64, nnz=12, fill_value=0.0>"""
         )
         assert expected == repr(self.var)
@@ -338,13 +309,8 @@ class TestSparseVariable:
         a = np.array([0, 1, np.nan, 3])
         s = sparse.COO.from_numpy(a)
         var_s = Variable("x", s)
-
-        np.testing.assert_equal(var_s.fillna(2).data.todense(), np.arange(4))
-
-        count = var_s.count().data
-        if hasattr(count, "todense"):
-            count = count.todense()
-        np.testing.assert_equal(count, 3)
+        assert np.all(var_s.fillna(2).data.todense() == np.arange(4))
+        assert np.all(var_s.count() == 3)
 
 
 @pytest.mark.parametrize(
@@ -380,8 +346,8 @@ def test_dataarray_property(prop):
 @pytest.mark.parametrize(
     "func,sparse_output",
     [
-        (do("all"), array_api_scalar()),
-        (do("any"), array_api_scalar()),
+        (do("all"), False),
+        (do("any"), False),
         (do("assign_attrs", {"foo": "bar"}), True),
         (do("assign_coords", x=make_xrarray({"x": 10}).x + 1), True),
         (do("astype", int), True),
@@ -389,7 +355,7 @@ def test_dataarray_property(prop):
         (do("compute"), True),
         (do("conj"), True),
         (do("copy"), True),
-        (do("count"), array_api_scalar()),
+        (do("count"), False),
         (do("diff", "x"), True),
         (do("drop_vars", "x"), True),
         (do("expand_dims", {"z": 2}, axis=2), True),
@@ -400,7 +366,7 @@ def test_dataarray_property(prop):
         (do("isel", {"x": slice(0, 3), "y": slice(2, 4)}), True),
         (do("isnull"), True),
         (do("load"), True),
-        (do("mean"), array_api_scalar()),
+        (do("mean"), False),
         (do("persist"), True),
         (do("reindex", {"x": [1, 2, 3]}), True),
         (do("rename", "foo"), True),
@@ -500,16 +466,16 @@ def test_dataarray_property(prop):
             False,
             marks=xfail(reason="'COO' object has no attribute 'item'"),
         ),
-        param(do("max"), array_api_scalar()),
-        param(do("min"), array_api_scalar()),
+        param(do("max"), False),
+        param(do("min"), False),
         param(
             do("median"),
-            array_api_scalar(),
+            False,
             marks=xfail(reason="Missing implementation for np.nanmedian"),
         ),
         (do("notnull"), True),
         (do("pipe", func="sum", axis=1), True),
-        (do("prod"), array_api_scalar()),
+        (do("prod"), False),
         param(
             do("quantile", q=0.5),
             False,
@@ -545,7 +511,7 @@ def test_dataarray_property(prop):
         param(
             do("std"), False, marks=xfail(reason="Missing implementation for np.nanstd")
         ),
-        (do("sum"), array_api_scalar()),
+        (do("sum"), False),
         param(
             do("var"), False, marks=xfail(reason="Missing implementation for np.nanvar")
         ),
@@ -610,7 +576,7 @@ class TestSparseDataArrayAndDataset:
 
     def test_to_dataset_roundtrip(self):
         x = self.sp_xr
-        assert_equal(x, x.to_dataset("x").to_dataarray("x"))
+        assert_equal(x, x.to_dataset("x").to_array("x"))
 
     def test_align(self):
         a1 = xr.DataArray(
@@ -685,19 +651,16 @@ class TestSparseDataArrayAndDataset:
             sparse.concatenate([self.sp_ar, self.sp_ar, self.sp_ar], axis=0),
         )
 
-        out_concat = xr.concat([self.sp_xr, self.sp_xr, self.sp_xr], dim="y")
+        out = xr.concat([self.sp_xr, self.sp_xr, self.sp_xr], dim="y")
         assert_sparse_equal(
-            out_concat.data,
-            sparse.concatenate([self.sp_ar, self.sp_ar, self.sp_ar], axis=1),
+            out.data, sparse.concatenate([self.sp_ar, self.sp_ar, self.sp_ar], axis=1)
         )
 
     def test_stack(self):
         arr = make_xrarray({"w": 2, "x": 3, "y": 4})
         stacked = arr.stack(z=("x", "y"))
 
-        z = pd.MultiIndex.from_product(
-            [list(range(3)), list(range(4))], names=["x", "y"]
-        )
+        z = pd.MultiIndex.from_product([np.arange(3), np.arange(4)], names=["x", "y"])
 
         expected = xr.DataArray(
             arr.data.reshape((2, -1)), {"w": [0, 1], "z": z}, dims=["w", "z"]
@@ -716,10 +679,10 @@ class TestSparseDataArrayAndDataset:
         )
         expected = dedent(
             """\
-            <xarray.DataArray (x: 4)> Size: 64B
+            <xarray.DataArray (x: 4)>
             <COO: shape=(4,), dtype=float64, nnz=4, fill_value=0.0>
             Coordinates:
-                y        (x) int64 48B <COO: nnz=3, fill_value=0>
+                y        (x) int64 <COO: nnz=3, fill_value=0>
             Dimensions without coordinates: x"""
         )
         assert expected == repr(a)
@@ -731,13 +694,13 @@ class TestSparseDataArrayAndDataset:
         )
         expected = dedent(
             """\
-            <xarray.Dataset> Size: 112B
+            <xarray.Dataset>
             Dimensions:  (x: 4)
             Coordinates:
-                y        (x) int64 48B <COO: nnz=3, fill_value=0>
+                y        (x) int64 <COO: nnz=3, fill_value=0>
             Dimensions without coordinates: x
             Data variables:
-                a        (x) float64 64B <COO: nnz=4, fill_value=0.0>"""
+                a        (x) float64 <COO: nnz=4, fill_value=0.0>"""
         )
         assert expected == repr(ds)
 
@@ -746,21 +709,13 @@ class TestSparseDataArrayAndDataset:
         ds = xr.Dataset(
             data_vars={"a": ("x", sparse.COO.from_numpy(np.ones(4)))}
         ).chunk()
-        if has_dask_array_expr:
-            array_repr = "dask.array<xarray-a, shape=(4,), dtype=float64, ..."
-        else:
-            if Version(sparse.__version__) >= Version("0.16.0"):
-                meta = "sparse.numba_backend._coo.core.COO"
-            else:
-                meta = "sparse.COO"
-            array_repr = f"dask.array<chunksize=(4,), meta={meta}>"
         expected = dedent(
-            f"""\
-            <xarray.Dataset> Size: 32B
+            """\
+            <xarray.Dataset>
             Dimensions:  (x: 4)
             Dimensions without coordinates: x
             Data variables:
-                a        (x) float64 32B {array_repr}"""
+                a        (x) float64 dask.array<chunksize=(4,), meta=sparse.COO>"""
         )
         assert expected == repr(ds)
 
@@ -812,7 +767,7 @@ class TestSparseDataArrayAndDataset:
 
     @pytest.mark.xfail(reason="No implementation of np.einsum")
     def test_dot(self):
-        a1 = self.sp_xr.dot(self.sp_xr[0])
+        a1 = self.xp_xr.dot(self.xp_xr[0])
         a2 = self.sp_ar.dot(self.sp_ar[0])
         assert_equal(a1, a2)
 
@@ -866,14 +821,14 @@ class TestSparseDataArrayAndDataset:
             {"x": [1, 100, 2, 101, 3]},
             {"x": [2.5, 3, 3.5], "y": [2, 2.5, 3]},
         ]:
-            m1 = x1.reindex(**kwargs)  # type: ignore[arg-type]
-            m2 = x2.reindex(**kwargs)  # type: ignore[arg-type]
+            m1 = x1.reindex(**kwargs)
+            m2 = x2.reindex(**kwargs)
             assert np.allclose(m1, m2, equal_nan=True)
 
     @pytest.mark.xfail
     def test_merge(self):
         x = self.sp_xr
-        y = xr.merge([x, x.rename("bar")]).to_dataarray()
+        y = xr.merge([x, x.rename("bar")]).to_array()
         assert isinstance(y, sparse.SparseArray)
 
     @pytest.mark.xfail
@@ -883,12 +838,12 @@ class TestSparseDataArrayAndDataset:
         xr.DataArray(a).where(cond)
 
         s = sparse.COO.from_numpy(a)
-        cond2 = s > 3
-        xr.DataArray(s).where(cond2)
+        cond = s > 3
+        xr.DataArray(s).where(cond)
 
         x = xr.DataArray(s)
-        cond3: DataArray = x > 3
-        x.where(cond3)
+        cond = x > 3
+        x.where(cond)
 
 
 class TestSparseCoords:
@@ -901,6 +856,10 @@ class TestSparseCoords:
         )
 
 
+@pytest.mark.xfail(
+    sparse_version < Version("0.13.0"),
+    reason="https://github.com/pydata/xarray/issues/5654",
+)
 @requires_dask
 def test_chunk():
     s = sparse.COO.from_numpy(np.array([0, 0, 1, 2]))
@@ -908,10 +867,6 @@ def test_chunk():
     ac = a.chunk(2)
     assert ac.chunks == ((2, 2),)
     assert isinstance(ac.data._meta, sparse.COO)
-    if has_dask_array_expr:
-        pytest.xfail(
-            "dask-array sparse COO equality with eager sparse arrays is not implemented"
-        )
     assert_identical(ac, a)
 
     ds = a.to_dataset(name="a")
@@ -925,6 +880,10 @@ def test_dask_token():
     import dask
 
     s = sparse.COO.from_numpy(np.array([0, 0, 1, 2]))
+
+    # https://github.com/pydata/sparse/issues/300
+    s.__dask_tokenize__ = lambda: dask.base.normalize_token(s.__dict__)
+
     a = DataArray(s)
     t1 = dask.base.tokenize(a)
     t2 = dask.base.tokenize(a)
@@ -950,16 +909,3 @@ def test_apply_ufunc_check_meta_coherence():
     result = xr.apply_ufunc(lambda x: x, ac, dask="parallelized").data._meta
 
     assert_sparse_equal(result, sparse_meta)
-
-
-def test_apply_ufunc_transposes_sparse_input():
-    # regression test for GH9933: moving core dims to the end must work for
-    # sparse arrays, which expose ``permute_dims`` but not ``transpose``
-    data = np.arange(12).reshape(3, 4)
-    a = DataArray(sparse.COO.from_numpy(data), dims=("x", "y"))
-
-    result = xr.apply_ufunc(np.sum, a, input_core_dims=[["x"]], kwargs={"axis": -1})
-
-    assert isinstance(result.data, sparse.COO)
-    assert result.dims == ("y",)
-    np.testing.assert_equal(result.data.todense(), data.sum(axis=0))

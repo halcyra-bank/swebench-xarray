@@ -1,5 +1,4 @@
-"""Plotting functions for xarray objects.
-
+"""
 Use this module directly:
     import xarray.plot as xplt
 
@@ -7,14 +6,12 @@ Or use the methods on a DataArray or Dataset:
     DataArray.plot._____
     Dataset.plot._____
 """
-
 from xarray.plot.dataarray_plot import (
     contour,
     contourf,
     hist,
     imshow,
     line,
-    lines,
     pcolormesh,
     plot,
     step,
@@ -24,16 +21,15 @@ from xarray.plot.dataset_plot import scatter
 from xarray.plot.facetgrid import FacetGrid
 
 __all__ = [
-    "FacetGrid",
+    "plot",
+    "line",
+    "step",
     "contour",
     "contourf",
     "hist",
     "imshow",
-    "line",
-    "lines",
     "pcolormesh",
-    "plot",
+    "FacetGrid",
     "scatter",
-    "step",
     "surface",
 ]

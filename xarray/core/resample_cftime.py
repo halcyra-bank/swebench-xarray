@@ -1,5 +1,4 @@
 """Resampling for CFTimeIndex. Does not support non-integer freq."""
-
 # The mechanisms for resampling CFTimeIndex was copied and adapted from
 # the source code defined in pandas.core.resample
 #
@@ -47,75 +46,48 @@ import pandas as pd
 from xarray.coding.cftime_offsets import (
     BaseCFTimeOffset,
     Day,
-    Hour,
     MonthEnd,
     QuarterEnd,
     Tick,
     YearEnd,
-    date_range,
+    cftime_range,
     normalize_date,
     to_offset,
 )
 from xarray.coding.cftimeindex import CFTimeIndex
 from xarray.core.types import SideOptions
-from xarray.core.utils import emit_user_level_warning
 
 if typing.TYPE_CHECKING:
-    from xarray.core.types import CFTimeDatetime, ResampleCompatible
+    from xarray.core.types import CFTimeDatetime
 
 
 class CFTimeGrouper:
-    """A simple container for the grouping parameters.
-
-    It implements a single method, the only one required for resampling in
-    xarray.  It cannot be used in a call to groupby like a pandas.Grouper object
-    can.
-    """
-
-    freq: BaseCFTimeOffset
-    closed: SideOptions
-    label: SideOptions
-    loffset: str | datetime.timedelta | BaseCFTimeOffset | None
-    origin: str | CFTimeDatetime
-    offset: datetime.timedelta | None
+    """This is a simple container for the grouping parameters that implements a
+    single method, the only one required for resampling in xarray.  It cannot
+    be used in a call to groupby like a pandas.Grouper object can."""
 
     def __init__(
         self,
-        freq: ResampleCompatible | BaseCFTimeOffset,
+        freq: str | BaseCFTimeOffset,
         closed: SideOptions | None = None,
         label: SideOptions | None = None,
+        base: int | None = None,
+        loffset: str | datetime.timedelta | BaseCFTimeOffset | None = None,
         origin: str | CFTimeDatetime = "start_day",
-        offset: str | datetime.timedelta | BaseCFTimeOffset | None = None,
+        offset: str | datetime.timedelta | None = None,
     ):
+        self.offset: datetime.timedelta | None
+        self.closed: SideOptions
+        self.label: SideOptions
+
+        if base is not None and offset is not None:
+            raise ValueError("base and offset cannot be provided at the same time")
+
         self.freq = to_offset(freq)
+        self.loffset = loffset
         self.origin = origin
 
-        if not isinstance(self.freq, (Tick, Day)):
-            if offset is not None:
-                message = (
-                    "The 'offset' keyword does not take effect when "
-                    "resampling with a 'freq' that is not Tick-like (D, h, m, "
-                    "s, ms, us)"
-                )
-                emit_user_level_warning(message, category=RuntimeWarning)
-            if origin != "start_day":
-                message = (
-                    "The 'origin' keyword does not take effect when "
-                    "resampling with a 'freq' that is not Tick-like (D, h, m, "
-                    "s, ms, us)"
-                )
-                emit_user_level_warning(message, category=RuntimeWarning)
-
-        if isinstance(self.freq, MonthEnd | QuarterEnd | YearEnd) or self.origin in [
-            "end",
-            "end_day",
-        ]:
-            # The backward resample sets ``closed`` to ``'right'`` by default
-            # since the last value should be considered as the edge point for
-            # the last bin. When origin in "end" or "end_day", the value for a
-            # specific ``cftime.datetime`` index stands for the resample result
-            # from the current ``cftime.datetime`` minus ``freq`` to the current
-            # ``cftime.datetime`` with a right close.
+        if isinstance(self.freq, (MonthEnd, QuarterEnd, YearEnd)):
             if closed is None:
                 self.closed = "right"
             else:
@@ -125,30 +97,47 @@ class CFTimeGrouper:
             else:
                 self.label = label
         else:
-            if closed is None:
-                self.closed = "left"
+            # The backward resample sets ``closed`` to ``'right'`` by default
+            # since the last value should be considered as the edge point for
+            # the last bin. When origin in "end" or "end_day", the value for a
+            # specific ``cftime.datetime`` index stands for the resample result
+            # from the current ``cftime.datetime`` minus ``freq`` to the current
+            # ``cftime.datetime`` with a right close.
+            if self.origin in ["end", "end_day"]:
+                if closed is None:
+                    self.closed = "right"
+                else:
+                    self.closed = closed
+                if label is None:
+                    self.label = "right"
+                else:
+                    self.label = label
             else:
-                self.closed = closed
-            if label is None:
-                self.label = "left"
-            else:
-                self.label = label
+                if closed is None:
+                    self.closed = "left"
+                else:
+                    self.closed = closed
+                if label is None:
+                    self.label = "left"
+                else:
+                    self.label = label
+
+        if base is not None and isinstance(self.freq, Tick):
+            offset = type(self.freq)(n=base % self.freq.n).as_timedelta()
 
         if offset is not None:
             try:
                 self.offset = _convert_offset_to_timedelta(offset)
-            except (ValueError, TypeError) as error:
+            except (ValueError, AttributeError) as error:
                 raise ValueError(
                     f"offset must be a datetime.timedelta object or an offset string "
-                    f"that can be converted to a timedelta. Got {type(offset)} instead."
+                    f"that can be converted to a timedelta.  Got {offset} instead."
                 ) from error
         else:
             self.offset = None
 
     def first_items(self, index: CFTimeIndex):
-        """Get the first item of each resampling bin.
-
-        Meant to reproduce the results of the following
+        """Meant to reproduce the results of the following
 
         grouper = pandas.Grouper(...)
         first_items = pd.Series(np.arange(len(index)),
@@ -156,23 +145,28 @@ class CFTimeGrouper:
 
         with index being a CFTimeIndex instead of a DatetimeIndex.
         """
+
         datetime_bins, labels = _get_time_bins(
             index, self.freq, self.closed, self.label, self.origin, self.offset
         )
+        if self.loffset is not None:
+            if isinstance(self.loffset, datetime.timedelta):
+                labels = labels + self.loffset
+            else:
+                labels = labels + to_offset(self.loffset)
+
         # check binner fits data
         if index[0] < datetime_bins[0]:
             raise ValueError("Value falls before first bin")
         if index[-1] > datetime_bins[-1]:
             raise ValueError("Value falls after last bin")
 
-        integer_bins = np.searchsorted(index, datetime_bins, side=self.closed)
-        counts = np.diff(integer_bins)
-        codes = np.repeat(np.arange(len(labels)), counts)
-        first_items = pd.Series(integer_bins[:-1], labels, copy=False)
+        integer_bins = np.searchsorted(index, datetime_bins, side=self.closed)[:-1]
+        first_items = pd.Series(integer_bins, labels)
 
         # Mask duplicate values with NaNs, preserving the last values
         non_duplicate = ~first_items.duplicated("last")
-        return first_items.where(non_duplicate), codes
+        return first_items.where(non_duplicate)
 
 
 def _get_time_bins(
@@ -222,6 +216,7 @@ def _get_time_bins(
     labels : CFTimeIndex
         Define what the user actually sees the bins labeled as.
     """
+
     if not isinstance(index, CFTimeIndex):
         raise TypeError(
             "index must be a CFTimeIndex, but got "
@@ -234,8 +229,8 @@ def _get_time_bins(
     first, last = _get_range_edges(
         index.min(), index.max(), freq, closed=closed, origin=origin, offset=offset
     )
-    datetime_bins = labels = date_range(
-        freq=freq, start=first, end=last, name=index.name, use_cftime=True
+    datetime_bins = labels = cftime_range(
+        freq=freq, start=first, end=last, name=index.name
     )
 
     datetime_bins, labels = _adjust_bin_edges(
@@ -251,16 +246,15 @@ def _get_time_bins(
 
 
 def _adjust_bin_edges(
-    datetime_bins: CFTimeIndex,
+    datetime_bins: np.ndarray,
     freq: BaseCFTimeOffset,
     closed: SideOptions,
     index: CFTimeIndex,
-    labels: CFTimeIndex,
-) -> tuple[CFTimeIndex, CFTimeIndex]:
-    """Adjust the bin edges for resampling with end-of-period frequencies.
-
-    This is required for determining the bin edges resampling with
-    month end, quarter end, and year end frequencies.
+    labels: np.ndarray,
+):
+    """This is required for determining the bin edges resampling with
+    daily frequencies greater than one day, month end, and year end
+    frequencies.
 
     Consider the following example.  Let's say you want to downsample the
     time series with the following coordinates to month end frequency:
@@ -288,8 +282,14 @@ def _adjust_bin_edges(
     The labels are still:
 
     CFTimeIndex([2000-01-31 00:00:00, 2000-02-29 00:00:00], dtype='object')
+
+    This is also required for daily frequencies longer than one day and
+    year-end frequencies.
     """
-    if isinstance(freq, MonthEnd | QuarterEnd | YearEnd):
+    is_super_daily = isinstance(freq, (MonthEnd, QuarterEnd, YearEnd)) or (
+        isinstance(freq, Day) and freq.n > 1
+    )
+    if is_super_daily:
         if closed == "right":
             datetime_bins = datetime_bins + datetime.timedelta(days=1, microseconds=-1)
         if datetime_bins[-2] > index.max():
@@ -307,7 +307,8 @@ def _get_range_edges(
     origin: str | CFTimeDatetime = "start_day",
     offset: datetime.timedelta | None = None,
 ):
-    """Get the correct starting and ending datetimes for the resampled CFTimeIndex.
+    """Get the correct starting and ending datetimes for the resampled
+    CFTimeIndex range.
 
     Parameters
     ----------
@@ -343,9 +344,7 @@ def _get_range_edges(
     last : cftime.datetime
         Corrected ending datetime object for resampled CFTimeIndex range.
     """
-    if isinstance(freq, (Tick, Day)):
-        if isinstance(freq, Day):
-            freq = Hour(24 * freq.n)
+    if isinstance(freq, Tick):
         first, last = _adjust_dates_anchored(
             first, last, freq, closed=closed, origin=origin, offset=offset
         )
@@ -367,9 +366,7 @@ def _adjust_dates_anchored(
     origin: str | CFTimeDatetime = "start_day",
     offset: datetime.timedelta | None = None,
 ):
-    """Adjust the first and last dates, anchored at the origin.
-
-    First and last offsets should be calculated from the start day to fix
+    """First and last offsets should be calculated from the start day to fix
     an error cause by resampling across multiple days when a one day period is
     not a multiple of the frequency.
     See https://github.com/pandas-dev/pandas/issues/8683
@@ -461,7 +458,7 @@ def _adjust_dates_anchored(
 
 
 def exact_cftime_datetime_difference(a: CFTimeDatetime, b: CFTimeDatetime):
-    """Compute b - a exactly.
+    """Exact computation of b - a
 
     Assumes:
 
@@ -495,7 +492,7 @@ def exact_cftime_datetime_difference(a: CFTimeDatetime, b: CFTimeDatetime):
     datetime.timedelta
     """
     seconds = b.replace(microsecond=0) - a.replace(microsecond=0)
-    seconds = round(seconds.total_seconds())
+    seconds = int(round(seconds.total_seconds()))
     microseconds = b.microsecond - a.microsecond
     return datetime.timedelta(seconds=seconds, microseconds=microseconds)
 
@@ -505,11 +502,10 @@ def _convert_offset_to_timedelta(
 ) -> datetime.timedelta:
     if isinstance(offset, datetime.timedelta):
         return offset
-    if isinstance(offset, str | Tick):
-        timedelta_cftime_offset = to_offset(offset)
-        if isinstance(timedelta_cftime_offset, Tick):
-            return timedelta_cftime_offset.as_timedelta()
-    raise TypeError(f"Expected timedelta, str or Tick, got {type(offset)}")
+    elif isinstance(offset, (str, Tick)):
+        return to_offset(offset).as_timedelta()
+    else:
+        raise ValueError
 
 
 def _ceil_via_cftimeindex(date: CFTimeDatetime, freq: str | BaseCFTimeOffset):

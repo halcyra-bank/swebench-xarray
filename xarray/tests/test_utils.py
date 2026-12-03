@@ -1,37 +1,34 @@
 from __future__ import annotations
 
-import builtins
-import io
-from collections.abc import Hashable
-from pathlib import Path
-from types import EllipsisType
-from typing import IO, Any
+from typing import Hashable, Iterable, Sequence
 
 import numpy as np
 import pandas as pd
 import pytest
 
 from xarray.core import duck_array_ops, utils
-from xarray.core.utils import (
-    attempt_import,
-    either_dict_or_kwargs,
-    flat_items,
-    infix_dims,
-    iterate_nested,
-    read_magic_number_from_file,
-    try_read_magic_number_from_path,
-)
+from xarray.core.utils import either_dict_or_kwargs, iterate_nested
 from xarray.tests import assert_array_equal, requires_dask
 
 
+class TestAlias:
+    def test(self):
+        def new_method():
+            pass
+
+        old_method = utils.alias(new_method, "old_method")
+        assert "deprecated" in old_method.__doc__
+        with pytest.warns(Warning, match="deprecated"):
+            old_method()
+
+
 @pytest.mark.parametrize(
-    ["a", "b", "expected"],
-    [
-        [np.array(["a"]), np.array(["b"]), np.array(["a", "b"])],
-        [np.array([1], dtype="int64"), np.array([2], dtype="int64"), pd.Index([1, 2])],
-    ],
+    "a, b, expected", [["a", "b", np.array(["a", "b"])], [1, 2, pd.Index([1, 2])]]
 )
 def test_maybe_coerce_to_str(a, b, expected):
+
+    a = np.array([a])
+    b = np.array([b])
     index = pd.Index(a).append(pd.Index(b))
 
     actual = utils.maybe_coerce_to_str(index, [a, b])
@@ -41,6 +38,7 @@ def test_maybe_coerce_to_str(a, b, expected):
 
 
 def test_maybe_coerce_to_str_minimal_str_dtype():
+
     a = np.array(["a", "a_long_string"])
     index = pd.Index(["a"])
 
@@ -75,15 +73,6 @@ class TestDictionaries:
         assert utils.equivalent(np.array([0]), [0])
         assert utils.equivalent(np.arange(3), 1.0 * np.arange(3))
         assert not utils.equivalent(0, np.zeros(3))
-        # Test NaN comparisons (issue #10833)
-        # Python float NaN
-        assert utils.equivalent(float("nan"), float("nan"))
-        # NumPy scalar NaN (various dtypes)
-        assert utils.equivalent(np.float64(np.nan), np.float64(np.nan))
-        assert utils.equivalent(np.float32(np.nan), np.float32(np.nan))
-        # Mixed: Python float NaN vs NumPy scalar NaN
-        assert utils.equivalent(float("nan"), np.float64(np.nan))
-        assert utils.equivalent(np.float64(np.nan), float("nan"))
 
     def test_safe(self):
         # should not raise exception:
@@ -107,10 +96,10 @@ class TestDictionaries:
             utils.compat_dict_union(self.x, self.z)
 
     def test_dict_equiv(self):
-        x: dict = {}
+        x = {}
         x["a"] = 3
         x["b"] = np.array([1, 2, 3])
-        y: dict = {}
+        y = {}
         y["b"] = np.array([1.0, 2.0, 3.0])
         y["a"] = 3
         assert utils.dict_equiv(x, y)  # two nparrays are equal
@@ -134,33 +123,16 @@ class TestDictionaries:
     def test_frozen(self):
         x = utils.Frozen(self.x)
         with pytest.raises(TypeError):
-            x["foo"] = "bar"  # type: ignore[index]
+            x["foo"] = "bar"
         with pytest.raises(TypeError):
-            del x["a"]  # type: ignore[attr-defined]
+            del x["a"]
         with pytest.raises(AttributeError):
-            x.update(self.y)  # type: ignore[attr-defined]
+            x.update(self.y)
         assert x.mapping == self.x
         assert repr(x) in (
             "Frozen({'a': 'A', 'b': 'B'})",
             "Frozen({'b': 'B', 'a': 'A'})",
         )
-
-    def test_filtered(self):
-        x = utils.FilteredMapping(keys={"a"}, mapping={"a": 1, "b": 2})
-        assert "a" in x
-        assert "b" not in x
-        assert x["a"] == 1
-        assert list(x) == ["a"]
-        assert len(x) == 1
-        assert repr(x) == "FilteredMapping(keys={'a'}, mapping={'a': 1, 'b': 2})"
-        assert dict(x) == {"a": 1}
-
-
-def test_flat_items() -> None:
-    mapping = {"x": {"y": 1, "z": 2}, "x/y": 3}
-    actual = list(flat_items(mapping))
-    expected = [("x/y", 1), ("x/z", 2), ("x/y", 3)]
-    assert actual == expected
 
 
 def test_repr_object():
@@ -243,11 +215,12 @@ def test_hidden_key_dict():
 
 
 def test_either_dict_or_kwargs():
-    result = either_dict_or_kwargs(dict(a=1), {}, "foo")
+
+    result = either_dict_or_kwargs(dict(a=1), None, "foo")
     expected = dict(a=1)
     assert result == expected
 
-    result = either_dict_or_kwargs({}, dict(a=1), "foo")
+    result = either_dict_or_kwargs(None, dict(a=1), "foo")
     expected = dict(a=1)
     assert result == expected
 
@@ -267,7 +240,7 @@ def test_either_dict_or_kwargs():
     ],
 )
 def test_infix_dims(supplied, all_, expected):
-    result = list(infix_dims(supplied, all_))
+    result = list(utils.infix_dims(supplied, all_))
     assert result == expected
 
 
@@ -276,7 +249,7 @@ def test_infix_dims(supplied, all_, expected):
 )
 def test_infix_dims_errors(supplied, all_):
     with pytest.raises(ValueError):
-        list(infix_dims(supplied, all_))
+        list(utils.infix_dims(supplied, all_))
 
 
 @pytest.mark.parametrize(
@@ -285,36 +258,35 @@ def test_infix_dims_errors(supplied, all_):
         pytest.param("a", ("a",), id="str"),
         pytest.param(["a", "b"], ("a", "b"), id="list_of_str"),
         pytest.param(["a", 1], ("a", 1), id="list_mixed"),
-        pytest.param(["a", ...], ("a", ...), id="list_with_ellipsis"),
         pytest.param(("a", "b"), ("a", "b"), id="tuple_of_str"),
         pytest.param(["a", ("b", "c")], ("a", ("b", "c")), id="list_with_tuple"),
         pytest.param((("b", "c"),), (("b", "c"),), id="tuple_of_tuple"),
-        pytest.param({"a", 1}, tuple({"a", 1}), id="non_sequence_collection"),
-        pytest.param((), (), id="empty_tuple"),
-        pytest.param(set(), (), id="empty_collection"),
         pytest.param(None, None, id="None"),
         pytest.param(..., ..., id="ellipsis"),
     ],
 )
-def test_parse_dims_as_tuple(dim, expected) -> None:
+def test_parse_dims(
+    dim: str | Iterable[Hashable] | None,
+    expected: tuple[Hashable, ...],
+) -> None:
     all_dims = ("a", "b", 1, ("b", "c"))  # selection of different Hashables
-    actual = utils.parse_dims_as_tuple(dim, all_dims, replace_none=False)
+    actual = utils.parse_dims(dim, all_dims, replace_none=False)
     assert actual == expected
 
 
 def test_parse_dims_set() -> None:
     all_dims = ("a", "b", 1, ("b", "c"))  # selection of different Hashables
     dim = {"a", 1}
-    actual = utils.parse_dims_as_tuple(dim, all_dims)
+    actual = utils.parse_dims(dim, all_dims)
     assert set(actual) == dim
 
 
 @pytest.mark.parametrize(
     "dim", [pytest.param(None, id="None"), pytest.param(..., id="ellipsis")]
 )
-def test_parse_dims_replace_none(dim: EllipsisType | None) -> None:
+def test_parse_dims_replace_none(dim: None | ellipsis) -> None:
     all_dims = ("a", "b", 1, ("b", "c"))  # selection of different Hashables
-    actual = utils.parse_dims_as_tuple(dim, all_dims, replace_none=True)
+    actual = utils.parse_dims(dim, all_dims, replace_none=True)
     assert actual == all_dims
 
 
@@ -326,10 +298,10 @@ def test_parse_dims_replace_none(dim: EllipsisType | None) -> None:
         pytest.param(["x", 2], id="list_missing_all"),
     ],
 )
-def test_parse_dims_raises(dim) -> None:
+def test_parse_dims_raises(dim: str | Iterable[Hashable]) -> None:
     all_dims = ("a", "b", 1, ("b", "c"))  # selection of different Hashables
     with pytest.raises(ValueError, match="'x'"):
-        utils.parse_dims_as_tuple(dim, all_dims, check_exists=True)
+        utils.parse_dims(dim, all_dims, check_exists=True)
 
 
 @pytest.mark.parametrize(
@@ -342,7 +314,10 @@ def test_parse_dims_raises(dim) -> None:
         pytest.param(["a", ..., "b"], ("a", "c", "b"), id="list_with_middle_ellipsis"),
     ],
 )
-def test_parse_ordered_dims(dim, expected) -> None:
+def test_parse_ordered_dims(
+    dim: str | Sequence[Hashable | ellipsis],
+    expected: tuple[Hashable, ...],
+) -> None:
     all_dims = ("a", "b", "c")
     actual = utils.parse_ordered_dims(dim, all_dims)
     assert actual == expected
@@ -384,104 +359,3 @@ def test_find_stack_level():
         return utils.find_stack_level(test_mode=True)
 
     assert f() == 3
-
-
-def test_attempt_import() -> None:
-    """Test optional dependency handling."""
-    np = attempt_import("numpy")
-    assert np.__name__ == "numpy"
-
-    with pytest.raises(ImportError, match="The foo package is required"):
-        attempt_import(module="foo")
-    with pytest.raises(ImportError, match="The foo package is required"):
-        attempt_import(module="foo.bar")
-
-
-@pytest.mark.parametrize(
-    ("content", "expected"),
-    [
-        pytest.param(b"\x89HDF\r\n\x1a\nmore data", b"\x89HDF\r\n\x1a\n", id="hdf5"),
-        pytest.param(b"CDF", b"CDF", id="shorter-than-count"),
-    ],
-)
-def test_try_read_magic_number_from_path(
-    tmp_path: Path, content: bytes, expected: bytes
-) -> None:
-    path = tmp_path / "file.nc"
-    path.write_bytes(content)
-    assert try_read_magic_number_from_path(path) == expected
-    assert try_read_magic_number_from_path(str(path)) == expected
-
-
-class _ShortReadFile(io.RawIOBase):
-    """Unbuffered file that returns at most one byte per read."""
-
-    def __init__(self, content: bytes) -> None:
-        self._file = io.BytesIO(content)
-
-    def readable(self) -> bool:
-        return True
-
-    def seekable(self) -> bool:
-        return True
-
-    def readinto(self, buffer: Any) -> int:
-        data = self._file.read(min(len(buffer), 1))
-        buffer[: len(data)] = data
-        return len(data)
-
-    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
-        return self._file.seek(offset, whence)
-
-    def tell(self) -> int:
-        return self._file.tell()
-
-
-def test_read_magic_number_from_file_short_reads() -> None:
-    f = _ShortReadFile(b"\x89HDF\r\n\x1a\nmore data")
-    assert read_magic_number_from_file(f) == b"\x89HDF\r\n\x1a\n"
-    assert f.tell() == 0
-    assert read_magic_number_from_file(_ShortReadFile(b"CDF")) == b"CDF"
-
-
-def test_try_read_magic_number_from_path_missing(tmp_path: Path) -> None:
-    assert try_read_magic_number_from_path(tmp_path / "missing.nc") is None
-
-
-def test_try_read_magic_number_from_directory(tmp_path: Path) -> None:
-    assert try_read_magic_number_from_path(tmp_path) is None
-    assert try_read_magic_number_from_path(str(tmp_path)) is None
-
-
-def test_try_read_magic_number_permission_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    path = tmp_path / "file.nc"
-    path.write_bytes(b"CDF")
-
-    def denied_open(*args: Any, **kwargs: Any) -> IO[Any]:
-        raise PermissionError("Access denied")
-
-    monkeypatch.setattr(utils, "open", denied_open, raising=False)
-    with pytest.raises(PermissionError, match="Access denied"):
-        try_read_magic_number_from_path(path)
-
-
-def test_try_read_magic_number_from_path_unbuffered(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # a buffered reader would read a whole buffer instead of only the magic
-    # number, which is slow on filesystems with a large block size (GH7697)
-    path = tmp_path / "file.nc"
-    path.write_bytes(b"CDF\x01" + bytes(100))
-    opened: list[IO[Any]] = []
-
-    def spy_open(*args: Any, **kwargs: Any) -> IO[Any]:
-        f = builtins.open(*args, **kwargs)  # noqa: SIM115
-        opened.append(f)
-        return f
-
-    monkeypatch.setattr(utils, "open", spy_open, raising=False)
-    assert try_read_magic_number_from_path(path) == b"CDF\x01" + bytes(4)
-    assert len(opened) == 1
-    assert type(opened[0]) is io.FileIO

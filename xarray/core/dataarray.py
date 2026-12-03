@@ -1,66 +1,58 @@
 from __future__ import annotations
 
-import copy
 import datetime
-import json
 import warnings
-from collections.abc import Callable, Collection, Hashable, Iterable, Mapping, Sequence
-from functools import partial
 from os import PathLike
-from types import EllipsisType
-from typing import TYPE_CHECKING, Any, Literal, NoReturn, TypeVar, overload, override
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Hashable,
+    Iterable,
+    Literal,
+    Mapping,
+    NoReturn,
+    Sequence,
+    cast,
+    overload,
+)
 
 import numpy as np
 import pandas as pd
 
-from xarray.accessors import DataArrayExternalAccessorMixin
 from xarray.coding.calendar_ops import convert_calendar, interp_calendar
 from xarray.coding.cftimeindex import CFTimeIndex
-from xarray.computation import computation, ops
-from xarray.computation.arithmetic import DataArrayArithmetic
-from xarray.core import dtypes, indexing, utils
+from xarray.core import alignment, computation, dtypes, indexing, ops, utils
 from xarray.core._aggregations import DataArrayAggregations
 from xarray.core.accessor_dt import CombinedDatetimelikeAccessor
 from xarray.core.accessor_str import StringAccessor
-from xarray.core.common import AbstractArray, DataWithCoords, get_chunksizes
-from xarray.core.coordinates import (
-    Coordinates,
-    DataArrayCoordinates,
-    assert_coordinate_consistent,
-    create_coords_with_default_indexes,
-    validate_dataarray_coords,
+from xarray.core.alignment import (
+    _broadcast_helper,
+    _get_broadcast_dims_map_common_coords,
+    align,
 )
-from xarray.core.dataset import Dataset, _sparse_coo_to_index
-from xarray.core.extension_array import PandasExtensionArray
+from xarray.core.arithmetic import DataArrayArithmetic
+from xarray.core.common import AbstractArray, DataWithCoords, get_chunksizes
+from xarray.core.computation import unify_chunks
+from xarray.core.coordinates import DataArrayCoordinates, assert_coordinate_consistent
+from xarray.core.dataset import Dataset
 from xarray.core.formatting import format_item
 from xarray.core.indexes import (
     Index,
     Indexes,
     PandasMultiIndex,
-    drop_scalar_index_coords,
     filter_indexes_from_coords,
     isel_indexes,
 )
 from xarray.core.indexing import is_fancy_indexer, map_index_queries
+from xarray.core.merge import PANDAS_TYPES, MergeError, _create_indexes_from_coords
 from xarray.core.options import OPTIONS, _get_keep_attrs
-from xarray.core.types import (
-    Bins,
-    DaCompatible,
-    NetcdfWriteModes,
-    T_Chunks,
-    T_DataArray,
-    T_DataArrayOrSet,
-    ZarrWriteModes,
-)
 from xarray.core.utils import (
     Default,
-    FilteredMapping,
+    HybridMappingProxy,
     ReprObject,
     _default,
     either_dict_or_kwargs,
-    hashable,
-    infix_dims,
-    result_name,
 )
 from xarray.core.variable import (
     IndexVariable,
@@ -68,31 +60,31 @@ from xarray.core.variable import (
     as_compatible_data,
     as_variable,
 )
-from xarray.namedarray.pycompat import array_type, is_chunked_array
 from xarray.plot.accessor import DataArrayPlotAccessor
 from xarray.plot.utils import _get_units_from_attrs
-from xarray.structure import alignment
-from xarray.structure.alignment import (
-    _broadcast_helper,
-    _get_broadcast_dims_map_common_coords,
-    align,
-)
-from xarray.structure.chunks import unify_chunks
-from xarray.structure.merge import PANDAS_TYPES, MergeError
-from xarray.util.deprecation_helpers import _deprecate_positional_args, deprecate_dims
 
 if TYPE_CHECKING:
-    from dask.dataframe import DataFrame as DaskDataFrame
-    from dask.delayed import Delayed
-    from iris.cube import Cube as iris_Cube
+    from typing import TypeVar, Union
+
     from numpy.typing import ArrayLike
 
-    from xarray.backends import ZarrStore
+    try:
+        from dask.delayed import Delayed
+    except ImportError:
+        Delayed = None  # type: ignore
+    try:
+        from cdms2 import Variable as cdms2_Variable
+    except ImportError:
+        cdms2_Variable = None
+    try:
+        from iris.cube import Cube as iris_Cube
+    except ImportError:
+        iris_Cube = None
+
     from xarray.backends.api import T_NetcdfEngine, T_NetcdfTypes
-    from xarray.computation.rolling import DataArrayCoarsen, DataArrayRolling
-    from xarray.computation.weighted import DataArrayWeighted
     from xarray.core.groupby import DataArrayGroupBy
     from xarray.core.resample import DataArrayResample
+    from xarray.core.rolling import DataArrayCoarsen, DataArrayRolling
     from xarray.core.types import (
         CoarsenBoundaryOptions,
         DatetimeLike,
@@ -100,8 +92,6 @@ if TYPE_CHECKING:
         Dims,
         ErrorOptions,
         ErrorOptionsWithWarn,
-        GroupIndices,
-        GroupInput,
         InterpOptions,
         PadModeOptions,
         PadReflectOptions,
@@ -109,30 +99,20 @@ if TYPE_CHECKING:
         QueryEngineOptions,
         QueryParserOptions,
         ReindexMethodOptions,
-        ResampleCompatible,
-        Self,
         SideOptions,
-        T_ChunkDimFreq,
-        T_ChunksFreq,
+        T_DataArray,
         T_Xarray,
-        ZarrStoreLike,
     )
-    from xarray.groupers import Grouper, Resampler
-    from xarray.namedarray.parallelcompat import ChunkManagerEntrypoint
+    from xarray.core.weighted import DataArrayWeighted
 
-    T_XarrayOther = TypeVar("T_XarrayOther", bound="DataArray" | Dataset)
+    T_XarrayOther = TypeVar("T_XarrayOther", bound=Union["DataArray", Dataset])
 
 
 def _infer_coords_and_dims(
-    shape: tuple[int, ...],
-    coords: (
-        Sequence[Sequence | pd.Index | DataArray | Variable | np.ndarray]
-        | Mapping
-        | None
-    ),
-    dims: str | Iterable[Hashable] | None,
-) -> tuple[Mapping[Hashable, Any], tuple[Hashable, ...]]:
-    """Infer the coordinates and dimensions for creating a new DataArray."""
+    shape, coords, dims
+) -> tuple[dict[Hashable, Variable], tuple[Hashable, ...]]:
+    """All the logic for creating a new DataArray"""
+
     if (
         coords is not None
         and not utils.is_dict_like(coords)
@@ -146,74 +126,67 @@ def _infer_coords_and_dims(
 
     if isinstance(dims, str):
         dims = (dims,)
-    elif dims is None:
+
+    if dims is None:
         dims = [f"dim_{n}" for n in range(len(shape))]
         if coords is not None and len(coords) == len(shape):
             # try to infer dimensions from coords
             if utils.is_dict_like(coords):
                 dims = list(coords.keys())
             else:
-                for n, (dim, coord) in enumerate(zip(dims, coords, strict=True)):
-                    coord = as_variable(
-                        coord, name=dim, auto_convert=False
-                    ).to_index_variable()
+                for n, (dim, coord) in enumerate(zip(dims, coords)):
+                    coord = as_variable(coord, name=dims[n]).to_index_variable()
                     dims[n] = coord.name
-    dims_tuple = tuple(dims)
-    if len(dims_tuple) != len(shape):
+        dims = tuple(dims)
+    elif len(dims) != len(shape):
         raise ValueError(
             "different number of dimensions on data "
-            f"and dims: {len(shape)} vs {len(dims_tuple)}"
+            f"and dims: {len(shape)} vs {len(dims)}"
         )
-    for d in dims_tuple:
-        if not hashable(d):
-            raise TypeError(f"Dimension {d} is not hashable")
+    else:
+        for d in dims:
+            if not isinstance(d, str):
+                raise TypeError(f"dimension {d} is not a string")
 
-    if coords is not None and not utils.is_dict_like(coords):
-        if any(
-            isinstance(coord, tuple)
-            and len(coord) >= 2
-            and hashable(coord[0])
-            and coord[0] != dim
-            for dim, coord in zip(dims_tuple, coords, strict=True)
-        ):
-            utils.emit_user_level_warning(
-                "Coordinate names in tuple-style coords are ignored when `dims` "
-                "are provided. Use a mapping for `coords` if you need named "
-                "coordinates.",
-                UserWarning,
+    new_coords: dict[Hashable, Variable] = {}
+
+    if utils.is_dict_like(coords):
+        for k, v in coords.items():
+            new_coords[k] = as_variable(v, name=k)
+    elif coords is not None:
+        for dim, coord in zip(dims, coords):
+            var = as_variable(coord, name=dim)
+            var.dims = (dim,)
+            new_coords[dim] = var.to_index_variable()
+
+    sizes = dict(zip(dims, shape))
+    for k, v in new_coords.items():
+        if any(d not in dims for d in v.dims):
+            raise ValueError(
+                f"coordinate {k} has dimensions {v.dims}, but these "
+                "are not a subset of the DataArray "
+                f"dimensions {dims}"
             )
 
-    new_coords: Mapping[Hashable, Any]
+        for d, s in zip(v.dims, v.shape):
+            if s != sizes[d]:
+                raise ValueError(
+                    f"conflicting sizes for dimension {d!r}: "
+                    f"length {sizes[d]} on the data but length {s} on "
+                    f"coordinate {k!r}"
+                )
 
-    if isinstance(coords, Coordinates):
-        new_coords = coords
-    else:
-        new_coords = {}
-        if utils.is_dict_like(coords):
-            for k, v in coords.items():
-                new_coords[k] = as_variable(v, name=k, auto_convert=False)
-                if new_coords[k].dims == (k,):
-                    new_coords[k] = new_coords[k].to_index_variable()
-        elif coords is not None:
-            for dim, coord in zip(dims_tuple, coords, strict=True):
-                var = as_variable(coord, name=dim, auto_convert=False)
-                var.dims = (dim,)
-                new_coords[dim] = var.to_index_variable()
+        if k in sizes and v.shape != (sizes[k],):
+            raise ValueError(
+                f"coordinate {k!r} is a DataArray dimension, but "
+                f"it has shape {v.shape!r} rather than expected shape {sizes[k]!r} "
+                "matching the dimension size"
+            )
 
-    validate_dataarray_coords(shape, new_coords, dims_tuple)
-
-    return new_coords, dims_tuple
+    return new_coords, dims
 
 
-def _check_data_shape(
-    data: Any,
-    coords: (
-        Sequence[Sequence | pd.Index | DataArray | Variable | np.ndarray]
-        | Mapping
-        | None
-    ),
-    dims: str | Iterable[Hashable] | None,
-) -> Any:
+def _check_data_shape(data, coords, dims):
     if data is dtypes.NA:
         data = np.nan
     if coords is not None and utils.is_scalar(data, include_0d=False):
@@ -222,39 +195,33 @@ def _check_data_shape(
                 return data
             else:
                 data_shape = tuple(
-                    (
-                        as_variable(coords[k], k, auto_convert=False).size
-                        if k in coords.keys()
-                        else 1
-                    )
+                    as_variable(coords[k], k).size if k in coords.keys() else 1
                     for k in dims
                 )
         else:
-            data_shape = tuple(
-                as_variable(coord, "foo", auto_convert=False).size for coord in coords
-            )
+            data_shape = tuple(as_variable(coord, "foo").size for coord in coords)
         data = np.full(data_shape, data)
     return data
 
 
-class _LocIndexer[T_DataArray: DataArray]:
+class _LocIndexer:
     __slots__ = ("data_array",)
 
-    def __init__(self, data_array: T_DataArray):
+    def __init__(self, data_array: DataArray):
         self.data_array = data_array
 
-    def __getitem__(self, key) -> T_DataArray:
+    def __getitem__(self, key) -> DataArray:
         if not utils.is_dict_like(key):
             # expand the indexer so we can handle Ellipsis
             labels = indexing.expanded_indexer(key, self.data_array.ndim)
-            key = dict(zip(self.data_array.dims, labels, strict=True))
+            key = dict(zip(self.data_array.dims, labels))
         return self.data_array.sel(key)
 
     def __setitem__(self, key, value) -> None:
         if not utils.is_dict_like(key):
             # expand the indexer so we can handle Ellipsis
             labels = indexing.expanded_indexer(key, self.data_array.ndim)
-            key = dict(zip(self.data_array.dims, labels, strict=True))
+            key = dict(zip(self.data_array.dims, labels))
 
         dim_indexers = map_index_queries(self.data_array, key).dim_indexers
         self.data_array[dim_indexers] = value
@@ -265,27 +232,11 @@ class _LocIndexer[T_DataArray: DataArray]:
 _THIS_ARRAY = ReprObject("<this-array>")
 
 
-class _NumpyEncoder(json.JSONEncoder):
-    """Encode numpy value in Arrow schema metadata."""
-
-    def default(self, obj: Any) -> Any:
-        if isinstance(obj, np.integer):
-            return int(obj)
-        if isinstance(obj, np.floating):
-            return float(obj)
-        if isinstance(obj, np.bool_):
-            return bool(obj)
-        if isinstance(obj, np.ndarray):
-            return obj.tolist()
-        return super().default(obj)
-
-
 class DataArray(
-    AbstractArray[Hashable],
+    AbstractArray,
     DataWithCoords,
     DataArrayArithmetic,
     DataArrayAggregations,
-    DataArrayExternalAccessorMixin,
 ):
     """N-dimensional array with labeled coordinates and dimensions.
 
@@ -319,7 +270,7 @@ class DataArray(
         or pandas object, attempts are made to use this array's
         metadata to fill in other unspecified arguments. A view of the
         array's data is used instead of a copy if possible.
-    coords : sequence or dict of array_like or :py:class:`~xarray.Coordinates`, optional
+    coords : sequence or dict of array_like, optional
         Coordinates (tick labels) to use for indexing along each
         dimension. The following notations are accepted:
 
@@ -339,10 +290,6 @@ class DataArray(
         - mapping {coord name: (dimension name, array-like)}
         - mapping {coord name: (tuple of dimension names, array-like)}
 
-        Alternatively, a :py:class:`~xarray.Coordinates` object may be used in
-        order to explicitly pass indexes (e.g., a multi-index or any custom
-        Xarray index) or to bypass the creation of a default index for any
-        :term:`Dimension coordinate` included in that object.
     dims : Hashable or sequence of Hashable, optional
         Name(s) of the data dimension(s). Must be either a Hashable
         (only for 1D data) or a sequence of Hashables with length equal
@@ -354,12 +301,6 @@ class DataArray(
     attrs : dict_like or None, optional
         Attributes to assign to the new instance. By default, an empty
         attribute dictionary is initialized.
-        (see FAQ, :ref:`approach-to-metadata`)
-    indexes : :py:class:`~xarray.Indexes` or dict-like, optional
-        For internal use only. For passing indexes objects to the
-        new DataArray, use the ``coords`` argument instead with a
-        :py:class:`~xarray.Coordinate` object (both coordinate variables
-        and indexes will be extracted from the latter).
 
     Examples
     --------
@@ -389,17 +330,17 @@ class DataArray(
     ...     ),
     ... )
     >>> da
-    <xarray.DataArray (x: 2, y: 2, time: 3)> Size: 96B
+    <xarray.DataArray (x: 2, y: 2, time: 3)>
     array([[[29.11241877, 18.20125767, 22.82990387],
             [32.92714559, 29.94046392,  7.18177696]],
     <BLANKLINE>
            [[22.60070734, 13.78914233, 14.17424919],
             [18.28478802, 16.15234857, 26.63418806]]])
     Coordinates:
-        lon             (x, y) float64 32B -99.83 -99.32 -99.79 -99.23
-        lat             (x, y) float64 32B 42.25 42.21 42.63 42.59
-      * time            (time) datetime64[us] 24B 2014-09-06 2014-09-07 2014-09-08
-        reference_time  datetime64[us] 8B 2014-09-05
+        lon             (x, y) float64 -99.83 -99.32 -99.79 -99.23
+        lat             (x, y) float64 42.25 42.21 42.63 42.59
+      * time            (time) datetime64[ns] 2014-09-06 2014-09-07 2014-09-08
+        reference_time  datetime64[ns] 2014-09-05
     Dimensions without coordinates: x, y
     Attributes:
         description:  Ambient temperature.
@@ -408,13 +349,13 @@ class DataArray(
     Find out where the coldest temperature was:
 
     >>> da.isel(da.argmin(...))
-    <xarray.DataArray ()> Size: 8B
+    <xarray.DataArray ()>
     array(7.18177696)
     Coordinates:
-        lon             float64 8B -99.32
-        lat             float64 8B 42.21
-        time            datetime64[us] 8B 2014-09-08
-        reference_time  datetime64[us] 8B 2014-09-05
+        lon             float64 -99.32
+        lat             float64 42.21
+        time            datetime64[ns] 2014-09-08
+        reference_time  datetime64[ns] 2014-09-05
     Attributes:
         description:  Ambient temperature.
         units:        degC
@@ -428,13 +369,13 @@ class DataArray(
     _variable: Variable
 
     __slots__ = (
-        "__weakref__",
         "_cache",
-        "_close",
         "_coords",
+        "_close",
         "_indexes",
         "_name",
         "_variable",
+        "__weakref__",
     )
 
     dt = utils.UncachedAccessor(CombinedDatetimelikeAccessor["DataArray"])
@@ -442,16 +383,14 @@ class DataArray(
     def __init__(
         self,
         data: Any = dtypes.NA,
-        coords: (
-            Sequence[Sequence | pd.Index | DataArray | Variable | np.ndarray]
-            | Mapping
-            | None
-        ) = None,
-        dims: str | Iterable[Hashable] | None = None,
+        coords: Sequence[Sequence[Any] | pd.Index | DataArray]
+        | Mapping[Any, Any]
+        | None = None,
+        dims: Hashable | Sequence[Hashable] | None = None,
         name: Hashable | None = None,
         attrs: Mapping | None = None,
         # internal parameters
-        indexes: Mapping[Hashable, Index] | None = None,
+        indexes: dict[Hashable, Index] | None = None,
         fastpath: bool = False,
     ) -> None:
         if fastpath:
@@ -460,21 +399,21 @@ class DataArray(
             assert attrs is None
             assert indexes is not None
         else:
+            # TODO: (benbovy - explicit indexes) remove
+            # once it becomes part of the public interface
             if indexes is not None:
-                raise ValueError(
-                    "Explicitly passing indexes via the `indexes` argument is not supported "
-                    "when `fastpath=False`. Use the `coords` argument instead."
-                )
+                raise ValueError("Providing explicit indexes is not supported yet")
 
             # try to fill in arguments from data if they weren't supplied
             if coords is None:
+
                 if isinstance(data, DataArray):
                     coords = data.coords
                 elif isinstance(data, pd.Series):
                     coords = [data.index]
                 elif isinstance(data, pd.DataFrame):
                     coords = [data.index, data.columns]
-                elif isinstance(data, pd.Index | IndexVariable):
+                elif isinstance(data, (pd.Index, IndexVariable)):
                     coords = [data]
 
             if dims is None:
@@ -488,129 +427,30 @@ class DataArray(
             data = as_compatible_data(data)
             coords, dims = _infer_coords_and_dims(data.shape, coords, dims)
             variable = Variable(dims, data, attrs, fastpath=True)
-
-            if not isinstance(coords, Coordinates):
-                coords = create_coords_with_default_indexes(coords)
-            indexes = dict(coords.xindexes)
-            coords = {k: v.copy() for k, v in coords.variables.items()}
+            indexes, coords = _create_indexes_from_coords(coords)
 
         # These fully describe a DataArray
         self._variable = variable
         assert isinstance(coords, dict)
         self._coords = coords
         self._name = name
-        self._indexes = dict(indexes)
+
+        # TODO(shoyer): document this argument, once it becomes part of the
+        # public interface.
+        self._indexes = indexes
 
         self._close = None
 
-    def __arrow_c_schema__(self):
-        try:
-            import pyarrow as pa
-        except ImportError:
-            raise ImportError(
-                "pyarrow is required to export via the Arrow PyCapsule Interface."
-            ) from None
-
-        values_column = self.name or "values"
-
-        fields = []
-        for name, coord in self._coords.items():
-            arrow_dtype = pa.from_numpy_dtype(coord.dtype)
-            fields.append(pa.field(str(name), arrow_dtype))
-
-        fields.append(
-            pa.field(str(values_column), pa.from_numpy_dtype(self._variable.dtype))
-        )
-
-        xarray_metadata = {
-            "name": self.name,
-            "dims": list(self._variable.dims),
-            "shape": list(self._variable.shape),
-            "attrs": self.attrs,
-            "coords": {
-                str(name): variable.to_dict(data=False)
-                for name, variable in self._coords.items()
-            },
-        }
-        schema_metadata = {
-            b"xarray:arrow_schema_version": b"v1",
-            b"xarray": json.dumps(xarray_metadata, cls=_NumpyEncoder).encode(),
-        }
-
-        schema = pa.schema(fields, metadata=schema_metadata)
-        return schema.__arrow_c_schema__()
-
-    def __arrow_c_stream__(self, requested_schema: Any = None) -> Any:
-        """Export the DataArray through the Arrow PyCapsule Interface.
-
-        https://arrow.apache.org/docs/dev/format/CDataInterface/PyCapsuleInterface.html
-        """
-        try:
-            import pyarrow as pa
-        except ImportError:
-            raise ImportError(
-                "pyarrow is required to export via the Arrow PyCapsule Interface."
-            ) from None
-
-        if is_chunked_array(self._variable._data):
-            raise ValueError(
-                "Chunked DataArray must be computed first, use: DataArray.compute()"
-            )
-
-        values = self._variable.values
-        dims = self._variable.dims
-        shape = self._variable.shape
-
-        values_column = self.name or "values"
-
-        if not values.flags.c_contiguous:
-            values = np.ascontiguousarray(values)
-
-        columns: dict[Hashable, pa.Array] = {}
-        for name, coord in self._coords.items():
-            # Broadcast each coordinate up to the full data shape so that 1D
-            # dimension coordinates and N-D (e.g. curvilinear) coordinates
-            # flatten consistently with the data values.
-
-            # Order axes based on Variable dims
-            dim_order = tuple(
-                coord.dims.index(dim) for dim in dims if dim in coord.dims
-            )
-
-            # Reorder coords values to variable dim order
-            ordered_coords = coord.values.transpose(dim_order)
-
-            # Expand coord dims
-            # coord dims (x, y) variable dims (x,y,z) -> (x, y, 1)
-            # NOTE: Insert a length-1 axis for each data dim missing for coordinates
-            # (slice(None) keeps an existing axis, np.newaxis adds one)
-            indexer = tuple(
-                slice(None) if dim in coord.dims else np.newaxis for dim in dims
-            )
-            expanded_coords = ordered_coords[indexer]
-
-            # Broadcast to full flattened shape (x, y, 1) -> (x, y, z)
-            columns[name] = pa.array(np.broadcast_to(expanded_coords, shape).ravel())
-
-        columns[values_column] = pa.array(np.ravel(values))
-
-        schema = pa.schema(self)
-
-        table = pa.table(columns, schema=schema)
-        return table.__arrow_c_stream__(requested_schema)
-
     @classmethod
     def _construct_direct(
-        cls,
+        cls: type[T_DataArray],
         variable: Variable,
         coords: dict[Any, Variable],
         name: Hashable,
         indexes: dict[Hashable, Index],
-    ) -> Self:
-        """Construct a new DataArray, skipping costly validation.
-
-        Shortcut around __init__ for internal use when we want to skip
-        costly validation.
+    ) -> T_DataArray:
+        """Shortcut around __init__ for internal use when we want to skip
+        costly validation
         """
         obj = object.__new__(cls)
         obj._variable = variable
@@ -621,13 +461,12 @@ class DataArray(
         return obj
 
     def _replace(
-        self,
+        self: T_DataArray,
         variable: Variable | None = None,
         coords=None,
-        name: Hashable | Default | None = _default,
-        attrs=_default,
+        name: Hashable | None | Default = _default,
         indexes=None,
-    ) -> Self:
+    ) -> T_DataArray:
         if variable is None:
             variable = self.variable
         if coords is None:
@@ -636,24 +475,19 @@ class DataArray(
             indexes = self._indexes
         if name is _default:
             name = self.name
-        if attrs is _default:
-            attrs = copy.copy(self.attrs)
-        else:
-            variable = variable.copy()
-            variable.attrs = attrs
         return type(self)(variable, coords, name=name, indexes=indexes, fastpath=True)
 
     def _replace_maybe_drop_dims(
-        self,
+        self: T_DataArray,
         variable: Variable,
-        name: Hashable | Default | None = _default,
-    ) -> Self:
-        if self.sizes == variable.sizes:
+        name: Hashable | None | Default = _default,
+    ) -> T_DataArray:
+        if variable.dims == self.dims and variable.shape == self.shape:
             coords = self._coords.copy()
             indexes = self._indexes
-        elif set(self.dims) == set(variable.dims):
+        elif variable.dims == self.dims:
             # Shape has changed (e.g. from reduce(..., keepdims=True)
-            new_sizes = dict(variable.sizes)
+            new_sizes = dict(zip(self.dims, variable.shape))
             coords = {
                 k: v
                 for k, v in self._coords.items()
@@ -662,29 +496,25 @@ class DataArray(
             indexes = filter_indexes_from_coords(self._indexes, set(coords))
         else:
             allowed_dims = set(variable.dims)
-            coords = {}
-            for k, v in self._coords.items():
-                if k in self._indexes:
-                    if self._indexes[k].should_add_coord_to_array(k, v, allowed_dims):
-                        coords[k] = v
-                elif set(v.dims) <= allowed_dims:
-                    coords[k] = v
+            coords = {
+                k: v for k, v in self._coords.items() if set(v.dims) <= allowed_dims
+            }
             indexes = filter_indexes_from_coords(self._indexes, set(coords))
         return self._replace(variable, coords, name, indexes=indexes)
 
     def _overwrite_indexes(
-        self,
+        self: T_DataArray,
         indexes: Mapping[Any, Index],
-        variables: Mapping[Any, Variable] | None = None,
+        coords: Mapping[Any, Variable] | None = None,
         drop_coords: list[Hashable] | None = None,
         rename_dims: Mapping[Any, Any] | None = None,
-    ) -> Self:
+    ) -> T_DataArray:
         """Maybe replace indexes and their corresponding coordinates."""
         if not indexes:
             return self
 
-        if variables is None:
-            variables = {}
+        if coords is None:
+            coords = {}
         if drop_coords is None:
             drop_coords = []
 
@@ -693,7 +523,7 @@ class DataArray(
         new_indexes = dict(self._indexes)
 
         for name in indexes:
-            new_coords[name] = variables[name]
+            new_coords[name] = coords[name]
             new_indexes[name] = indexes[name]
 
         for name in drop_coords:
@@ -711,39 +541,24 @@ class DataArray(
         return self._to_dataset_whole(name=_THIS_ARRAY, shallow_copy=False)
 
     def _from_temp_dataset(
-        self, dataset: Dataset, name: Hashable | Default | None = _default
-    ) -> Self:
+        self: T_DataArray, dataset: Dataset, name: Hashable | None | Default = _default
+    ) -> T_DataArray:
         variable = dataset._variables.pop(_THIS_ARRAY)
         coords = dataset._variables
         indexes = dataset._indexes
         return self._replace(variable, coords, name, indexes=indexes)
 
     def _to_dataset_split(self, dim: Hashable) -> Dataset:
-        """Split dataarray along dimension 'dim'."""
+        """splits dataarray along dimension 'dim'"""
 
         def subset(dim, label):
             array = self.loc[{dim: label}]
             array.attrs = {}
             return as_variable(array)
 
-        variables_from_split = {
-            label: subset(dim, label) for label in self.get_index(dim)
-        }
+        variables = {label: subset(dim, label) for label in self.get_index(dim)}
+        variables.update({k: v for k, v in self._coords.items() if k != dim})
         coord_names = set(self._coords) - {dim}
-
-        ambiguous_vars = set(variables_from_split) & coord_names
-        if ambiguous_vars:
-            rename_msg_fmt = ", ".join([f"{v}=..." for v in sorted(ambiguous_vars)])
-            raise ValueError(
-                f"Splitting along the dimension {dim!r} would produce the variables "
-                f"{tuple(sorted(ambiguous_vars))} which are also existing coordinate "
-                f"variables. Use DataArray.rename({rename_msg_fmt}) or "
-                f"DataArray.assign_coords({dim}=...) to resolve this ambiguity."
-            )
-
-        variables = variables_from_split | {
-            k: v for k, v in self._coords.items() if k != dim
-        }
         indexes = filter_indexes_from_coords(self._indexes, coord_names)
         dataset = Dataset._construct_direct(
             variables, coord_names, indexes=indexes, attrs=self.attrs
@@ -835,7 +650,8 @@ class DataArray(
 
     @property
     def dtype(self) -> np.dtype:
-        """Data-type of the array’s elements.
+        """
+        Data-type of the array’s elements.
 
         See Also
         --------
@@ -846,7 +662,8 @@ class DataArray(
 
     @property
     def shape(self) -> tuple[int, ...]:
-        """Tuple of array dimensions.
+        """
+        Tuple of array dimensions.
 
         See Also
         --------
@@ -856,7 +673,8 @@ class DataArray(
 
     @property
     def size(self) -> int:
-        """Number of elements in the array.
+        """
+        Number of elements in the array.
 
         Equal to ``np.prod(a.shape)``, i.e., the product of the array’s dimensions.
 
@@ -868,7 +686,8 @@ class DataArray(
 
     @property
     def nbytes(self) -> int:
-        """Total bytes consumed by the elements of this DataArray's data.
+        """
+        Total bytes consumed by the elements of this DataArray's data.
 
         If the underlying data array does not include ``nbytes``, estimates
         the bytes consumed based on the ``size`` and ``dtype``.
@@ -877,7 +696,8 @@ class DataArray(
 
     @property
     def ndim(self) -> int:
-        """Number of array dimensions.
+        """
+        Number of array dimensions.
 
         See Also
         --------
@@ -890,9 +710,9 @@ class DataArray(
 
     @property
     def data(self) -> Any:
-        """The DataArray's data as an array.
-
-        The underlying array type (e.g. dask, sparse, pint) is preserved.
+        """
+        The DataArray's data as an array. The underlying array type
+        (e.g. dask, sparse, pint) is preserved.
 
         See Also
         --------
@@ -908,15 +728,12 @@ class DataArray(
 
     @property
     def values(self) -> np.ndarray:
-        """The array's data converted to numpy.ndarray.
+        """
+        The array's data as a numpy.ndarray.
 
-        This will attempt to convert the array naively using np.array(),
-        which will raise an error if the array type does not support
-        coercion like this (e.g. cupy).
-
-        Note that this array is not copied; operations on it follow
-        numpy's rules of what generates a view vs. a copy, and changes
-        to this array may be reflected in the DataArray as well.
+        If the array's data is not a numpy.ndarray this will attempt to convert
+        it naively using np.array(), which will raise an error if the array
+        type does not support coercion like this (e.g. cupy).
         """
         return self.variable.values
 
@@ -925,7 +742,8 @@ class DataArray(
         self.variable.values = value
 
     def to_numpy(self) -> np.ndarray:
-        """Coerces wrapped data to numpy and returns a numpy.ndarray.
+        """
+        Coerces wrapped data to numpy and returns a numpy.ndarray.
 
         See Also
         --------
@@ -936,8 +754,9 @@ class DataArray(
         """
         return self.variable.to_numpy()
 
-    def as_numpy(self) -> Self:
-        """Coerces wrapped data and coordinates into numpy arrays, returning a DataArray.
+    def as_numpy(self: T_DataArray) -> T_DataArray:
+        """
+        Coerces wrapped data and coordinates into numpy arrays, returning a DataArray.
 
         See Also
         --------
@@ -957,9 +776,8 @@ class DataArray(
         return self.variable._to_index()
 
     def to_index(self) -> pd.Index:
-        """Convert this variable to a pandas.Index.
-
-        Only possible for 1D arrays.
+        """Convert this variable to a pandas.Index. Only possible for 1D
+        arrays.
         """
         return self.variable.to_index()
 
@@ -989,21 +807,20 @@ class DataArray(
         if utils.is_dict_like(key):
             return key
         key = indexing.expanded_indexer(key, self.ndim)
-        return dict(zip(self.dims, key, strict=True))
+        return dict(zip(self.dims, key))
 
-    def _getitem_coord(self, key: Any) -> Self:
-        from xarray.core.dataset_utils import _get_virtual_variable
+    def _getitem_coord(self: T_DataArray, key: Any) -> T_DataArray:
+        from xarray.core.dataset import _get_virtual_variable
 
         try:
             var = self._coords[key]
         except KeyError:
-            dim_sizes = dict(zip(self.dims, self.shape, strict=True))
+            dim_sizes = dict(zip(self.dims, self.shape))
             _, key, var = _get_virtual_variable(self._coords, key, dim_sizes)
 
         return self._replace_maybe_drop_dims(var, name=key)
 
-    @override
-    def __getitem__(self, key: Any) -> Self:
+    def __getitem__(self: T_DataArray, key: Any) -> T_DataArray:
         if isinstance(key, str):
             return self._getitem_coord(key)
         else:
@@ -1020,7 +837,6 @@ class DataArray(
             obj = self[key]
             if isinstance(value, DataArray):
                 assert_coordinate_consistent(value, obj.coords.variables)
-                value = value.variable
             # DataArray key -> Variable key
             key = {
                 k: v.variable if isinstance(v, DataArray) else v
@@ -1031,83 +847,27 @@ class DataArray(
     def __delitem__(self, key: Any) -> None:
         del self.coords[key]
 
-    @override
     @property
     def _attr_sources(self) -> Iterable[Mapping[Hashable, Any]]:
-        """Places to look-up items for attribute-style access."""
+        """Places to look-up items for attribute-style access"""
         yield from self._item_sources
         yield self.attrs
 
-    @override
     @property
     def _item_sources(self) -> Iterable[Mapping[Hashable, Any]]:
-        """Places to look-up items for key-completion."""
-        yield FilteredMapping(keys=self._coords, mapping=self.coords)
+        """Places to look-up items for key-completion"""
+        yield HybridMappingProxy(keys=self._coords, mapping=self.coords)
 
         # virtual coordinates
-        yield FilteredMapping(keys=self.dims, mapping=self.coords)
+        # uses empty dict -- everything here can already be found in self.coords.
+        yield HybridMappingProxy(keys=self.dims, mapping={})
 
     def __contains__(self, key: Any) -> bool:
         return key in self.data
 
     @property
     def loc(self) -> _LocIndexer:
-        """Attribute for label-based indexing like pandas.
-
-        Index with labels instead of integer positions, in the order of the
-        dimensions or as a dictionary ``{dim: labels}``. Label slices include
-        both ends. It also supports assigning values.
-
-        See Also
-        --------
-        DataArray.sel
-        DataArray.isel
-        Dataset.loc
-
-        Examples
-        --------
-        >>> da = xr.DataArray(
-        ...     [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]],
-        ...     dims=("x", "y"),
-        ...     coords={"x": ["a", "b"], "y": [10.0, 20.0, 30.0]},
-        ... )
-        >>> da.loc["a"]
-        <xarray.DataArray (y: 3)> Size: 24B
-        array([1., 2., 3.])
-        Coordinates:
-          * y        (y) float64 24B 10.0 20.0 30.0
-            x        <U1 4B 'a'
-
-        Slices of labels include the end:
-
-        >>> da.loc["b", 20.0:30.0]
-        <xarray.DataArray (y: 2)> Size: 16B
-        array([5., 6.])
-        Coordinates:
-          * y        (y) float64 16B 20.0 30.0
-            x        <U1 4B 'b'
-
-        Use a dictionary to select by dimension name:
-
-        >>> da.loc[{"y": [10.0, 30.0]}]
-        <xarray.DataArray (x: 2, y: 2)> Size: 32B
-        array([[1., 3.],
-               [4., 6.]])
-        Coordinates:
-          * x        (x) <U1 8B 'a' 'b'
-          * y        (y) float64 16B 10.0 30.0
-
-        Assign a new value in place:
-
-        >>> da.loc[{"x": "a", "y": 20.0}] = 0.0
-        >>> da
-        <xarray.DataArray (x: 2, y: 3)> Size: 48B
-        array([[1., 0., 3.],
-               [4., 5., 6.]])
-        Coordinates:
-          * x        (x) <U1 8B 'a' 'b'
-          * y        (y) float64 24B 10.0 20.0 30.0
-        """
+        """Attribute for location based indexing like pandas."""
         return _LocIndexer(self)
 
     @property
@@ -1121,17 +881,13 @@ class DataArray(
 
     @property
     def encoding(self) -> dict[Any, Any]:
-        """Dictionary of format-specific settings for serializing this array."""
+        """Dictionary of format-specific settings for how this array should be
+        serialized."""
         return self.variable.encoding
 
     @encoding.setter
     def encoding(self, value: Mapping[Any, Any]) -> None:
         self.variable.encoding = dict(value)
-
-    def drop_encoding(self) -> Self:
-        """Return a new DataArray without encoding on the array or any coords."""
-        ds = self._to_temp_dataset().drop_encoding()
-        return self._from_temp_dataset(ds)
 
     @property
     def indexes(self) -> Indexes:
@@ -1148,47 +904,37 @@ class DataArray(
         return self.xindexes.to_pandas_indexes()
 
     @property
-    def xindexes(self) -> Indexes[Index]:
-        """Mapping of :py:class:`~xarray.indexes.Index` objects for label indexing.
-
-        The indexes are used for label based indexing.
-        """
+    def xindexes(self) -> Indexes:
+        """Mapping of xarray Index objects used for label based indexing."""
         return Indexes(self._indexes, {k: self._coords[k] for k in self._indexes})
 
     @property
     def coords(self) -> DataArrayCoordinates:
-        """Mapping of :py:class:`~xarray.DataArray` objects for coordinates.
-
-        Each object corresponds to a coordinate variable.
-
-        See Also
-        --------
-        Coordinates
-        """
+        """Dictionary-like container of coordinate arrays."""
         return DataArrayCoordinates(self)
 
     @overload
     def reset_coords(
-        self,
+        self: T_DataArray,
         names: Dims = None,
-        *,
         drop: Literal[False] = False,
-    ) -> Dataset: ...
+    ) -> Dataset:
+        ...
 
     @overload
     def reset_coords(
-        self,
+        self: T_DataArray,
         names: Dims = None,
         *,
         drop: Literal[True],
-    ) -> Self: ...
+    ) -> T_DataArray:
+        ...
 
     def reset_coords(
-        self,
+        self: T_DataArray,
         names: Dims = None,
-        *,
         drop: bool = False,
-    ) -> Self | Dataset:
+    ) -> T_DataArray | Dataset:
         """Given names of coordinates, reset them to become variables.
 
         Parameters
@@ -1219,43 +965,43 @@ class DataArray(
         ...     name="Temperature",
         ... )
         >>> da
-        <xarray.DataArray 'Temperature' (x: 5, y: 5)> Size: 200B
+        <xarray.DataArray 'Temperature' (x: 5, y: 5)>
         array([[ 0,  1,  2,  3,  4],
                [ 5,  6,  7,  8,  9],
                [10, 11, 12, 13, 14],
                [15, 16, 17, 18, 19],
                [20, 21, 22, 23, 24]])
         Coordinates:
-            lon       (x) int64 40B 10 11 12 13 14
-            lat       (y) int64 40B 20 21 22 23 24
-            Pressure  (x, y) int64 200B 50 51 52 53 54 55 56 57 ... 68 69 70 71 72 73 74
+            lon       (x) int64 10 11 12 13 14
+            lat       (y) int64 20 21 22 23 24
+            Pressure  (x, y) int64 50 51 52 53 54 55 56 57 ... 67 68 69 70 71 72 73 74
         Dimensions without coordinates: x, y
 
         Return Dataset with target coordinate as a data variable rather than a coordinate variable:
 
         >>> da.reset_coords(names="Pressure")
-        <xarray.Dataset> Size: 480B
+        <xarray.Dataset>
         Dimensions:      (x: 5, y: 5)
         Coordinates:
-            lon          (x) int64 40B 10 11 12 13 14
-            lat          (y) int64 40B 20 21 22 23 24
+            lon          (x) int64 10 11 12 13 14
+            lat          (y) int64 20 21 22 23 24
         Dimensions without coordinates: x, y
         Data variables:
-            Pressure     (x, y) int64 200B 50 51 52 53 54 55 56 ... 68 69 70 71 72 73 74
-            Temperature  (x, y) int64 200B 0 1 2 3 4 5 6 7 8 ... 17 18 19 20 21 22 23 24
+            Pressure     (x, y) int64 50 51 52 53 54 55 56 57 ... 68 69 70 71 72 73 74
+            Temperature  (x, y) int64 0 1 2 3 4 5 6 7 8 9 ... 16 17 18 19 20 21 22 23 24
 
         Return DataArray without targeted coordinate:
 
         >>> da.reset_coords(names="Pressure", drop=True)
-        <xarray.DataArray 'Temperature' (x: 5, y: 5)> Size: 200B
+        <xarray.DataArray 'Temperature' (x: 5, y: 5)>
         array([[ 0,  1,  2,  3,  4],
                [ 5,  6,  7,  8,  9],
                [10, 11, 12, 13, 14],
                [15, 16, 17, 18, 19],
                [20, 21, 22, 23, 24]])
         Coordinates:
-            lon      (x) int64 40B 10 11 12 13 14
-            lat      (y) int64 40B 20 21 22 23 24
+            lon      (x) int64 10 11 12 13 14
+            lat      (y) int64 20 21 22 23 24
         Dimensions without coordinates: x, y
         """
         if names is None:
@@ -1265,12 +1011,12 @@ class DataArray(
             return self._replace(coords=dataset._variables)
         if self.name is None:
             raise ValueError(
-                "cannot reset_coords with drop=False on an unnamed DataArray"
+                "cannot reset_coords with drop=False on an unnamed DataArrray"
             )
         dataset[self.name] = self.variable
         return dataset
 
-    def __dask_tokenize__(self) -> object:
+    def __dask_tokenize__(self):
         from dask.base import normalize_token
 
         return normalize_token((type(self), self._variable, self._coords, self._name))
@@ -1280,13 +1026,6 @@ class DataArray(
 
     def __dask_keys__(self):
         return self._to_temp_dataset().__dask_keys__()
-
-    def __dask_exprs__(self):
-        return self._to_temp_dataset().__dask_exprs__()
-
-    def __dask_rebuild_from_exprs__(self, exprs):
-        ds = self._to_temp_dataset().__dask_rebuild_from_exprs__(exprs)
-        return self._from_temp_dataset(ds)
 
     def __dask_layers__(self):
         return self._to_temp_dataset().__dask_layers__()
@@ -1307,20 +1046,17 @@ class DataArray(
         func, args = self._to_temp_dataset().__dask_postpersist__()
         return self._dask_finalize, (self.name, func) + args
 
-    @classmethod
-    def _dask_finalize(cls, results, name, func, *args, **kwargs) -> Self:
+    @staticmethod
+    def _dask_finalize(results, name, func, *args, **kwargs) -> DataArray:
         ds = func(results, *args, **kwargs)
         variable = ds._variables.pop(_THIS_ARRAY)
         coords = ds._variables
         indexes = ds._indexes
-        return cls(variable, coords, name=name, indexes=indexes, fastpath=True)
+        return DataArray(variable, coords, name=name, indexes=indexes, fastpath=True)
 
-    def load(self, **kwargs) -> Self:
-        """Trigger loading data into memory and return this dataarray.
-
-        Data will be computed and/or loaded from disk or a remote source.
-
-        Unlike ``.compute``, the original dataarray is modified and returned.
+    def load(self: T_DataArray, **kwargs) -> T_DataArray:
+        """Manually trigger loading of this array's data from disk or a
+        remote source into memory and return this array.
 
         Normally, it should not be necessary to call this method in user code,
         because all xarray functions should either work on deferred data or
@@ -1332,18 +1068,9 @@ class DataArray(
         **kwargs : dict
             Additional keyword arguments passed on to ``dask.compute``.
 
-        Returns
-        -------
-        object : DataArray
-            Same object but with lazy data and coordinates as in-memory arrays.
-
         See Also
         --------
         dask.compute
-        DataArray.load_async
-        DataArray.compute
-        Dataset.load
-        Variable.load
         """
         ds = self._to_temp_dataset().load(**kwargs)
         new = self._from_temp_dataset(ds)
@@ -1351,49 +1078,10 @@ class DataArray(
         self._coords = new._coords
         return self
 
-    async def load_async(self, **kwargs) -> Self:
-        """Trigger and await asynchronous loading of data into memory and return this dataarray.
-
-        Data will be computed and/or loaded from disk or a remote source.
-
-        Unlike ``.compute``, the original dataarray is modified and returned.
-
-        Only works when opening data lazily from IO storage backends which support lazy asynchronous loading.
-        Otherwise will raise a NotImplementedError.
-
-        Note users are expected to limit concurrency themselves - xarray does not internally limit concurrency in any way.
-
-        Parameters
-        ----------
-        **kwargs : dict
-            Additional keyword arguments passed on to ``dask.compute``.
-
-        Returns
-        -------
-        object : Dataarray
-            Same object but with lazy data and coordinates as in-memory arrays.
-
-        See Also
-        --------
-        dask.compute
-        DataArray.compute
-        DataArray.load
-        Dataset.load_async
-        Variable.load_async
-        """
-        temp_ds = self._to_temp_dataset()
-        ds = await temp_ds.load_async(**kwargs)
-        new = self._from_temp_dataset(ds)
-        self._variable = new._variable
-        self._coords = new._coords
-        return self
-
-    def compute(self, **kwargs) -> Self:
-        """Trigger loading data into memory and return a new dataarray.
-
-        Data will be computed and/or loaded from disk or a remote source.
-
-        Unlike ``.load``, the original dataarray is left unaltered.
+    def compute(self: T_DataArray, **kwargs) -> T_DataArray:
+        """Manually trigger loading of this array's data from disk or a
+        remote source into memory and return a new array. The original is
+        left unaltered.
 
         Normally, it should not be necessary to call this method in user code,
         because all xarray functions should either work on deferred data or
@@ -1405,73 +1093,34 @@ class DataArray(
         **kwargs : dict
             Additional keyword arguments passed on to ``dask.compute``.
 
-        Returns
-        -------
-        object : DataArray
-            New object with the data and all coordinates as in-memory arrays.
-
         See Also
         --------
         dask.compute
-        DataArray.load
-        DataArray.load_async
-        Dataset.compute
-        Variable.compute
-
-        Examples
-        --------
-        >>> da = xr.DataArray([1, 2, 3], dims="x").chunk(x=1)
-        >>> computed = da.compute()
-        >>> type(computed.data)
-        <class 'numpy.ndarray'>
-
-        The original DataArray is not modified:
-
-        >>> type(da.data)
-        <class 'dask.array.core.Array'>
         """
         new = self.copy(deep=False)
         return new.load(**kwargs)
 
-    def persist(self, **kwargs) -> Self:
-        """Trigger computation in constituent dask arrays.
+    def persist(self: T_DataArray, **kwargs) -> T_DataArray:
+        """Trigger computation in constituent dask arrays
 
         This keeps them as dask arrays but encourages them to keep data in
         memory.  This is particularly useful when on a distributed machine.
         When on a single machine consider using ``.compute()`` instead.
-        Like compute (but unlike load), the original dataset is left unaltered.
 
         Parameters
         ----------
         **kwargs : dict
             Additional keyword arguments passed on to ``dask.persist``.
 
-        Returns
-        -------
-        object : DataArray
-            New object with all dask-backed data and coordinates as persisted dask arrays.
-
         See Also
         --------
         dask.persist
-        DataArray.compute
-        Dataset.persist
-
-        Examples
-        --------
-        The result is still a dask array, but its chunks are computed and kept
-        in memory:
-
-        >>> da = xr.DataArray([1, 2, 3], dims="x").chunk(x=1)
-        >>> persisted = da.persist()
-        >>> type(persisted.data)
-        <class 'dask.array.core.Array'>
         """
         ds = self._to_temp_dataset().persist(**kwargs)
         return self._from_temp_dataset(ds)
 
-    def copy(self, deep: bool = True, data: Any = None) -> Self:
-        """Return a copy of this array.
+    def copy(self: T_DataArray, deep: bool = True, data: Any = None) -> T_DataArray:
+        """Returns a copy of this array.
 
         If `deep=True`, a deep copy is made of the data array.
         Otherwise, a shallow copy is made, and the returned data array's
@@ -1496,56 +1145,56 @@ class DataArray(
             New object with dimensions, attributes, coordinates, name,
             encoding, and optionally data copied from original.
 
-        See Also
-        --------
-        pandas.DataFrame.copy
-
         Examples
         --------
         Shallow versus deep copy
 
         >>> array = xr.DataArray([1, 2, 3], dims="x", coords={"x": ["a", "b", "c"]})
         >>> array.copy()
-        <xarray.DataArray (x: 3)> Size: 24B
+        <xarray.DataArray (x: 3)>
         array([1, 2, 3])
         Coordinates:
-          * x        (x) <U1 12B 'a' 'b' 'c'
+          * x        (x) <U1 'a' 'b' 'c'
         >>> array_0 = array.copy(deep=False)
         >>> array_0[0] = 7
         >>> array_0
-        <xarray.DataArray (x: 3)> Size: 24B
+        <xarray.DataArray (x: 3)>
         array([7, 2, 3])
         Coordinates:
-          * x        (x) <U1 12B 'a' 'b' 'c'
+          * x        (x) <U1 'a' 'b' 'c'
         >>> array
-        <xarray.DataArray (x: 3)> Size: 24B
+        <xarray.DataArray (x: 3)>
         array([7, 2, 3])
         Coordinates:
-          * x        (x) <U1 12B 'a' 'b' 'c'
+          * x        (x) <U1 'a' 'b' 'c'
 
         Changing the data using the ``data`` argument maintains the
         structure of the original object, but with the new data. Original
         object is unaffected.
 
         >>> array.copy(data=[0.1, 0.2, 0.3])
-        <xarray.DataArray (x: 3)> Size: 24B
+        <xarray.DataArray (x: 3)>
         array([0.1, 0.2, 0.3])
         Coordinates:
-          * x        (x) <U1 12B 'a' 'b' 'c'
+          * x        (x) <U1 'a' 'b' 'c'
         >>> array
-        <xarray.DataArray (x: 3)> Size: 24B
+        <xarray.DataArray (x: 3)>
         array([7, 2, 3])
         Coordinates:
-          * x        (x) <U1 12B 'a' 'b' 'c'
+          * x        (x) <U1 'a' 'b' 'c'
+
+        See Also
+        --------
+        pandas.DataFrame.copy
         """
         return self._copy(deep=deep, data=data)
 
     def _copy(
-        self,
+        self: T_DataArray,
         deep: bool = True,
         data: Any = None,
         memo: dict[int, Any] | None = None,
-    ) -> Self:
+    ) -> T_DataArray:
         variable = self.variable._copy(deep=deep, data=data, memo=memo)
         indexes, index_vars = self.xindexes.copy_indexes(deep=deep)
 
@@ -1558,10 +1207,12 @@ class DataArray(
 
         return self._replace(variable, coords, indexes=indexes)
 
-    def __copy__(self) -> Self:
+    def __copy__(self: T_DataArray) -> T_DataArray:
         return self._copy(deep=False)
 
-    def __deepcopy__(self, memo: dict[int, Any] | None = None) -> Self:
+    def __deepcopy__(
+        self: T_DataArray, memo: dict[int, Any] | None = None
+    ) -> T_DataArray:
         return self._copy(deep=True, memo=memo)
 
     # mutable objects should not be Hashable
@@ -1570,9 +1221,9 @@ class DataArray(
 
     @property
     def chunks(self) -> tuple[tuple[int, ...], ...] | None:
-        """Tuple of block lengths for this dataarray's data, in order of dimensions.
-
-        None if the underlying data is not a dask array.
+        """
+        Tuple of block lengths for this dataarray's data, in order of dimensions, or None if
+        the underlying data is not a dask array.
 
         See Also
         --------
@@ -1584,10 +1235,9 @@ class DataArray(
 
     @property
     def chunksizes(self) -> Mapping[Any, tuple[int, ...]]:
-        """Mapping from dimension names to block lengths for this dataarray's data.
-
-        If this dataarray does not contain chunked arrays, the mapping will be empty.
-
+        """
+        Mapping from dimension names to block lengths for this dataarray's data, or None if
+        the underlying data is not a dask array.
         Cannot be modified directly, but can be modified by calling .chunk().
 
         Differs from DataArray.chunks because it returns a mapping of dimensions to chunk shapes
@@ -1603,18 +1253,21 @@ class DataArray(
         return get_chunksizes(all_variables)
 
     def chunk(
-        self,
-        chunks: T_ChunksFreq = {},  # noqa: B006  # {} even though it's technically unsafe, is being used intentionally here (#4667)
-        *,
+        self: T_DataArray,
+        chunks: (
+            int
+            | Literal["auto"]
+            | tuple[int, ...]
+            | tuple[tuple[int, ...], ...]
+            | Mapping[Any, None | int | tuple[int, ...]]
+        ) = {},  # {} even though it's technically unsafe, is being used intentionally here (#4667)
         name_prefix: str = "xarray-",
         token: str | None = None,
         lock: bool = False,
         inline_array: bool = False,
-        chunked_array_type: str | ChunkManagerEntrypoint | None = None,
-        from_array_kwargs=None,
-        **chunks_kwargs: T_ChunkDimFreq,
-    ) -> Self:
-        """Coerce this array's data into a dask array with the given chunks.
+        **chunks_kwargs: Any,
+    ) -> T_DataArray:
+        """Coerce this array's data into a dask arrays with the given chunks.
 
         If this variable is a non-dask array, it will be converted to dask
         array. If it's a dask array, it will be rechunked to the given chunk
@@ -1624,32 +1277,21 @@ class DataArray(
         sizes along that dimension will not be updated; non-dask arrays will be
         converted into dask arrays with a single block.
 
-        Along datetime-like dimensions, a pandas frequency string is also accepted.
-
         Parameters
         ----------
-        chunks : int, "auto", tuple of int or mapping of hashable to int or a pandas frequency string, optional
+        chunks : int, "auto", tuple of int or mapping of Hashable to int, optional
             Chunk sizes along each dimension, e.g., ``5``, ``"auto"``, ``(5, 5)`` or
-            ``{"x": 5, "y": 5}`` or ``{"x": 5, "time": "YE"}``.
+            ``{"x": 5, "y": 5}``.
         name_prefix : str, optional
             Prefix for the name of the new dask array.
         token : str, optional
             Token uniquely identifying this array.
-        lock : bool, default: False
+        lock : optional
             Passed on to :py:func:`dask.array.from_array`, if the array is not
             already as dask array.
-        inline_array: bool, default: False
+        inline_array: optional
             Passed on to :py:func:`dask.array.from_array`, if the array is not
             already as dask array.
-        chunked_array_type: str, optional
-            Which chunked array type to coerce the underlying data array to.
-            Defaults to 'dask' if installed, else whatever is registered via the `ChunkManagerEntryPoint` system.
-            Experimental API that should not be relied upon.
-        from_array_kwargs: dict, optional
-            Additional keyword arguments passed on to the `ChunkManagerEntrypoint.from_array` method used to create
-            chunked arrays, via whichever chunk manager is specified through the `chunked_array_type` kwarg.
-            For example, with dask as the default chunked array type, this method would pass additional kwargs
-            to :py:func:`dask.array.from_array`. Experimental API that should not be relied upon.
         **chunks_kwargs : {dim: chunks, ...}, optional
             The keyword arguments form of ``chunks``.
             One of chunks or chunks_kwargs must be provided.
@@ -1664,75 +1306,48 @@ class DataArray(
         DataArray.chunksizes
         xarray.unify_chunks
         dask.array.from_array
-
-        Examples
-        --------
-        >>> da = xr.DataArray(np.arange(12).reshape(3, 4), dims=("x", "y"))
-
-        Split ``x`` into chunks of one element, ``y`` remains a single chunk:
-
-        >>> da.chunk(x=1).chunks
-        ((1, 1, 1), (4,))
-
-        Pass a dictionary to chunk several dimensions at once. The last chunk is
-        smaller if the size isn't a multiple of the chunk size:
-
-        >>> da.chunk({"x": 2, "y": 2}).chunksizes
-        Frozen({'x': (2, 1), 'y': (2, 2)})
-
-        Use ``-1`` to put a whole dimension into a single chunk:
-
-        >>> da.chunk(x=1).chunk(x=-1).chunks
-        ((3,), (4,))
         """
-        chunk_mapping: T_ChunksFreq
         if chunks is None:
-            raise TypeError("chunks=None is not supported. Use chunks={} instead.")
-
-        if isinstance(chunks, float | str | int):
-            # ignoring type; unclear why it won't accept a Literal into the value.
-            chunk_mapping = dict.fromkeys(self.dims, chunks)
-        elif isinstance(chunks, tuple | list):
-            utils.emit_user_level_warning(
-                "Supplying chunks as dimension-order tuples is deprecated. "
-                "It will raise an error in the future. Instead use a dict with dimension names as keys.",
+            warnings.warn(
+                "None value for 'chunks' is deprecated. "
+                "It will raise an error in the future. Use instead '{}'",
                 category=FutureWarning,
             )
-            if len(chunks) != len(self.dims):
-                raise ValueError(
-                    f"chunks must have the same number of elements as dimensions. "
-                    f"Expected {len(self.dims)} elements, got {len(chunks)}."
-                )
-            chunk_mapping = dict(zip(self.dims, chunks, strict=True))
+            chunks = {}
+
+        if isinstance(chunks, (float, str, int)):
+            # ignoring type; unclear why it won't accept a Literal into the value.
+            chunks = dict.fromkeys(self.dims, chunks)  # type: ignore
+        elif isinstance(chunks, (tuple, list)):
+            chunks = dict(zip(self.dims, chunks))
         else:
-            chunk_mapping = either_dict_or_kwargs(chunks, chunks_kwargs, "chunk")
+            chunks = either_dict_or_kwargs(chunks, chunks_kwargs, "chunk")
 
         ds = self._to_temp_dataset().chunk(
-            chunk_mapping,
+            chunks,
             name_prefix=name_prefix,
             token=token,
             lock=lock,
             inline_array=inline_array,
-            chunked_array_type=chunked_array_type,
-            from_array_kwargs=from_array_kwargs,
         )
         return self._from_temp_dataset(ds)
 
     def isel(
-        self,
+        self: T_DataArray,
         indexers: Mapping[Any, Any] | None = None,
         drop: bool = False,
         missing_dims: ErrorOptionsWithWarn = "raise",
         **indexers_kwargs: Any,
-    ) -> Self:
-        """Return a new DataArray selecting indexes along the specified dimension(s).
+    ) -> T_DataArray:
+        """Return a new DataArray whose data is given by selecting indexes
+        along the specified dimension(s).
 
         Parameters
         ----------
         indexers : dict, optional
             A dict with keys matching dimensions and values given
             by integers, slice objects or arrays.
-            indexer can be an integer, slice, array-like or DataArray.
+            indexer can be a integer, slice, array-like or DataArray.
             If DataArrays are passed as indexers, xarray-style indexing will be
             carried out. See :ref:`indexing` for the details.
             One of indexers or indexers_kwargs must be provided.
@@ -1757,19 +1372,11 @@ class DataArray(
         Dataset.isel
         DataArray.sel
 
-        Notes
-        -----
-        :doc:`xarray-tutorial:intermediate/indexing/indexing`
-            Tutorial material on indexing with Xarray objects
-
-        :doc:`xarray-tutorial:fundamentals/02.1_indexing_Basic`
-            Tutorial material on basics of indexing
-
         Examples
         --------
         >>> da = xr.DataArray(np.arange(25).reshape(5, 5), dims=("x", "y"))
         >>> da
-        <xarray.DataArray (x: 5, y: 5)> Size: 200B
+        <xarray.DataArray (x: 5, y: 5)>
         array([[ 0,  1,  2,  3,  4],
                [ 5,  6,  7,  8,  9],
                [10, 11, 12, 13, 14],
@@ -1781,10 +1388,11 @@ class DataArray(
         >>> tgt_y = xr.DataArray(np.arange(0, 5), dims="points")
         >>> da = da.isel(x=tgt_x, y=tgt_y)
         >>> da
-        <xarray.DataArray (points: 5)> Size: 40B
+        <xarray.DataArray (points: 5)>
         array([ 0,  6, 12, 18, 24])
         Dimensions without coordinates: points
         """
+
         indexers = either_dict_or_kwargs(indexers, indexers_kwargs, "isel")
 
         if any(is_fancy_indexer(idx) for idx in indexers.values()):
@@ -1798,8 +1406,6 @@ class DataArray(
 
         variable = self._variable.isel(indexers, missing_dims=missing_dims)
         indexes, index_variables = isel_indexes(self.xindexes, indexers)
-        if drop:
-            drop_scalar_index_coords(indexes, index_variables, self._coords, indexers)
 
         coords = {}
         for coord_name, coord_value in self._coords.items():
@@ -1818,14 +1424,15 @@ class DataArray(
         return self._replace(variable=variable, coords=coords, indexes=indexes)
 
     def sel(
-        self,
+        self: T_DataArray,
         indexers: Mapping[Any, Any] | None = None,
         method: str | None = None,
         tolerance=None,
         drop: bool = False,
         **indexers_kwargs: Any,
-    ) -> Self:
-        """Return a new DataArray selecting index labels along the given dimension(s).
+    ) -> T_DataArray:
+        """Return a new DataArray whose data is given by selecting index
+        labels along the specified dimension(s).
 
         In contrast to `DataArray.isel`, indexers for this method should use
         labels instead of integers.
@@ -1845,7 +1452,7 @@ class DataArray(
           Do not try to assign values when using any of the indexing methods
           ``isel`` or ``sel``::
 
-            da = xr.DataArray([0, 1, 2, 3], dims=["x"])
+            da = xr.DataArray([0, 1, 2, 3], dims=['x'])
             # DO NOT do this
             da.isel(x=[0, 1, 2])[1] = -1
 
@@ -1897,14 +1504,6 @@ class DataArray(
         Dataset.sel
         DataArray.isel
 
-        Notes
-        -----
-        :doc:`xarray-tutorial:intermediate/indexing/indexing`
-            Tutorial material on indexing with Xarray objects
-
-        :doc:`xarray-tutorial:fundamentals/02.1_indexing_Basic`
-            Tutorial material on basics of indexing
-
         Examples
         --------
         >>> da = xr.DataArray(
@@ -1913,25 +1512,25 @@ class DataArray(
         ...     dims=("x", "y"),
         ... )
         >>> da
-        <xarray.DataArray (x: 5, y: 5)> Size: 200B
+        <xarray.DataArray (x: 5, y: 5)>
         array([[ 0,  1,  2,  3,  4],
                [ 5,  6,  7,  8,  9],
                [10, 11, 12, 13, 14],
                [15, 16, 17, 18, 19],
                [20, 21, 22, 23, 24]])
         Coordinates:
-          * x        (x) int64 40B 0 1 2 3 4
-          * y        (y) int64 40B 0 1 2 3 4
+          * x        (x) int64 0 1 2 3 4
+          * y        (y) int64 0 1 2 3 4
 
         >>> tgt_x = xr.DataArray(np.linspace(0, 4, num=5), dims="points")
         >>> tgt_y = xr.DataArray(np.linspace(0, 4, num=5), dims="points")
         >>> da = da.sel(x=tgt_x, y=tgt_y, method="nearest")
         >>> da
-        <xarray.DataArray (points: 5)> Size: 40B
+        <xarray.DataArray (points: 5)>
         array([ 0,  6, 12, 18, 24])
         Coordinates:
-            x        (points) int64 40B 0 1 2 3 4
-            y        (points) int64 40B 0 1 2 3 4
+            x        (points) int64 0 1 2 3 4
+            y        (points) int64 0 1 2 3 4
         Dimensions without coordinates: points
         """
         ds = self._to_temp_dataset().sel(
@@ -1943,20 +1542,13 @@ class DataArray(
         )
         return self._from_temp_dataset(ds)
 
-    def _shuffle(
-        self, dim: Hashable, *, indices: GroupIndices, chunks: T_Chunks | None
-    ) -> Self:
-        ds = self._to_temp_dataset()._shuffle(dim=dim, indices=indices, chunks=chunks)
-        return self._from_temp_dataset(ds)
-
     def head(
-        self,
+        self: T_DataArray,
         indexers: Mapping[Any, int] | int | None = None,
         **indexers_kwargs: Any,
-    ) -> Self:
-        """Return a new DataArray with the first `n` values along given dimension(s).
-
-        Default `n` = 5.
+    ) -> T_DataArray:
+        """Return a new DataArray whose data is given by the the first `n`
+        values along the specified dimension(s). Default `n` = 5
 
         See Also
         --------
@@ -1971,7 +1563,7 @@ class DataArray(
         ...     dims=("x", "y"),
         ... )
         >>> da
-        <xarray.DataArray (x: 5, y: 5)> Size: 200B
+        <xarray.DataArray (x: 5, y: 5)>
         array([[ 0,  1,  2,  3,  4],
                [ 5,  6,  7,  8,  9],
                [10, 11, 12, 13, 14],
@@ -1980,12 +1572,12 @@ class DataArray(
         Dimensions without coordinates: x, y
 
         >>> da.head(x=1)
-        <xarray.DataArray (x: 1, y: 5)> Size: 40B
+        <xarray.DataArray (x: 1, y: 5)>
         array([[0, 1, 2, 3, 4]])
         Dimensions without coordinates: x, y
 
         >>> da.head({"x": 2, "y": 2})
-        <xarray.DataArray (x: 2, y: 2)> Size: 32B
+        <xarray.DataArray (x: 2, y: 2)>
         array([[0, 1],
                [5, 6]])
         Dimensions without coordinates: x, y
@@ -1994,13 +1586,12 @@ class DataArray(
         return self._from_temp_dataset(ds)
 
     def tail(
-        self,
+        self: T_DataArray,
         indexers: Mapping[Any, int] | int | None = None,
         **indexers_kwargs: Any,
-    ) -> Self:
-        """Return a new DataArray with the last `n` values along given dimension(s).
-
-        Default `n` = 5.
+    ) -> T_DataArray:
+        """Return a new DataArray whose data is given by the the last `n`
+        values along the specified dimension(s). Default `n` = 5
 
         See Also
         --------
@@ -2015,7 +1606,7 @@ class DataArray(
         ...     dims=("x", "y"),
         ... )
         >>> da
-        <xarray.DataArray (x: 5, y: 5)> Size: 200B
+        <xarray.DataArray (x: 5, y: 5)>
         array([[ 0,  1,  2,  3,  4],
                [ 5,  6,  7,  8,  9],
                [10, 11, 12, 13, 14],
@@ -2024,7 +1615,7 @@ class DataArray(
         Dimensions without coordinates: x, y
 
         >>> da.tail(y=1)
-        <xarray.DataArray (x: 5, y: 1)> Size: 40B
+        <xarray.DataArray (x: 5, y: 1)>
         array([[ 4],
                [ 9],
                [14],
@@ -2033,7 +1624,7 @@ class DataArray(
         Dimensions without coordinates: x, y
 
         >>> da.tail({"x": 2, "y": 2})
-        <xarray.DataArray (x: 2, y: 2)> Size: 32B
+        <xarray.DataArray (x: 2, y: 2)>
         array([[18, 19],
                [23, 24]])
         Dimensions without coordinates: x, y
@@ -2042,17 +1633,12 @@ class DataArray(
         return self._from_temp_dataset(ds)
 
     def thin(
-        self,
+        self: T_DataArray,
         indexers: Mapping[Any, int] | int | None = None,
         **indexers_kwargs: Any,
-    ) -> Self:
-        """Return a new DataArray with each `n`-th value along the given dimension(s).
-
-        See Also
-        --------
-        Dataset.thin
-        DataArray.head
-        DataArray.tail
+    ) -> T_DataArray:
+        """Return a new DataArray whose data is given by each `n` value
+        along the specified dimension(s).
 
         Examples
         --------
@@ -2066,36 +1652,41 @@ class DataArray(
         ...     coords={"x": [0, 1], "y": np.arange(0, 13)},
         ... )
         >>> x
-        <xarray.DataArray (x: 2, y: 13)> Size: 208B
+        <xarray.DataArray (x: 2, y: 13)>
         array([[ 0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12],
                [13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25]])
         Coordinates:
-          * x        (x) int64 16B 0 1
-          * y        (y) int64 104B 0 1 2 3 4 5 6 7 8 9 10 11 12
+          * x        (x) int64 0 1
+          * y        (y) int64 0 1 2 3 4 5 6 7 8 9 10 11 12
 
         >>>
         >>> x.thin(3)
-        <xarray.DataArray (x: 1, y: 5)> Size: 40B
+        <xarray.DataArray (x: 1, y: 5)>
         array([[ 0,  3,  6,  9, 12]])
         Coordinates:
-          * x        (x) int64 8B 0
-          * y        (y) int64 40B 0 3 6 9 12
+          * x        (x) int64 0
+          * y        (y) int64 0 3 6 9 12
         >>> x.thin({"x": 2, "y": 5})
-        <xarray.DataArray (x: 1, y: 3)> Size: 24B
+        <xarray.DataArray (x: 1, y: 3)>
         array([[ 0,  5, 10]])
         Coordinates:
-          * x        (x) int64 8B 0
-          * y        (y) int64 24B 0 5 10
+          * x        (x) int64 0
+          * y        (y) int64 0 5 10
+
+        See Also
+        --------
+        Dataset.thin
+        DataArray.head
+        DataArray.tail
         """
         ds = self._to_temp_dataset().thin(indexers, **indexers_kwargs)
         return self._from_temp_dataset(ds)
 
     def broadcast_like(
-        self,
-        other: T_DataArrayOrSet,
-        *,
+        self: T_DataArray,
+        other: DataArray | Dataset,
         exclude: Iterable[Hashable] | None = None,
-    ) -> Self:
+    ) -> T_DataArray:
         """Broadcast this DataArray against another Dataset or DataArray.
 
         This is equivalent to xr.broadcast(other, self)[1]
@@ -2134,28 +1725,28 @@ class DataArray(
         ...     coords={"x": ["a", "b", "c"], "y": ["a", "b"]},
         ... )
         >>> arr1
-        <xarray.DataArray (x: 2, y: 3)> Size: 48B
+        <xarray.DataArray (x: 2, y: 3)>
         array([[ 1.76405235,  0.40015721,  0.97873798],
                [ 2.2408932 ,  1.86755799, -0.97727788]])
         Coordinates:
-          * x        (x) <U1 8B 'a' 'b'
-          * y        (y) <U1 12B 'a' 'b' 'c'
+          * x        (x) <U1 'a' 'b'
+          * y        (y) <U1 'a' 'b' 'c'
         >>> arr2
-        <xarray.DataArray (x: 3, y: 2)> Size: 48B
+        <xarray.DataArray (x: 3, y: 2)>
         array([[ 0.95008842, -0.15135721],
                [-0.10321885,  0.4105985 ],
                [ 0.14404357,  1.45427351]])
         Coordinates:
-          * x        (x) <U1 12B 'a' 'b' 'c'
-          * y        (y) <U1 8B 'a' 'b'
+          * x        (x) <U1 'a' 'b' 'c'
+          * y        (y) <U1 'a' 'b'
         >>> arr1.broadcast_like(arr2)
-        <xarray.DataArray (x: 3, y: 3)> Size: 72B
+        <xarray.DataArray (x: 3, y: 3)>
         array([[ 1.76405235,  0.40015721,  0.97873798],
                [ 2.2408932 ,  1.86755799, -0.97727788],
                [        nan,         nan,         nan]])
         Coordinates:
-          * x        (x) <U1 12B 'a' 'b' 'c'
-          * y        (y) <U1 12B 'a' 'b' 'c'
+          * x        (x) <U1 'a' 'b' 'c'
+          * y        (y) <U1 'a' 'b' 'c'
         """
         if exclude is None:
             exclude = set()
@@ -2165,10 +1756,12 @@ class DataArray(
 
         dims_map, common_coords = _get_broadcast_dims_map_common_coords(args, exclude)
 
-        return _broadcast_helper(args[1], exclude, dims_map, common_coords)
+        return _broadcast_helper(
+            cast("T_DataArray", args[1]), exclude, dims_map, common_coords
+        )
 
     def _reindex_callback(
-        self,
+        self: T_DataArray,
         aligner: alignment.Aligner,
         dim_pos_indexers: dict[Hashable, Any],
         variables: dict[Hashable, Variable],
@@ -2176,12 +1769,8 @@ class DataArray(
         fill_value: Any,
         exclude_dims: frozenset[Hashable],
         exclude_vars: frozenset[Hashable],
-    ) -> Self:
-        """Create a new reindexed DataArray (callback called from ``Aligner``)."""
-        if not dim_pos_indexers and indexes.keys() <= self._indexes.keys():
-            # fast path for no reindexing necessary and no index to add: skip
-            # the conversion to and from a temporary dataset
-            return self.copy(deep=aligner.copy)
+    ) -> T_DataArray:
+        """Callback called from ``Aligner`` to create a new reindexed DataArray."""
 
         if isinstance(fill_value, dict):
             fill_value = fill_value.copy()
@@ -2200,25 +1789,18 @@ class DataArray(
             exclude_dims,
             exclude_vars,
         )
-
-        da = self._from_temp_dataset(reindexed)
-        da.encoding = self.encoding
-
-        return da
+        return self._from_temp_dataset(reindexed)
 
     def reindex_like(
-        self,
-        other: T_DataArrayOrSet,
-        *,
+        self: T_DataArray,
+        other: DataArray | Dataset,
         method: ReindexMethodOptions = None,
-        tolerance: float | Iterable[float] | str | None = None,
+        tolerance: int | float | Iterable[int | float] | None = None,
         copy: bool = True,
         fill_value=dtypes.NA,
-    ) -> Self:
-        """Conform this object onto the indexes of another object.
-
-        Only indexes which the objects share are considered. Missing values are
-        filled with ``fill_value``. The default fill value is NaN.
+    ) -> T_DataArray:
+        """Conform this object onto the indexes of another object, filling in
+        missing values with ``fill_value``. The default fill value is NaN.
 
         Parameters
         ----------
@@ -2227,8 +1809,8 @@ class DataArray(
             names to pandas.Index objects, which provides coordinates upon
             which to index the variables in this dataset. The indexes on this
             other object need not be the same as the indexes on this
-            dataset. Any mismatched index values will be filled in with
-            NaN, and any mismatched dimension names will simply be ignored.
+            dataset. Any mis-matched index values will be filled in with
+            NaN, and any mis-matched dimension names will simply be ignored.
         method : {None, "nearest", "pad", "ffill", "backfill", "bfill"}, optional
             Method to use for filling index values from other not found on this
             data array:
@@ -2238,7 +1820,7 @@ class DataArray(
             - backfill / bfill: propagate next valid index value backward
             - nearest: use nearest valid index value
 
-        tolerance : float | Iterable[float] | str | None, default: None
+        tolerance : optional
             Maximum distance between original and new labels for inexact
             matches. The values of the index at the matching locations must
             satisfy the equation ``abs(index[indexer] - target) <= tolerance``.
@@ -2262,12 +1844,6 @@ class DataArray(
             Another dataset array, with this array's data but coordinates from
             the other object.
 
-        See Also
-        --------
-        DataArray.reindex
-        DataArray.broadcast_like
-        align
-
         Examples
         --------
         >>> data = np.arange(12).reshape(4, 3)
@@ -2277,111 +1853,104 @@ class DataArray(
         ...     coords={"x": [10, 20, 30, 40], "y": [70, 80, 90]},
         ... )
         >>> da1
-        <xarray.DataArray (x: 4, y: 3)> Size: 96B
+        <xarray.DataArray (x: 4, y: 3)>
         array([[ 0,  1,  2],
                [ 3,  4,  5],
                [ 6,  7,  8],
                [ 9, 10, 11]])
         Coordinates:
-          * x        (x) int64 32B 10 20 30 40
-          * y        (y) int64 24B 70 80 90
+          * x        (x) int64 10 20 30 40
+          * y        (y) int64 70 80 90
         >>> da2 = xr.DataArray(
         ...     data=data,
         ...     dims=["x", "y"],
         ...     coords={"x": [40, 30, 20, 10], "y": [90, 80, 70]},
         ... )
         >>> da2
-        <xarray.DataArray (x: 4, y: 3)> Size: 96B
+        <xarray.DataArray (x: 4, y: 3)>
         array([[ 0,  1,  2],
                [ 3,  4,  5],
                [ 6,  7,  8],
                [ 9, 10, 11]])
         Coordinates:
-          * x        (x) int64 32B 40 30 20 10
-          * y        (y) int64 24B 90 80 70
+          * x        (x) int64 40 30 20 10
+          * y        (y) int64 90 80 70
 
         Reindexing with both DataArrays having the same coordinates set, but in different order:
 
         >>> da1.reindex_like(da2)
-        <xarray.DataArray (x: 4, y: 3)> Size: 96B
+        <xarray.DataArray (x: 4, y: 3)>
         array([[11, 10,  9],
                [ 8,  7,  6],
                [ 5,  4,  3],
                [ 2,  1,  0]])
         Coordinates:
-          * x        (x) int64 32B 40 30 20 10
-          * y        (y) int64 24B 90 80 70
+          * x        (x) int64 40 30 20 10
+          * y        (y) int64 90 80 70
 
-        Reindexing with the other array having additional coordinates:
+        Reindexing with the other array having coordinates which the source array doesn't have:
 
-        >>> da3 = xr.DataArray(
+        >>> data = np.arange(12).reshape(4, 3)
+        >>> da1 = xr.DataArray(
+        ...     data=data,
+        ...     dims=["x", "y"],
+        ...     coords={"x": [10, 20, 30, 40], "y": [70, 80, 90]},
+        ... )
+        >>> da2 = xr.DataArray(
         ...     data=data,
         ...     dims=["x", "y"],
         ...     coords={"x": [20, 10, 29, 39], "y": [70, 80, 90]},
         ... )
-        >>> da1.reindex_like(da3)
-        <xarray.DataArray (x: 4, y: 3)> Size: 96B
+        >>> da1.reindex_like(da2)
+        <xarray.DataArray (x: 4, y: 3)>
         array([[ 3.,  4.,  5.],
                [ 0.,  1.,  2.],
                [nan, nan, nan],
                [nan, nan, nan]])
         Coordinates:
-          * x        (x) int64 32B 20 10 29 39
-          * y        (y) int64 24B 70 80 90
+          * x        (x) int64 20 10 29 39
+          * y        (y) int64 70 80 90
 
         Filling missing values with the previous valid index with respect to the coordinates' value:
 
-        >>> da1.reindex_like(da3, method="ffill")
-        <xarray.DataArray (x: 4, y: 3)> Size: 96B
+        >>> da1.reindex_like(da2, method="ffill")
+        <xarray.DataArray (x: 4, y: 3)>
         array([[3, 4, 5],
                [0, 1, 2],
                [3, 4, 5],
                [6, 7, 8]])
         Coordinates:
-          * x        (x) int64 32B 20 10 29 39
-          * y        (y) int64 24B 70 80 90
+          * x        (x) int64 20 10 29 39
+          * y        (y) int64 70 80 90
 
         Filling missing values while tolerating specified error for inexact matches:
 
-        >>> da1.reindex_like(da3, method="ffill", tolerance=5)
-        <xarray.DataArray (x: 4, y: 3)> Size: 96B
+        >>> da1.reindex_like(da2, method="ffill", tolerance=5)
+        <xarray.DataArray (x: 4, y: 3)>
         array([[ 3.,  4.,  5.],
                [ 0.,  1.,  2.],
                [nan, nan, nan],
                [nan, nan, nan]])
         Coordinates:
-          * x        (x) int64 32B 20 10 29 39
-          * y        (y) int64 24B 70 80 90
+          * x        (x) int64 20 10 29 39
+          * y        (y) int64 70 80 90
 
         Filling missing values with manually specified values:
 
-        >>> da1.reindex_like(da3, fill_value=19)
-        <xarray.DataArray (x: 4, y: 3)> Size: 96B
+        >>> da1.reindex_like(da2, fill_value=19)
+        <xarray.DataArray (x: 4, y: 3)>
         array([[ 3,  4,  5],
                [ 0,  1,  2],
                [19, 19, 19],
                [19, 19, 19]])
         Coordinates:
-          * x        (x) int64 32B 20 10 29 39
-          * y        (y) int64 24B 70 80 90
+          * x        (x) int64 20 10 29 39
+          * y        (y) int64 70 80 90
 
-        Note that unlike ``broadcast_like``, ``reindex_like`` doesn't create new dimensions:
-
-        >>> da1.sel(x=20)
-        <xarray.DataArray (y: 3)> Size: 24B
-        array([3, 4, 5])
-        Coordinates:
-          * y        (y) int64 24B 70 80 90
-            x        int64 8B 20
-
-        ...so ``b`` in not added here:
-
-        >>> da1.sel(x=20).reindex_like(da1)
-        <xarray.DataArray (y: 3)> Size: 24B
-        array([3, 4, 5])
-        Coordinates:
-          * y        (y) int64 24B 70 80 90
-            x        int64 8B 20
+        See Also
+        --------
+        DataArray.reindex
+        align
         """
         return alignment.reindex_like(
             self,
@@ -2393,26 +1962,23 @@ class DataArray(
         )
 
     def reindex(
-        self,
+        self: T_DataArray,
         indexers: Mapping[Any, Any] | None = None,
-        *,
         method: ReindexMethodOptions = None,
-        tolerance: float | Iterable[float] | str | None = None,
+        tolerance: float | Iterable[float] | None = None,
         copy: bool = True,
         fill_value=dtypes.NA,
         **indexers_kwargs: Any,
-    ) -> Self:
-        """Conform this object onto a new set of indexes.
-
-        Missing values are filled in with ``fill_value``. The default fill value
-        is NaN.
+    ) -> T_DataArray:
+        """Conform this object onto the indexes of another object, filling in
+        missing values with ``fill_value``. The default fill value is NaN.
 
         Parameters
         ----------
         indexers : dict, optional
             Dictionary with keys given by dimension names and values given by
-            arrays of coordinates tick labels. Any mismatched coordinate
-            values will be filled in with NaN, and any mismatched dimension
+            arrays of coordinates tick labels. Any mis-matched coordinate
+            values will be filled in with NaN, and any mis-matched dimension
             names will simply be ignored.
             One of indexers or indexers_kwargs must be provided.
         copy : bool, optional
@@ -2429,7 +1995,7 @@ class DataArray(
             - backfill / bfill: propagate next valid index value backward
             - nearest: use nearest valid index value
 
-        tolerance : float | Iterable[float] | str | None, default: None
+        tolerance : float | Iterable[float] | None, default: None
             Maximum distance between original and new labels for inexact
             matches. The values of the index at the matching locations must
             satisfy the equation ``abs(index[indexer] - target) <= tolerance``.
@@ -2451,11 +2017,6 @@ class DataArray(
             Another dataset array, with this array's data but replaced
             coordinates.
 
-        See Also
-        --------
-        DataArray.reindex_like
-        align
-
         Examples
         --------
         Reverse latitude:
@@ -2466,15 +2027,20 @@ class DataArray(
         ...     dims="lat",
         ... )
         >>> da
-        <xarray.DataArray (lat: 4)> Size: 32B
+        <xarray.DataArray (lat: 4)>
         array([0, 1, 2, 3])
         Coordinates:
-          * lat      (lat) int64 32B 90 89 88 87
+          * lat      (lat) int64 90 89 88 87
         >>> da.reindex(lat=da.lat[::-1])
-        <xarray.DataArray (lat: 4)> Size: 32B
+        <xarray.DataArray (lat: 4)>
         array([3, 2, 1, 0])
         Coordinates:
-          * lat      (lat) int64 32B 87 88 89 90
+          * lat      (lat) int64 87 88 89 90
+
+        See Also
+        --------
+        DataArray.reindex_like
+        align
         """
         indexers = utils.either_dict_or_kwargs(indexers, indexers_kwargs, "reindex")
         return alignment.reindex(
@@ -2487,19 +2053,23 @@ class DataArray(
         )
 
     def interp(
-        self,
+        self: T_DataArray,
         coords: Mapping[Any, Any] | None = None,
         method: InterpOptions = "linear",
         assume_sorted: bool = False,
         kwargs: Mapping[str, Any] | None = None,
         **coords_kwargs: Any,
-    ) -> Self:
-        """Interpolate a DataArray onto new coordinates.
+    ) -> T_DataArray:
+        """Interpolate a DataArray onto new coordinates
 
-        Performs univariate or multivariate interpolation of a Dataset onto new coordinates,
-        utilizing either NumPy or SciPy interpolation routines.
-
-        Out-of-range values are filled with NaN, unless specified otherwise via `kwargs` to the numpy/scipy interpolant.
+        Performs univariate or multivariate interpolation of a DataArray onto
+        new coordinates using scipy's interpolation routines. If interpolating
+        along an existing dimension, :py:class:`scipy.interpolate.interp1d` is
+        called. When interpolating along multiple existing dimensions, an
+        attempt is made to decompose the interpolation into multiple
+        1-dimensional interpolations. If this is possible,
+        :py:class:`scipy.interpolate.interp1d` is called. Otherwise,
+        :py:func:`scipy.interpolate.interpn` is called.
 
         Parameters
         ----------
@@ -2508,9 +2078,16 @@ class DataArray(
             New coordinate can be a scalar, array-like or DataArray.
             If DataArrays are passed as new coordinates, their dimensions are
             used for the broadcasting. Missing values are skipped.
-        method : { "linear", "nearest", "zero", "slinear", "quadratic", "cubic", \
-            "quintic", "polynomial", "pchip", "barycentric", "krogh", "akima", "makima" }
-            Interpolation method to use (see descriptions above).
+        method : {"linear", "nearest", "zero", "slinear", "quadratic", "cubic", "polynomial"}, default: "linear"
+            The method used to interpolate. The method should be supported by
+            the scipy interpolator:
+
+            - ``interp1d``: {"linear", "nearest", "zero", "slinear",
+              "quadratic", "cubic", "polynomial"}
+            - ``interpn``: {"linear", "nearest"}
+
+            If ``"polynomial"`` is passed, the ``order`` keyword argument must
+            also be provided.
         assume_sorted : bool, default: False
             If False, values of x can be in any order and they are sorted
             first. If True, x has to be an array of monotonically increasing
@@ -2528,48 +2105,14 @@ class DataArray(
         interpolated : DataArray
             New dataarray on the new coordinates.
 
-        See Also
-        --------
-        :mod:`scipy.interpolate`
-
         Notes
         -----
-        - SciPy is required for certain interpolation methods.
-        - When interpolating along multiple dimensions with methods `linear` and `nearest`,
-            the process attempts to decompose the interpolation into independent interpolations
-            along one dimension at a time.
-        - For Dask arrays, the chunks along the interpolated dimensions are merged
-            into a single chunk. With methods `linear` and `nearest`, the data is
-            first subset to the range of the new coordinates, so only the chunks that
-            are needed are read. This only happens if the new coordinates are in
-            memory, so loading chunked new coordinates first (e.g. with ``.compute()``)
-            can reduce the memory use considerably if they are cheap to compute.
-        - The specific interpolation method and dimensionality determine which
-            interpolant is used:
+        scipy is required.
 
-            1. **Interpolation along one dimension of 1D data (`method='linear'`)**
-                - Uses :py:func:`numpy.interp`, unless `fill_value='extrapolate'` is provided via `kwargs`.
-
-            2. **Interpolation along one dimension of N-dimensional data (N ≥ 1)**
-                - Methods {"linear", "nearest", "zero", "slinear", "quadratic", "cubic", "quintic", "polynomial"}
-                    use :py:func:`scipy.interpolate.interp1d`, unless conditions permit the use of :py:func:`numpy.interp`
-                    (as in the case of `method='linear'` for 1D data).
-                - If `method='polynomial'`, the `order` keyword argument must also be provided.
-
-            3. **Special interpolants for interpolation along one dimension of N-dimensional data (N ≥ 1)**
-                - Depending on the `method`, the following interpolants from :py:class:`scipy.interpolate` are used:
-                    - `"pchip"`: :py:class:`scipy.interpolate.PchipInterpolator`
-                    - `"barycentric"`: :py:class:`scipy.interpolate.BarycentricInterpolator`
-                    - `"krogh"`: :py:class:`scipy.interpolate.KroghInterpolator`
-                    - `"akima"` or `"makima"`: :py:class:`scipy.interpolate.Akima1dInterpolator`
-                        (`makima` is handled by passing the `makima` flag).
-
-            4. **Interpolation along multiple dimensions of multi-dimensional data**
-                - Uses :py:func:`scipy.interpolate.interpn` for methods {"linear", "nearest", "slinear",
-                    "cubic", "quintic", "pchip"}.
-
-        :doc:`xarray-tutorial:fundamentals/02.2_manipulating_dimensions`
-            Tutorial material on manipulating data resolution using :py:func:`~xarray.DataArray.interp`
+        See Also
+        --------
+        scipy.interpolate.interp1d
+        scipy.interpolate.interpn
 
         Examples
         --------
@@ -2579,37 +2122,37 @@ class DataArray(
         ...     coords={"x": [0, 1, 2], "y": [10, 12, 14, 16]},
         ... )
         >>> da
-        <xarray.DataArray (x: 3, y: 4)> Size: 96B
+        <xarray.DataArray (x: 3, y: 4)>
         array([[ 1.,  4.,  2.,  9.],
                [ 2.,  7.,  6., nan],
                [ 6., nan,  5.,  8.]])
         Coordinates:
-          * x        (x) int64 24B 0 1 2
-          * y        (y) int64 32B 10 12 14 16
+          * x        (x) int64 0 1 2
+          * y        (y) int64 10 12 14 16
 
         1D linear interpolation (the default):
 
         >>> da.interp(x=[0, 0.75, 1.25, 1.75])
-        <xarray.DataArray (x: 4, y: 4)> Size: 128B
+        <xarray.DataArray (x: 4, y: 4)>
         array([[1.  , 4.  , 2.  ,  nan],
                [1.75, 6.25, 5.  ,  nan],
                [3.  ,  nan, 5.75,  nan],
                [5.  ,  nan, 5.25,  nan]])
         Coordinates:
-          * x        (x) float64 32B 0.0 0.75 1.25 1.75
-          * y        (y) int64 32B 10 12 14 16
+          * y        (y) int64 10 12 14 16
+          * x        (x) float64 0.0 0.75 1.25 1.75
 
         1D nearest interpolation:
 
         >>> da.interp(x=[0, 0.75, 1.25, 1.75], method="nearest")
-        <xarray.DataArray (x: 4, y: 4)> Size: 128B
+        <xarray.DataArray (x: 4, y: 4)>
         array([[ 1.,  4.,  2.,  9.],
                [ 2.,  7.,  6., nan],
                [ 2.,  7.,  6., nan],
                [ 6., nan,  5.,  8.]])
         Coordinates:
-          * x        (x) float64 32B 0.0 0.75 1.25 1.75
-          * y        (y) int64 32B 10 12 14 16
+          * y        (y) int64 10 12 14 16
+          * x        (x) float64 0.0 0.75 1.25 1.75
 
         1D linear extrapolation:
 
@@ -2618,30 +2161,31 @@ class DataArray(
         ...     method="linear",
         ...     kwargs={"fill_value": "extrapolate"},
         ... )
-        <xarray.DataArray (x: 4, y: 4)> Size: 128B
+        <xarray.DataArray (x: 4, y: 4)>
         array([[ 2. ,  7. ,  6. ,  nan],
                [ 4. ,  nan,  5.5,  nan],
                [ 8. ,  nan,  4.5,  nan],
                [12. ,  nan,  3.5,  nan]])
         Coordinates:
-          * x        (x) float64 32B 1.0 1.5 2.5 3.5
-          * y        (y) int64 32B 10 12 14 16
+          * y        (y) int64 10 12 14 16
+          * x        (x) float64 1.0 1.5 2.5 3.5
 
         2D linear interpolation:
 
         >>> da.interp(x=[0, 0.75, 1.25, 1.75], y=[11, 13, 15], method="linear")
-        <xarray.DataArray (x: 4, y: 3)> Size: 96B
+        <xarray.DataArray (x: 4, y: 3)>
         array([[2.5  , 3.   ,   nan],
                [4.   , 5.625,   nan],
                [  nan,   nan,   nan],
                [  nan,   nan,   nan]])
         Coordinates:
-          * x        (x) float64 32B 0.0 0.75 1.25 1.75
-          * y        (y) int64 24B 11 13 15
+          * x        (x) float64 0.0 0.75 1.25 1.75
+          * y        (y) int64 11 13 15
         """
-        if self.dtype.kind not in "uifcMm":
+        if self.dtype.kind not in "uifc":
             raise TypeError(
-                f"interp only works for a numeric type array. Given {self.dtype}."
+                "interp only works for a numeric type array. "
+                "Given {}.".format(self.dtype)
             )
         ds = self._to_temp_dataset().interp(
             coords,
@@ -2653,76 +2197,51 @@ class DataArray(
         return self._from_temp_dataset(ds)
 
     def interp_like(
-        self,
-        other: T_Xarray,
+        self: T_DataArray,
+        other: DataArray | Dataset,
         method: InterpOptions = "linear",
         assume_sorted: bool = False,
         kwargs: Mapping[str, Any] | None = None,
-    ) -> Self:
-        """Interpolate this object onto the coordinates of another object.
+    ) -> T_DataArray:
+        """Interpolate this object onto the coordinates of another object,
+        filling out of range values with NaN.
 
-        Out of range values are filled with NaN.
+        If interpolating along a single existing dimension,
+        :py:class:`scipy.interpolate.interp1d` is called. When interpolating
+        along multiple existing dimensions, an attempt is made to decompose the
+        interpolation into multiple 1-dimensional interpolations. If this is
+        possible, :py:class:`scipy.interpolate.interp1d` is called. Otherwise,
+        :py:func:`scipy.interpolate.interpn` is called.
 
         Parameters
         ----------
         other : Dataset or DataArray
             Object with an 'indexes' attribute giving a mapping from dimension
-            names to a 1d array-like, which provides coordinates upon
+            names to an 1d array-like, which provides coordinates upon
             which to index the variables in this dataset. Missing values are skipped.
-        method : { "linear", "nearest", "zero", "slinear", "quadratic", "cubic", \
-            "quintic", "polynomial", "pchip", "barycentric", "krogh", "akima", "makima" }
-            Interpolation method to use (see descriptions above).
+        method : {"linear", "nearest", "zero", "slinear", "quadratic", "cubic", "polynomial"}, default: "linear"
+            The method used to interpolate. The method should be supported by
+            the scipy interpolator:
+
+            - {"linear", "nearest", "zero", "slinear", "quadratic", "cubic",
+              "polynomial"} when ``interp1d`` is called.
+            - {"linear", "nearest"} when ``interpn`` is called.
+
+            If ``"polynomial"`` is passed, the ``order`` keyword argument must
+            also be provided.
         assume_sorted : bool, default: False
             If False, values of coordinates that are interpolated over can be
             in any order and they are sorted first. If True, interpolated
             coordinates are assumed to be an array of monotonically increasing
             values.
         kwargs : dict, optional
-            Additional keyword arguments passed to the interpolant.
+            Additional keyword passed to scipy's interpolator.
 
         Returns
         -------
         interpolated : DataArray
             Another dataarray by interpolating this dataarray's data along the
             coordinates of the other object.
-
-        See Also
-        --------
-        :func:`DataArray.interp`
-        :func:`DataArray.reindex_like`
-        :mod:`scipy.interpolate`
-
-        Notes
-        -----
-        - scipy is required.
-        - If the dataarray has object-type coordinates, reindex is used for these
-            coordinates instead of the interpolation.
-        - When interpolating along multiple dimensions with methods `linear` and `nearest`,
-            the process attempts to decompose the interpolation into independent interpolations
-            along one dimension at a time.
-        - The specific interpolation method and dimensionality determine which
-            interpolant is used:
-
-            1. **Interpolation along one dimension of 1D data (`method='linear'`)**
-                - Uses :py:func:`numpy.interp`, unless `fill_value='extrapolate'` is provided via `kwargs`.
-
-            2. **Interpolation along one dimension of N-dimensional data (N ≥ 1)**
-                - Methods {"linear", "nearest", "zero", "slinear", "quadratic", "cubic", "quintic", "polynomial"}
-                    use :py:func:`scipy.interpolate.interp1d`, unless conditions permit the use of :py:func:`numpy.interp`
-                    (as in the case of `method='linear'` for 1D data).
-                - If `method='polynomial'`, the `order` keyword argument must also be provided.
-
-            3. **Special interpolants for interpolation along one dimension of N-dimensional data (N ≥ 1)**
-                - Depending on the `method`, the following interpolants from :py:class:`scipy.interpolate` are used:
-                    - `"pchip"`: :py:class:`scipy.interpolate.PchipInterpolator`
-                    - `"barycentric"`: :py:class:`scipy.interpolate.BarycentricInterpolator`
-                    - `"krogh"`: :py:class:`scipy.interpolate.KroghInterpolator`
-                    - `"akima"` or `"makima"`: :py:class:`scipy.interpolate.Akima1dInterpolator`
-                        (`makima` is handled by passing the `makima` flag).
-
-            4. **Interpolation along multiple dimensions of multi-dimensional data**
-                - Uses :py:func:`scipy.interpolate.interpn` for methods {"linear", "nearest", "slinear",
-                    "cubic", "quintic", "pchip"}.
 
         Examples
         --------
@@ -2733,68 +2252,82 @@ class DataArray(
         ...     coords={"x": [10, 20, 30, 40], "y": [70, 80, 90]},
         ... )
         >>> da1
-        <xarray.DataArray (x: 4, y: 3)> Size: 96B
+        <xarray.DataArray (x: 4, y: 3)>
         array([[ 0,  1,  2],
                [ 3,  4,  5],
                [ 6,  7,  8],
                [ 9, 10, 11]])
         Coordinates:
-          * x        (x) int64 32B 10 20 30 40
-          * y        (y) int64 24B 70 80 90
+          * x        (x) int64 10 20 30 40
+          * y        (y) int64 70 80 90
         >>> da2 = xr.DataArray(
         ...     data=data,
         ...     dims=["x", "y"],
         ...     coords={"x": [10, 20, 29, 39], "y": [70, 80, 90]},
         ... )
         >>> da2
-        <xarray.DataArray (x: 4, y: 3)> Size: 96B
+        <xarray.DataArray (x: 4, y: 3)>
         array([[ 0,  1,  2],
                [ 3,  4,  5],
                [ 6,  7,  8],
                [ 9, 10, 11]])
         Coordinates:
-          * x        (x) int64 32B 10 20 29 39
-          * y        (y) int64 24B 70 80 90
+          * x        (x) int64 10 20 29 39
+          * y        (y) int64 70 80 90
 
         Interpolate the values in the coordinates of the other DataArray with respect to the source's values:
 
         >>> da2.interp_like(da1)
-        <xarray.DataArray (x: 4, y: 3)> Size: 96B
+        <xarray.DataArray (x: 4, y: 3)>
         array([[0. , 1. , 2. ],
                [3. , 4. , 5. ],
                [6.3, 7.3, 8.3],
                [nan, nan, nan]])
         Coordinates:
-          * x        (x) int64 32B 10 20 30 40
-          * y        (y) int64 24B 70 80 90
+          * x        (x) int64 10 20 30 40
+          * y        (y) int64 70 80 90
 
         Could also extrapolate missing values:
 
         >>> da2.interp_like(da1, kwargs={"fill_value": "extrapolate"})
-        <xarray.DataArray (x: 4, y: 3)> Size: 96B
+        <xarray.DataArray (x: 4, y: 3)>
         array([[ 0. ,  1. ,  2. ],
                [ 3. ,  4. ,  5. ],
                [ 6.3,  7.3,  8.3],
                [ 9.3, 10.3, 11.3]])
         Coordinates:
-          * x        (x) int64 32B 10 20 30 40
-          * y        (y) int64 24B 70 80 90
+          * x        (x) int64 10 20 30 40
+          * y        (y) int64 70 80 90
+
+        Notes
+        -----
+        scipy is required.
+        If the dataarray has object-type coordinates, reindex is used for these
+        coordinates instead of the interpolation.
+
+        See Also
+        --------
+        DataArray.interp
+        DataArray.reindex_like
         """
-        if self.dtype.kind not in "uifcMm":
+        if self.dtype.kind not in "uifc":
             raise TypeError(
-                f"interp only works for a numeric type array. Given {self.dtype}."
+                "interp only works for a numeric type array. "
+                "Given {}.".format(self.dtype)
             )
         ds = self._to_temp_dataset().interp_like(
             other, method=method, kwargs=kwargs, assume_sorted=assume_sorted
         )
         return self._from_temp_dataset(ds)
 
+    # change type of self and return to T_DataArray once
+    # https://github.com/python/mypy/issues/12846 is resolved
     def rename(
         self,
         new_name_or_name_dict: Hashable | Mapping[Any, Hashable] | None = None,
         **names: Hashable,
-    ) -> Self:
-        """Return a DataArray with renamed coordinates, dimensions or a new name.
+    ) -> DataArray:
+        """Returns a new DataArray with renamed coordinates, dimensions or a new name.
 
         Parameters
         ----------
@@ -2834,11 +2367,11 @@ class DataArray(
         return self._replace(name=new_name_or_name_dict)
 
     def swap_dims(
-        self,
+        self: T_DataArray,
         dims_dict: Mapping[Any, Hashable] | None = None,
         **dims_kwargs,
-    ) -> Self:
-        """Return a new DataArray with swapped dimensions.
+    ) -> T_DataArray:
+        """Returns a new DataArray with swapped dimensions.
 
         Parameters
         ----------
@@ -2854,11 +2387,6 @@ class DataArray(
         swapped : DataArray
             DataArray with swapped dimensions.
 
-        See Also
-        --------
-        DataArray.rename
-        Dataset.swap_dims
-
         Examples
         --------
         >>> arr = xr.DataArray(
@@ -2867,48 +2395,50 @@ class DataArray(
         ...     coords={"x": ["a", "b"], "y": ("x", [0, 1])},
         ... )
         >>> arr
-        <xarray.DataArray (x: 2)> Size: 16B
+        <xarray.DataArray (x: 2)>
         array([0, 1])
         Coordinates:
-          * x        (x) <U1 8B 'a' 'b'
-            y        (x) int64 16B 0 1
+          * x        (x) <U1 'a' 'b'
+            y        (x) int64 0 1
 
         >>> arr.swap_dims({"x": "y"})
-        <xarray.DataArray (y: 2)> Size: 16B
+        <xarray.DataArray (y: 2)>
         array([0, 1])
         Coordinates:
-          * y        (y) int64 16B 0 1
-            x        (y) <U1 8B 'a' 'b'
+            x        (y) <U1 'a' 'b'
+          * y        (y) int64 0 1
 
         >>> arr.swap_dims({"x": "z"})
-        <xarray.DataArray (z: 2)> Size: 16B
+        <xarray.DataArray (z: 2)>
         array([0, 1])
         Coordinates:
-            x        (z) <U1 8B 'a' 'b'
-            y        (z) int64 16B 0 1
+            x        (z) <U1 'a' 'b'
+            y        (z) int64 0 1
         Dimensions without coordinates: z
+
+        See Also
+        --------
+        DataArray.rename
+        Dataset.swap_dims
         """
         dims_dict = either_dict_or_kwargs(dims_dict, dims_kwargs, "swap_dims")
         ds = self._to_temp_dataset().swap_dims(dims_dict)
         return self._from_temp_dataset(ds)
 
+    # change type of self and return to T_DataArray once
+    # https://github.com/python/mypy/issues/12846 is resolved
     def expand_dims(
         self,
-        dim: Hashable | Sequence[Hashable] | Mapping[Any, Any] | None = None,
-        axis: int | Sequence[int] | None = None,
-        create_index_for_new_dim: bool = True,
+        dim: None | Hashable | Sequence[Hashable] | Mapping[Any, Any] = None,
+        axis: None | int | Sequence[int] = None,
         **dim_kwargs: Any,
-    ) -> Self:
-        """Return a new object with an additional axis (or axes) inserted.
-
-        The axes are inserted at the corresponding position in the array shape.
-        The new object is a view into the underlying array, not a copy.
+    ) -> DataArray:
+        """Return a new object with an additional axis (or axes) inserted at
+        the corresponding position in the array shape. The new object is a
+        view into the underlying array, not a copy.
 
         If dim is already a scalar coordinate, it will be promoted to a 1D
         coordinate consisting of a single value.
-
-        The automatic creation of indexes to back new 1D coordinate variables
-        controlled by the create_index_for_new_dim kwarg.
 
         Parameters
         ----------
@@ -2925,8 +2455,6 @@ class DataArray(
             multiple axes are inserted. In this case, dim arguments should be
             same length list. If axis=None is passed, all the axes will be
             inserted to the start of the result array.
-        create_index_for_new_dim : bool, default: True
-            Whether to create new ``PandasIndex`` objects when the object being expanded contains scalar variables with names in ``dim``.
         **dim_kwargs : int or sequence or ndarray
             The keywords are arbitrary dimensions being inserted and the values
             are either the lengths of the new dims (if int is given), or their
@@ -2946,20 +2474,20 @@ class DataArray(
         --------
         >>> da = xr.DataArray(np.arange(5), dims=("x"))
         >>> da
-        <xarray.DataArray (x: 5)> Size: 40B
+        <xarray.DataArray (x: 5)>
         array([0, 1, 2, 3, 4])
         Dimensions without coordinates: x
 
         Add new dimension of length 2:
 
         >>> da.expand_dims(dim={"y": 2})
-        <xarray.DataArray (y: 2, x: 5)> Size: 80B
+        <xarray.DataArray (y: 2, x: 5)>
         array([[0, 1, 2, 3, 4],
                [0, 1, 2, 3, 4]])
         Dimensions without coordinates: y, x
 
         >>> da.expand_dims(dim={"y": 2}, axis=1)
-        <xarray.DataArray (x: 5, y: 2)> Size: 80B
+        <xarray.DataArray (x: 5, y: 2)>
         array([[0, 0],
                [1, 1],
                [2, 2],
@@ -2970,14 +2498,14 @@ class DataArray(
         Add a new dimension with coordinates from array:
 
         >>> da.expand_dims(dim={"y": np.arange(5)}, axis=0)
-        <xarray.DataArray (y: 5, x: 5)> Size: 200B
+        <xarray.DataArray (y: 5, x: 5)>
         array([[0, 1, 2, 3, 4],
                [0, 1, 2, 3, 4],
                [0, 1, 2, 3, 4],
                [0, 1, 2, 3, 4],
                [0, 1, 2, 3, 4]])
         Coordinates:
-          * y        (y) int64 40B 0 1 2 3 4
+          * y        (y) int64 0 1 2 3 4
         Dimensions without coordinates: x
         """
         if isinstance(dim, int):
@@ -2987,21 +2515,22 @@ class DataArray(
                 raise ValueError("dims should not contain duplicate values.")
             dim = dict.fromkeys(dim, 1)
         elif dim is not None and not isinstance(dim, Mapping):
-            dim = {dim: 1}
+            dim = {cast(Hashable, dim): 1}
 
         dim = either_dict_or_kwargs(dim, dim_kwargs, "expand_dims")
-        ds = self._to_temp_dataset().expand_dims(
-            dim, axis, create_index_for_new_dim=create_index_for_new_dim
-        )
+        ds = self._to_temp_dataset().expand_dims(dim, axis)
         return self._from_temp_dataset(ds)
 
+    # change type of self and return to T_DataArray once
+    # https://github.com/python/mypy/issues/12846 is resolved
     def set_index(
         self,
         indexes: Mapping[Any, Hashable | Sequence[Hashable]] | None = None,
         append: bool = False,
         **indexes_kwargs: Hashable | Sequence[Hashable],
-    ) -> Self:
-        """Set DataArray (multi-)indexes using one or more existing coordinates.
+    ) -> DataArray:
+        """Set DataArray (multi-)indexes using one or more existing
+        coordinates.
 
         This legacy method is limited to pandas (multi-)indexes and
         1-dimensional "dimension" coordinates. See
@@ -3026,11 +2555,6 @@ class DataArray(
         obj : DataArray
             Another DataArray, with this data but replaced coordinates.
 
-        See Also
-        --------
-        DataArray.reset_index
-        DataArray.set_xindex
-
         Examples
         --------
         >>> arr = xr.DataArray(
@@ -3039,29 +2563,36 @@ class DataArray(
         ...     coords={"x": range(2), "y": range(3), "a": ("x", [3, 4])},
         ... )
         >>> arr
-        <xarray.DataArray (x: 2, y: 3)> Size: 48B
+        <xarray.DataArray (x: 2, y: 3)>
         array([[1., 1., 1.],
                [1., 1., 1.]])
         Coordinates:
-          * x        (x) int64 16B 0 1
-            a        (x) int64 16B 3 4
-          * y        (y) int64 24B 0 1 2
+          * x        (x) int64 0 1
+          * y        (y) int64 0 1 2
+            a        (x) int64 3 4
         >>> arr.set_index(x="a")
-        <xarray.DataArray (x: 2, y: 3)> Size: 48B
+        <xarray.DataArray (x: 2, y: 3)>
         array([[1., 1., 1.],
                [1., 1., 1.]])
         Coordinates:
-          * x        (x) int64 16B 3 4
-          * y        (y) int64 24B 0 1 2
+          * x        (x) int64 3 4
+          * y        (y) int64 0 1 2
+
+        See Also
+        --------
+        DataArray.reset_index
+        DataArray.set_xindex
         """
         ds = self._to_temp_dataset().set_index(indexes, append=append, **indexes_kwargs)
         return self._from_temp_dataset(ds)
 
+    # change type of self and return to T_DataArray once
+    # https://github.com/python/mypy/issues/12846 is resolved
     def reset_index(
         self,
         dims_or_levels: Hashable | Sequence[Hashable],
         drop: bool = False,
-    ) -> Self:
+    ) -> DataArray:
         """Reset the specified index(es) or multi-index level(s).
 
         This legacy method is specific to pandas (multi-)indexes and
@@ -3095,14 +2626,13 @@ class DataArray(
         return self._from_temp_dataset(ds)
 
     def set_xindex(
-        self,
+        self: T_DataArray,
         coord_names: str | Sequence[Hashable],
         index_cls: type[Index] | None = None,
         **options,
-    ) -> Self:
-        """Set a new, Xarray-compatible index from one or more existing coordinate(s).
-
-        Existing index(es) on the coord(s) will be replaced.
+    ) -> T_DataArray:
+        """Set a new, Xarray-compatible index from one or more existing
+        coordinate(s).
 
         Parameters
         ----------
@@ -3125,10 +2655,10 @@ class DataArray(
         return self._from_temp_dataset(ds)
 
     def reorder_levels(
-        self,
+        self: T_DataArray,
         dim_order: Mapping[Any, Sequence[int | Hashable]] | None = None,
         **dim_order_kwargs: Sequence[int | Hashable],
-    ) -> Self:
+    ) -> T_DataArray:
         """Rearrange index levels using input order.
 
         Parameters
@@ -3150,22 +2680,22 @@ class DataArray(
         ds = self._to_temp_dataset().reorder_levels(dim_order, **dim_order_kwargs)
         return self._from_temp_dataset(ds)
 
-    @partial(deprecate_dims, old_name="dimensions")
     def stack(
-        self,
-        dim: Mapping[Any, Sequence[Hashable]] | None = None,
+        self: T_DataArray,
+        dimensions: Mapping[Any, Sequence[Hashable]] | None = None,
         create_index: bool | None = True,
         index_cls: type[Index] = PandasMultiIndex,
-        **dim_kwargs: Sequence[Hashable | EllipsisType],
-    ) -> Self:
-        """Stack any number of existing dimensions into a single new dimension.
+        **dimensions_kwargs: Sequence[Hashable],
+    ) -> T_DataArray:
+        """
+        Stack any number of existing dimensions into a single new dimension.
 
         New dimensions will be added at the end, and the corresponding
         coordinate variables will be combined into a MultiIndex.
 
         Parameters
         ----------
-        dim : mapping of Hashable to sequence of Hashable
+        dimensions : mapping of Hashable to sequence of Hashable
             Mapping of the form `new_name=(dim1, dim2, ...)`.
             Names of new dimensions, and the existing dimensions that they
             replace. An ellipsis (`...`) will be replaced by all unlisted dimensions.
@@ -3179,18 +2709,14 @@ class DataArray(
         index_cls: class, optional
             Can be used to pass a custom multi-index type. Must be an Xarray index that
             implements `.stack()`. By default, a pandas multi-index wrapper is used.
-        **dim_kwargs
-            The keyword arguments form of ``dim``.
-            One of dim or dim_kwargs must be provided.
+        **dimensions_kwargs
+            The keyword arguments form of ``dimensions``.
+            One of dimensions or dimensions_kwargs must be provided.
 
         Returns
         -------
         stacked : DataArray
             DataArray with stacked data.
-
-        See Also
-        --------
-        DataArray.unstack
 
         Examples
         --------
@@ -3199,12 +2725,12 @@ class DataArray(
         ...     coords=[("x", ["a", "b"]), ("y", [0, 1, 2])],
         ... )
         >>> arr
-        <xarray.DataArray (x: 2, y: 3)> Size: 48B
+        <xarray.DataArray (x: 2, y: 3)>
         array([[0, 1, 2],
                [3, 4, 5]])
         Coordinates:
-          * x        (x) <U1 8B 'a' 'b'
-          * y        (y) int64 24B 0 1 2
+          * x        (x) <U1 'a' 'b'
+          * y        (y) int64 0 1 2
         >>> stacked = arr.stack(z=("x", "y"))
         >>> stacked.indexes["z"]
         MultiIndex([('a', 0),
@@ -3214,25 +2740,30 @@ class DataArray(
                     ('b', 1),
                     ('b', 2)],
                    name='z')
+
+        See Also
+        --------
+        DataArray.unstack
         """
         ds = self._to_temp_dataset().stack(
-            dim,
+            dimensions,
             create_index=create_index,
             index_cls=index_cls,
-            **dim_kwargs,
+            **dimensions_kwargs,
         )
         return self._from_temp_dataset(ds)
 
+    # change type of self and return to T_DataArray once
+    # https://github.com/python/mypy/issues/12846 is resolved
     def unstack(
         self,
         dim: Dims = None,
-        *,
         fill_value: Any = dtypes.NA,
         sparse: bool = False,
-    ) -> Self:
-        """Unstack existing dimensions corresponding to MultiIndexes.
-
-        The dimensions are unstacked into multiple new dimensions.
+    ) -> DataArray:
+        """
+        Unstack existing dimensions corresponding to MultiIndexes into
+        multiple new dimensions.
 
         New dimensions will be added at the end.
 
@@ -3254,20 +2785,6 @@ class DataArray(
         unstacked : DataArray
             Array with unstacked data.
 
-        See Also
-        --------
-        DataArray.stack
-
-        Notes
-        -----
-        The order of the new dimension coordinates follows the levels of the
-        ``MultiIndex``. A ``MultiIndex`` created by pandas (e.g. when converting
-        a ``pd.Series`` with a ``MultiIndex``) usually has sorted levels, so the
-        resulting coordinates will be sorted. A ``MultiIndex`` created by
-        :py:meth:`DataArray.stack` preserves the original order. Use
-        :py:meth:`DataArray.sel` after unstacking to select a specific order if
-        needed.
-
         Examples
         --------
         >>> arr = xr.DataArray(
@@ -3275,12 +2792,12 @@ class DataArray(
         ...     coords=[("x", ["a", "b"]), ("y", [0, 1, 2])],
         ... )
         >>> arr
-        <xarray.DataArray (x: 2, y: 3)> Size: 48B
+        <xarray.DataArray (x: 2, y: 3)>
         array([[0, 1, 2],
                [3, 4, 5]])
         Coordinates:
-          * x        (x) <U1 8B 'a' 'b'
-          * y        (y) int64 24B 0 1 2
+          * x        (x) <U1 'a' 'b'
+          * y        (y) int64 0 1 2
         >>> stacked = arr.stack(z=("x", "y"))
         >>> stacked.indexes["z"]
         MultiIndex([('a', 0),
@@ -3293,12 +2810,17 @@ class DataArray(
         >>> roundtripped = stacked.unstack()
         >>> arr.identical(roundtripped)
         True
+
+        See Also
+        --------
+        DataArray.stack
         """
-        ds = self._to_temp_dataset().unstack(dim, fill_value=fill_value, sparse=sparse)
+        ds = self._to_temp_dataset().unstack(dim, fill_value, sparse)
         return self._from_temp_dataset(ds)
 
     def to_unstacked_dataset(self, dim: Hashable, level: int | Hashable = 0) -> Dataset:
-        """Unstack DataArray to a Dataset along a level of a stacked coordinate.
+        """Unstack DataArray expanding to Dataset along a given level of a
+        stacked coordinate.
 
         This is the inverse operation of Dataset.to_stacked_array.
 
@@ -3314,10 +2836,6 @@ class DataArray(
         -------
         unstacked: Dataset
 
-        See Also
-        --------
-        Dataset.to_stacked_array
-
         Examples
         --------
         >>> arr = xr.DataArray(
@@ -3326,14 +2844,14 @@ class DataArray(
         ... )
         >>> data = xr.Dataset({"a": arr, "b": arr.isel(y=0)})
         >>> data
-        <xarray.Dataset> Size: 96B
+        <xarray.Dataset>
         Dimensions:  (x: 2, y: 3)
         Coordinates:
-          * x        (x) <U1 8B 'a' 'b'
-          * y        (y) int64 24B 0 1 2
+          * x        (x) <U1 'a' 'b'
+          * y        (y) int64 0 1 2
         Data variables:
-            a        (x, y) int64 48B 0 1 2 3 4 5
-            b        (x) int64 16B 0 3
+            a        (x, y) int64 0 1 2 3 4 5
+            b        (x) int64 0 3
         >>> stacked = data.to_stacked_array("z", ["x"])
         >>> stacked.indexes["z"]
         MultiIndex([('a', 0.0),
@@ -3344,56 +2862,38 @@ class DataArray(
         >>> roundtripped = stacked.to_unstacked_dataset(dim="z")
         >>> data.identical(roundtripped)
         True
+
+        See Also
+        --------
+        Dataset.to_stacked_array
         """
         idx = self._indexes[dim].to_pandas_index()
         if not isinstance(idx, pd.MultiIndex):
             raise ValueError(f"'{dim}' is not a stacked coordinate")
 
-        level_number = idx._get_level_number(level)  # type: ignore[attr-defined]
-        variable_labels = idx.get_level_values(level_number)
-        variables = variable_labels.unique()
+        level_number = idx._get_level_number(level)
+        variables = idx.levels[level_number]
         variable_dim = idx.names[level_number]
 
+        # pull variables out of datarray
         data_dict = {}
         for k in variables:
-            variable_index = idx[variable_labels == k]
-            # to_stacked_array pads dimensions absent from a variable with NaN.
-            # Select those levels too, rather than squeezing real singleton dims.
-            selectors = {
-                name: np.nan
-                for name, codes in zip(
-                    variable_index.names, variable_index.codes, strict=True
-                )
-                if name != variable_dim and (codes == -1).all()
-            }
-            selectors[variable_dim] = k
-            data = self.sel(selectors, drop=True)
-            if dim in data.dims and isinstance(data.indexes[dim], pd.MultiIndex):
-                data = data.unstack([dim])
-            # the stacked levels are object arrays padded with NaN, the indexes
-            # have the original dtype
-            data_dict[k] = data.assign_coords(
-                {
-                    d: data[d].copy(data=data.indexes[d])
-                    for d in data.dims
-                    if d not in self.dims
-                }
-            )
+            data_dict[k] = self.sel({variable_dim: k}, drop=True).squeeze(drop=True)
 
+        # unstacked dataset
         return Dataset(data_dict)
 
-    @deprecate_dims
     def transpose(
-        self,
-        *dim: Hashable,
+        self: T_DataArray,
+        *dims: Hashable,
         transpose_coords: bool = True,
         missing_dims: ErrorOptionsWithWarn = "raise",
-    ) -> Self:
+    ) -> T_DataArray:
         """Return a new DataArray object with transposed dimensions.
 
         Parameters
         ----------
-        *dim : Hashable, optional
+        *dims : Hashable, optional
             By default, reverse the dimensions. Otherwise, reorder the
             dimensions to this order.
         transpose_coords : bool, default: True
@@ -3410,46 +2910,47 @@ class DataArray(
         transposed : DataArray
             The returned DataArray's array is transposed.
 
-        See Also
-        --------
-        numpy.transpose
-        Dataset.transpose
-
         Notes
         -----
         This operation returns a view of this array's data. It is
         lazy for dask-backed DataArrays but not for numpy-backed DataArrays
         -- the data will be fully loaded.
+
+        See Also
+        --------
+        numpy.transpose
+        Dataset.transpose
         """
-        if dim:
-            dim = tuple(infix_dims(dim, self.dims, missing_dims))
-        variable = self.variable.transpose(*dim)
+        if dims:
+            dims = tuple(utils.infix_dims(dims, self.dims, missing_dims))
+        variable = self.variable.transpose(*dims)
         if transpose_coords:
             coords: dict[Hashable, Variable] = {}
             for name, coord in self.coords.items():
-                coord_dims = tuple(d for d in dim if d in coord.dims)
+                coord_dims = tuple(dim for dim in dims if dim in coord.dims)
                 coords[name] = coord.variable.transpose(*coord_dims)
             return self._replace(variable, coords)
         else:
             return self._replace(variable)
 
     @property
-    def T(self) -> Self:
+    def T(self: T_DataArray) -> T_DataArray:
         return self.transpose()
 
+    # change type of self and return to T_DataArray once
+    # https://github.com/python/mypy/issues/12846 is resolved
     def drop_vars(
         self,
-        names: str | Iterable[Hashable] | Callable[[Self], str | Iterable[Hashable]],
+        names: Hashable | Iterable[Hashable],
         *,
         errors: ErrorOptions = "raise",
-    ) -> Self:
-        """Return an array with dropped variables.
+    ) -> DataArray:
+        """Returns an array with dropped variables.
 
         Parameters
         ----------
-        names : Hashable or iterable of Hashable or Callable
-            Name(s) of variables to drop. If a Callable, this object is passed as its
-            only argument and its result is used.
+        names : Hashable or iterable of Hashable
+            Name(s) of variables to drop.
         errors : {"raise", "ignore"}, default: "raise"
             If 'raise', raises a ValueError error if any of the variable
             passed are not in the dataset. If 'ignore', any given names that are in the
@@ -3461,7 +2962,7 @@ class DataArray(
             New Dataset copied from `self` with variables removed.
 
         Examples
-        --------
+        -------
         >>> data = np.arange(12).reshape(4, 3)
         >>> da = xr.DataArray(
         ...     data=data,
@@ -3469,56 +2970,46 @@ class DataArray(
         ...     coords={"x": [10, 20, 30, 40], "y": [70, 80, 90]},
         ... )
         >>> da
-        <xarray.DataArray (x: 4, y: 3)> Size: 96B
+        <xarray.DataArray (x: 4, y: 3)>
         array([[ 0,  1,  2],
                [ 3,  4,  5],
                [ 6,  7,  8],
                [ 9, 10, 11]])
         Coordinates:
-          * x        (x) int64 32B 10 20 30 40
-          * y        (y) int64 24B 70 80 90
+          * x        (x) int64 10 20 30 40
+          * y        (y) int64 70 80 90
 
         Removing a single variable:
 
         >>> da.drop_vars("x")
-        <xarray.DataArray (x: 4, y: 3)> Size: 96B
+        <xarray.DataArray (x: 4, y: 3)>
         array([[ 0,  1,  2],
                [ 3,  4,  5],
                [ 6,  7,  8],
                [ 9, 10, 11]])
         Coordinates:
-          * y        (y) int64 24B 70 80 90
+          * y        (y) int64 70 80 90
         Dimensions without coordinates: x
 
         Removing a list of variables:
 
         >>> da.drop_vars(["x", "y"])
-        <xarray.DataArray (x: 4, y: 3)> Size: 96B
-        array([[ 0,  1,  2],
-               [ 3,  4,  5],
-               [ 6,  7,  8],
-               [ 9, 10, 11]])
-        Dimensions without coordinates: x, y
-
-        >>> da.drop_vars(lambda x: x.coords)
-        <xarray.DataArray (x: 4, y: 3)> Size: 96B
+        <xarray.DataArray (x: 4, y: 3)>
         array([[ 0,  1,  2],
                [ 3,  4,  5],
                [ 6,  7,  8],
                [ 9, 10, 11]])
         Dimensions without coordinates: x, y
         """
-        if callable(names):
-            names = names(self)
         ds = self._to_temp_dataset().drop_vars(names, errors=errors)
         return self._from_temp_dataset(ds)
 
     def drop_indexes(
-        self,
+        self: T_DataArray,
         coord_names: Hashable | Iterable[Hashable],
         *,
         errors: ErrorOptions = "raise",
-    ) -> Self:
+    ) -> T_DataArray:
         """Drop the indexes assigned to the given coordinates.
 
         Parameters
@@ -3539,14 +3030,14 @@ class DataArray(
         return self._from_temp_dataset(ds)
 
     def drop(
-        self,
+        self: T_DataArray,
         labels: Mapping[Any, Any] | None = None,
         dim: Hashable | None = None,
         *,
         errors: ErrorOptions = "raise",
         **labels_kwargs,
-    ) -> Self:
-        """Backward compatible method based on `drop_vars` and `drop_sel`.
+    ) -> T_DataArray:
+        """Backward compatible method based on `drop_vars` and `drop_sel`
 
         Using either `drop_vars` or `drop_sel` is encouraged
 
@@ -3559,12 +3050,12 @@ class DataArray(
         return self._from_temp_dataset(ds)
 
     def drop_sel(
-        self,
+        self: T_DataArray,
         labels: Mapping[Any, Any] | None = None,
         *,
         errors: ErrorOptions = "raise",
         **labels_kwargs,
-    ) -> Self:
+    ) -> T_DataArray:
         """Drop index labels from this DataArray.
 
         Parameters
@@ -3591,34 +3082,34 @@ class DataArray(
         ...     dims=("x", "y"),
         ... )
         >>> da
-        <xarray.DataArray (x: 5, y: 5)> Size: 200B
+        <xarray.DataArray (x: 5, y: 5)>
         array([[ 0,  1,  2,  3,  4],
                [ 5,  6,  7,  8,  9],
                [10, 11, 12, 13, 14],
                [15, 16, 17, 18, 19],
                [20, 21, 22, 23, 24]])
         Coordinates:
-          * x        (x) int64 40B 0 2 4 6 8
-          * y        (y) int64 40B 0 3 6 9 12
+          * x        (x) int64 0 2 4 6 8
+          * y        (y) int64 0 3 6 9 12
 
         >>> da.drop_sel(x=[0, 2], y=9)
-        <xarray.DataArray (x: 3, y: 4)> Size: 96B
+        <xarray.DataArray (x: 3, y: 4)>
         array([[10, 11, 12, 14],
                [15, 16, 17, 19],
                [20, 21, 22, 24]])
         Coordinates:
-          * x        (x) int64 24B 4 6 8
-          * y        (y) int64 32B 0 3 6 12
+          * x        (x) int64 4 6 8
+          * y        (y) int64 0 3 6 12
 
         >>> da.drop_sel({"x": 6, "y": [0, 3]})
-        <xarray.DataArray (x: 4, y: 3)> Size: 96B
+        <xarray.DataArray (x: 4, y: 3)>
         array([[ 2,  3,  4],
                [ 7,  8,  9],
                [12, 13, 14],
                [22, 23, 24]])
         Coordinates:
-          * x        (x) int64 32B 0 2 4 8
-          * y        (y) int64 24B 6 9 12
+          * x        (x) int64 0 2 4 8
+          * y        (y) int64 6 9 12
         """
         if labels_kwargs or isinstance(labels, dict):
             labels = either_dict_or_kwargs(labels, labels_kwargs, "drop")
@@ -3627,8 +3118,8 @@ class DataArray(
         return self._from_temp_dataset(ds)
 
     def drop_isel(
-        self, indexers: Mapping[Any, Any] | None = None, **indexers_kwargs
-    ) -> Self:
+        self: T_DataArray, indexers: Mapping[Any, Any] | None = None, **indexers_kwargs
+    ) -> T_DataArray:
         """Drop index positions from this DataArray.
 
         Parameters
@@ -3650,7 +3141,7 @@ class DataArray(
         --------
         >>> da = xr.DataArray(np.arange(25).reshape(5, 5), dims=("X", "Y"))
         >>> da
-        <xarray.DataArray (X: 5, Y: 5)> Size: 200B
+        <xarray.DataArray (X: 5, Y: 5)>
         array([[ 0,  1,  2,  3,  4],
                [ 5,  6,  7,  8,  9],
                [10, 11, 12, 13, 14],
@@ -3659,14 +3150,14 @@ class DataArray(
         Dimensions without coordinates: X, Y
 
         >>> da.drop_isel(X=[0, 4], Y=2)
-        <xarray.DataArray (X: 3, Y: 4)> Size: 96B
+        <xarray.DataArray (X: 3, Y: 4)>
         array([[ 5,  6,  8,  9],
                [10, 11, 13, 14],
                [15, 16, 18, 19]])
         Dimensions without coordinates: X, Y
 
         >>> da.drop_isel({"X": 3, "Y": 3})
-        <xarray.DataArray (X: 4, Y: 4)> Size: 128B
+        <xarray.DataArray (X: 4, Y: 4)>
         array([[ 0,  1,  2,  4],
                [ 5,  6,  7,  9],
                [10, 11, 12, 14],
@@ -3678,13 +3169,13 @@ class DataArray(
         return self._from_temp_dataset(dataset)
 
     def dropna(
-        self,
+        self: T_DataArray,
         dim: Hashable,
-        *,
         how: Literal["any", "all"] = "any",
         thresh: int | None = None,
-    ) -> Self:
-        """Return a new array with dropped labels for missing values along a dimension.
+    ) -> T_DataArray:
+        """Returns a new array with dropped labels for missing values along
+        the provided dimension.
 
         Parameters
         ----------
@@ -3719,41 +3210,41 @@ class DataArray(
         ...     ),
         ... )
         >>> da
-        <xarray.DataArray (Y: 4, X: 4)> Size: 128B
+        <xarray.DataArray (Y: 4, X: 4)>
         array([[ 0.,  4.,  2.,  9.],
                [nan, nan, nan, nan],
                [nan,  4.,  2.,  0.],
                [ 3.,  1.,  0.,  0.]])
         Coordinates:
-            lat      (Y) float64 32B -20.0 -20.25 -20.5 -20.75
-            lon      (X) float64 32B 10.0 10.25 10.5 10.75
+            lat      (Y) float64 -20.0 -20.25 -20.5 -20.75
+            lon      (X) float64 10.0 10.25 10.5 10.75
         Dimensions without coordinates: Y, X
 
         >>> da.dropna(dim="Y", how="any")
-        <xarray.DataArray (Y: 2, X: 4)> Size: 64B
+        <xarray.DataArray (Y: 2, X: 4)>
         array([[0., 4., 2., 9.],
                [3., 1., 0., 0.]])
         Coordinates:
-            lat      (Y) float64 16B -20.0 -20.75
-            lon      (X) float64 32B 10.0 10.25 10.5 10.75
+            lat      (Y) float64 -20.0 -20.75
+            lon      (X) float64 10.0 10.25 10.5 10.75
         Dimensions without coordinates: Y, X
 
         Drop values only if all values along the dimension are NaN:
 
         >>> da.dropna(dim="Y", how="all")
-        <xarray.DataArray (Y: 3, X: 4)> Size: 96B
+        <xarray.DataArray (Y: 3, X: 4)>
         array([[ 0.,  4.,  2.,  9.],
                [nan,  4.,  2.,  0.],
                [ 3.,  1.,  0.,  0.]])
         Coordinates:
-            lat      (Y) float64 24B -20.0 -20.5 -20.75
-            lon      (X) float64 32B 10.0 10.25 10.5 10.75
+            lat      (Y) float64 -20.0 -20.5 -20.75
+            lon      (X) float64 10.0 10.25 10.5 10.75
         Dimensions without coordinates: Y, X
         """
         ds = self._to_temp_dataset().dropna(dim, how=how, thresh=thresh)
         return self._from_temp_dataset(ds)
 
-    def fillna(self, value: Any) -> Self:
+    def fillna(self: T_DataArray, value: Any) -> T_DataArray:
         """Fill missing values in this object.
 
         This operation follows the normal broadcasting and alignment rules that
@@ -3783,55 +3274,56 @@ class DataArray(
         ...     ),
         ... )
         >>> da
-        <xarray.DataArray (Z: 6)> Size: 48B
+        <xarray.DataArray (Z: 6)>
         array([ 1.,  4., nan,  0.,  3., nan])
         Coordinates:
-          * Z        (Z) int64 48B 0 1 2 3 4 5
-            height   (Z) int64 48B 0 10 20 30 40 50
+          * Z        (Z) int64 0 1 2 3 4 5
+            height   (Z) int64 0 10 20 30 40 50
 
         Fill all NaN values with 0:
 
         >>> da.fillna(0)
-        <xarray.DataArray (Z: 6)> Size: 48B
+        <xarray.DataArray (Z: 6)>
         array([1., 4., 0., 0., 3., 0.])
         Coordinates:
-          * Z        (Z) int64 48B 0 1 2 3 4 5
-            height   (Z) int64 48B 0 10 20 30 40 50
+          * Z        (Z) int64 0 1 2 3 4 5
+            height   (Z) int64 0 10 20 30 40 50
 
         Fill NaN values with corresponding values in array:
 
         >>> da.fillna(np.array([2, 9, 4, 2, 8, 9]))
-        <xarray.DataArray (Z: 6)> Size: 48B
+        <xarray.DataArray (Z: 6)>
         array([1., 4., 4., 0., 3., 9.])
         Coordinates:
-          * Z        (Z) int64 48B 0 1 2 3 4 5
-            height   (Z) int64 48B 0 10 20 30 40 50
+          * Z        (Z) int64 0 1 2 3 4 5
+            height   (Z) int64 0 10 20 30 40 50
         """
         if utils.is_dict_like(value):
             raise TypeError(
-                "cannot provide fill value as a dictionary with fillna on a DataArray"
+                "cannot provide fill value as a dictionary with "
+                "fillna on a DataArray"
             )
         out = ops.fillna(self, value)
         return out
 
     def interpolate_na(
-        self,
+        self: T_DataArray,
         dim: Hashable | None = None,
         method: InterpOptions = "linear",
         limit: int | None = None,
         use_coordinate: bool | str = True,
         max_gap: (
-            int
+            None
+            | int
             | float
             | str
             | pd.Timedelta
             | np.timedelta64
             | datetime.timedelta
-            | None
         ) = None,
         keep_attrs: bool | None = None,
         **kwargs: Any,
-    ) -> Self:
+    ) -> T_DataArray:
         """Fill in NaNs by interpolating according to different methods.
 
         Parameters
@@ -3839,7 +3331,7 @@ class DataArray(
         dim : Hashable or None, optional
             Specifies the dimension along which to interpolate.
         method : {"linear", "nearest", "zero", "slinear", "quadratic", "cubic", "polynomial", \
-            "barycentric", "krogh", "pchip", "spline", "akima"}, default: "linear"
+            "barycentric", "krog", "pchip", "spline", "akima"}, default: "linear"
             String indicating which method to use for interpolation:
 
             - 'linear': linear interpolation. Additional keyword
@@ -3848,15 +3340,15 @@ class DataArray(
               are passed to :py:func:`scipy.interpolate.interp1d`. If
               ``method='polynomial'``, the ``order`` keyword argument must also be
               provided.
-            - 'barycentric', 'krogh', 'pchip', 'spline', 'akima': use their
+            - 'barycentric', 'krog', 'pchip', 'spline', 'akima': use their
               respective :py:class:`scipy.interpolate` classes.
 
         use_coordinate : bool or str, default: True
             Specifies which index to use as the x values in the interpolation
             formulated as `y = f(x)`. If False, values are treated as if
-            equally-spaced along ``dim``. If True, the IndexVariable `dim` is
+            eqaully-spaced along ``dim``. If True, the IndexVariable `dim` is
             used. If ``use_coordinate`` is a string, it specifies the name of a
-            coordinate variable to use as the index.
+            coordinate variariable to use as the index.
         limit : int or None, default: None
             Maximum number of consecutive NaNs to fill. Must be greater than 0
             or None for no limit. This filling is done regardless of the size of
@@ -3908,22 +3400,22 @@ class DataArray(
         ...     [np.nan, 2, 3, np.nan, 0], dims="x", coords={"x": [0, 1, 2, 3, 4]}
         ... )
         >>> da
-        <xarray.DataArray (x: 5)> Size: 40B
+        <xarray.DataArray (x: 5)>
         array([nan,  2.,  3., nan,  0.])
         Coordinates:
-          * x        (x) int64 40B 0 1 2 3 4
+          * x        (x) int64 0 1 2 3 4
 
         >>> da.interpolate_na(dim="x", method="linear")
-        <xarray.DataArray (x: 5)> Size: 40B
+        <xarray.DataArray (x: 5)>
         array([nan, 2. , 3. , 1.5, 0. ])
         Coordinates:
-          * x        (x) int64 40B 0 1 2 3 4
+          * x        (x) int64 0 1 2 3 4
 
         >>> da.interpolate_na(dim="x", method="linear", fill_value="extrapolate")
-        <xarray.DataArray (x: 5)> Size: 40B
+        <xarray.DataArray (x: 5)>
         array([1. , 2. , 3. , 1.5, 0. ])
         Coordinates:
-          * x        (x) int64 40B 0 1 2 3 4
+          * x        (x) int64 0 1 2 3 4
         """
         from xarray.core.missing import interp_na
 
@@ -3938,8 +3430,10 @@ class DataArray(
             **kwargs,
         )
 
-    def ffill(self, dim: Hashable, limit: int | None = None) -> Self:
-        """Fill NaN values by propagating values forward.
+    def ffill(
+        self: T_DataArray, dim: Hashable, limit: int | None = None
+    ) -> T_DataArray:
+        """Fill NaN values by propagating values forward
 
         *Requires bottleneck.*
 
@@ -3979,51 +3473,53 @@ class DataArray(
         ...     ),
         ... )
         >>> da
-        <xarray.DataArray (Y: 5, X: 3)> Size: 120B
+        <xarray.DataArray (Y: 5, X: 3)>
         array([[nan,  1.,  3.],
                [ 0., nan,  5.],
                [ 5., nan, nan],
                [ 3., nan, nan],
                [ 0.,  2.,  0.]])
         Coordinates:
-            lat      (Y) float64 40B -20.0 -20.25 -20.5 -20.75 -21.0
-            lon      (X) float64 24B 10.0 10.25 10.5
+            lat      (Y) float64 -20.0 -20.25 -20.5 -20.75 -21.0
+            lon      (X) float64 10.0 10.25 10.5
         Dimensions without coordinates: Y, X
 
         Fill all NaN values:
 
         >>> da.ffill(dim="Y", limit=None)
-        <xarray.DataArray (Y: 5, X: 3)> Size: 120B
+        <xarray.DataArray (Y: 5, X: 3)>
         array([[nan,  1.,  3.],
                [ 0.,  1.,  5.],
                [ 5.,  1.,  5.],
                [ 3.,  1.,  5.],
                [ 0.,  2.,  0.]])
         Coordinates:
-            lat      (Y) float64 40B -20.0 -20.25 -20.5 -20.75 -21.0
-            lon      (X) float64 24B 10.0 10.25 10.5
+            lat      (Y) float64 -20.0 -20.25 -20.5 -20.75 -21.0
+            lon      (X) float64 10.0 10.25 10.5
         Dimensions without coordinates: Y, X
 
         Fill only the first of consecutive NaN values:
 
         >>> da.ffill(dim="Y", limit=1)
-        <xarray.DataArray (Y: 5, X: 3)> Size: 120B
+        <xarray.DataArray (Y: 5, X: 3)>
         array([[nan,  1.,  3.],
                [ 0.,  1.,  5.],
                [ 5., nan,  5.],
                [ 3., nan, nan],
                [ 0.,  2.,  0.]])
         Coordinates:
-            lat      (Y) float64 40B -20.0 -20.25 -20.5 -20.75 -21.0
-            lon      (X) float64 24B 10.0 10.25 10.5
+            lat      (Y) float64 -20.0 -20.25 -20.5 -20.75 -21.0
+            lon      (X) float64 10.0 10.25 10.5
         Dimensions without coordinates: Y, X
         """
         from xarray.core.missing import ffill
 
         return ffill(self, dim, limit=limit)
 
-    def bfill(self, dim: Hashable, limit: int | None = None) -> Self:
-        """Fill NaN values by propagating values backward.
+    def bfill(
+        self: T_DataArray, dim: Hashable, limit: int | None = None
+    ) -> T_DataArray:
+        """Fill NaN values by propagating values backward
 
         *Requires bottleneck.*
 
@@ -4063,50 +3559,50 @@ class DataArray(
         ...     ),
         ... )
         >>> da
-        <xarray.DataArray (Y: 5, X: 3)> Size: 120B
+        <xarray.DataArray (Y: 5, X: 3)>
         array([[ 0.,  1.,  3.],
                [ 0., nan,  5.],
                [ 5., nan, nan],
                [ 3., nan, nan],
                [nan,  2.,  0.]])
         Coordinates:
-            lat      (Y) float64 40B -20.0 -20.25 -20.5 -20.75 -21.0
-            lon      (X) float64 24B 10.0 10.25 10.5
+            lat      (Y) float64 -20.0 -20.25 -20.5 -20.75 -21.0
+            lon      (X) float64 10.0 10.25 10.5
         Dimensions without coordinates: Y, X
 
         Fill all NaN values:
 
         >>> da.bfill(dim="Y", limit=None)
-        <xarray.DataArray (Y: 5, X: 3)> Size: 120B
+        <xarray.DataArray (Y: 5, X: 3)>
         array([[ 0.,  1.,  3.],
                [ 0.,  2.,  5.],
                [ 5.,  2.,  0.],
                [ 3.,  2.,  0.],
                [nan,  2.,  0.]])
         Coordinates:
-            lat      (Y) float64 40B -20.0 -20.25 -20.5 -20.75 -21.0
-            lon      (X) float64 24B 10.0 10.25 10.5
+            lat      (Y) float64 -20.0 -20.25 -20.5 -20.75 -21.0
+            lon      (X) float64 10.0 10.25 10.5
         Dimensions without coordinates: Y, X
 
         Fill only the first of consecutive NaN values:
 
         >>> da.bfill(dim="Y", limit=1)
-        <xarray.DataArray (Y: 5, X: 3)> Size: 120B
+        <xarray.DataArray (Y: 5, X: 3)>
         array([[ 0.,  1.,  3.],
                [ 0., nan,  5.],
                [ 5., nan, nan],
                [ 3.,  2.,  0.],
                [nan,  2.,  0.]])
         Coordinates:
-            lat      (Y) float64 40B -20.0 -20.25 -20.5 -20.75 -21.0
-            lon      (X) float64 24B 10.0 10.25 10.5
+            lat      (Y) float64 -20.0 -20.25 -20.5 -20.75 -21.0
+            lon      (X) float64 10.0 10.25 10.5
         Dimensions without coordinates: Y, X
         """
         from xarray.core.missing import bfill
 
         return bfill(self, dim, limit=limit)
 
-    def combine_first(self, other: Self) -> Self:
+    def combine_first(self: T_DataArray, other: T_DataArray) -> T_DataArray:
         """Combine two DataArray objects, with union of coordinates.
 
         This operation follows the normal broadcasting and alignment rules of
@@ -4124,9 +3620,8 @@ class DataArray(
         """
         return ops.fillna(self, other, join="outer")
 
-    @override
     def reduce(
-        self,
+        self: T_DataArray,
         func: Callable[..., Any],
         dim: Dims = None,
         *,
@@ -4134,7 +3629,7 @@ class DataArray(
         keep_attrs: bool | None = None,
         keepdims: bool = False,
         **kwargs: Any,
-    ) -> Self:
+    ) -> T_DataArray:
         """Reduce this array by applying `func` along some dimension(s).
 
         Parameters
@@ -4152,8 +3647,8 @@ class DataArray(
             supplied, then the reduction is calculated over the flattened array
             (by calling `f(x)` without an axis argument).
         keep_attrs : bool or None, optional
-            If True (default), the variable's attributes (`attrs`) will be copied from
-            the original object to the new one.  If False, the new
+            If True, the variable's attributes (`attrs`) will be copied from
+            the original object to the new one.  If False (default), the new
             object will be returned without attributes.
         keepdims : bool, default: False
             If True, the dimensions which are reduced are left in the result
@@ -4167,38 +3662,12 @@ class DataArray(
         reduced : DataArray
             DataArray with this object's array replaced with an array with
             summarized data and the indicated dimension(s) removed.
-
-        Examples
-        --------
-        >>> da = xr.DataArray(
-        ...     [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]],
-        ...     dims=("x", "y"),
-        ...     coords={"x": ["a", "b"]},
-        ... )
-        >>> da.reduce(np.max, dim="y")
-        <xarray.DataArray (x: 2)> Size: 16B
-        array([3., 6.])
-        Coordinates:
-          * x        (x) <U1 8B 'a' 'b'
-
-        Additional keyword arguments are passed on to the function:
-
-        >>> da.reduce(np.percentile, q=50, dim="y")
-        <xarray.DataArray (x: 2)> Size: 16B
-        array([2., 5.])
-        Coordinates:
-          * x        (x) <U1 8B 'a' 'b'
-
-        Without ``dim``, the reduction is over all dimensions:
-
-        >>> da.reduce(np.sum)
-        <xarray.DataArray ()> Size: 8B
-        array(21.)
         """
+
         var = self.variable.reduce(func, dim, axis, keep_attrs, keepdims, **kwargs)
         return self._replace_maybe_drop_dims(var)
 
-    def to_pandas(self) -> Self | pd.Series | pd.DataFrame:
+    def to_pandas(self) -> DataArray | pd.Series | pd.DataFrame:
         """Convert this array into a pandas object with the same shape.
 
         The type of the returned object depends on the number of DataArray
@@ -4219,27 +3688,16 @@ class DataArray(
         """
         # TODO: consolidate the info about pandas constructors and the
         # attributes that correspond to their indexes into a separate module?
-        constructors: dict[int, Callable] = {
-            0: lambda x: x,
-            1: pd.Series,
-            2: pd.DataFrame,
-        }
+        constructors = {0: lambda x: x, 1: pd.Series, 2: pd.DataFrame}
         try:
             constructor = constructors[self.ndim]
-        except KeyError as err:
+        except KeyError:
             raise ValueError(
                 f"Cannot convert arrays with {self.ndim} dimensions into "
                 "pandas objects. Requires 2 or fewer dimensions."
-            ) from err
+            )
         indexes = [self.get_index(dim) for dim in self.dims]
-        if isinstance(self._variable._data, PandasExtensionArray):
-            values = self._variable._data.array
-        else:
-            values = self.values
-        pandas_object = constructor(values, *indexes)
-        if isinstance(pandas_object, pd.Series):
-            pandas_object.name = self.name
-        return pandas_object
+        return constructor(self.values, *indexes)
 
     def to_dataframe(
         self, name: Hashable | None = None, dim_order: Sequence[Hashable] | None = None
@@ -4273,7 +3731,7 @@ class DataArray(
         result: DataFrame
             DataArray as a pandas DataFrame.
 
-        See Also
+        See also
         --------
         DataArray.to_pandas
         DataArray.to_series
@@ -4297,7 +3755,7 @@ class DataArray(
         ds = self._to_dataset_whole(name=unique_name)
 
         if dim_order is None:
-            ordered_dims = dict(zip(self.dims, self.shape, strict=True))
+            ordered_dims = dict(zip(self.dims, self.shape))
         else:
             ordered_dims = ds._normalize_dim_order(dim_order=dim_order)
 
@@ -4311,36 +3769,21 @@ class DataArray(
         The Series is indexed by the Cartesian product of index coordinates
         (in the form of a :py:class:`pandas.MultiIndex`).
 
-        If the underlying data is a :py:class:`sparse.COO` array, the result
-        instead only contains that array's stored (non-fill-value) entries,
-        indexed by their coordinates - the full Cartesian product is never
-        materialized, which avoids a `.todense()` call that could raise
-        MemoryError for large, genuinely sparse data.
-
         Returns
         -------
         result : Series
             DataArray as a pandas Series.
 
-        See Also
+        See also
         --------
         DataArray.to_pandas
         DataArray.to_dataframe
         """
-        if isinstance(self.data, array_type("sparse")):
-            from sparse import COO
-
-            if isinstance(self.data, COO):
-                index = _sparse_coo_to_index(self.data, self.dims, self.get_index)
-                return pd.Series(self.data.data, index=index, name=self.name)
-            # TODO: other SparseArray subclasses, e.g. DOK, lack the
-            # .coords/.data attributes _sparse_coo_to_index relies on.
-
         index = self.coords.to_index()
         return pd.Series(self.values.reshape(-1), index=index, name=self.name)
 
     def to_masked_array(self, copy: bool = True) -> np.ma.MaskedArray:
-        """Convert this array into a numpy.ma.MaskedArray.
+        """Convert this array into a numpy.ma.MaskedArray
 
         Parameters
         ----------
@@ -4362,7 +3805,7 @@ class DataArray(
     def to_netcdf(
         self,
         path: None = None,
-        mode: NetcdfWriteModes = "w",
+        mode: Literal["w", "a"] = "w",
         format: T_NetcdfTypes | None = None,
         group: str | None = None,
         engine: T_NetcdfEngine | None = None,
@@ -4370,15 +3813,31 @@ class DataArray(
         unlimited_dims: Iterable[Hashable] | None = None,
         compute: bool = True,
         invalid_netcdf: bool = False,
-        auto_complex: bool | None = None,
-    ) -> memoryview: ...
+    ) -> bytes:
+        ...
+
+    # default return None
+    @overload
+    def to_netcdf(
+        self,
+        path: str | PathLike,
+        mode: Literal["w", "a"] = "w",
+        format: T_NetcdfTypes | None = None,
+        group: str | None = None,
+        engine: T_NetcdfEngine | None = None,
+        encoding: Mapping[Hashable, Mapping[str, Any]] | None = None,
+        unlimited_dims: Iterable[Hashable] | None = None,
+        compute: Literal[True] = True,
+        invalid_netcdf: bool = False,
+    ) -> None:
+        ...
 
     # compute=False returns dask.Delayed
     @overload
     def to_netcdf(
         self,
         path: str | PathLike,
-        mode: NetcdfWriteModes = "w",
+        mode: Literal["w", "a"] = "w",
         format: T_NetcdfTypes | None = None,
         group: str | None = None,
         engine: T_NetcdfEngine | None = None,
@@ -4387,46 +3846,13 @@ class DataArray(
         *,
         compute: Literal[False],
         invalid_netcdf: bool = False,
-        auto_complex: bool | None = None,
-    ) -> Delayed: ...
-
-    # default return None
-    @overload
-    def to_netcdf(
-        self,
-        path: str | PathLike,
-        mode: NetcdfWriteModes = "w",
-        format: T_NetcdfTypes | None = None,
-        group: str | None = None,
-        engine: T_NetcdfEngine | None = None,
-        encoding: Mapping[Hashable, Mapping[str, Any]] | None = None,
-        unlimited_dims: Iterable[Hashable] | None = None,
-        compute: Literal[True] = True,
-        invalid_netcdf: bool = False,
-        auto_complex: bool | None = None,
-    ) -> None: ...
-
-    # if compute cannot be evaluated at type check time
-    # we may get back either Delayed or None
-    @overload
-    def to_netcdf(
-        self,
-        path: str | PathLike,
-        mode: NetcdfWriteModes = "w",
-        format: T_NetcdfTypes | None = None,
-        group: str | None = None,
-        engine: T_NetcdfEngine | None = None,
-        encoding: Mapping[Hashable, Mapping[str, Any]] | None = None,
-        unlimited_dims: Iterable[Hashable] | None = None,
-        compute: bool = True,
-        invalid_netcdf: bool = False,
-        auto_complex: bool | None = None,
-    ) -> Delayed | None: ...
+    ) -> Delayed:
+        ...
 
     def to_netcdf(
         self,
         path: str | PathLike | None = None,
-        mode: NetcdfWriteModes = "w",
+        mode: Literal["w", "a"] = "w",
         format: T_NetcdfTypes | None = None,
         group: str | None = None,
         engine: T_NetcdfEngine | None = None,
@@ -4434,32 +3860,29 @@ class DataArray(
         unlimited_dims: Iterable[Hashable] | None = None,
         compute: bool = True,
         invalid_netcdf: bool = False,
-        auto_complex: bool | None = None,
-    ) -> memoryview | Delayed | None:
-        """Write DataArray contents to a netCDF file.
+    ) -> bytes | Delayed | None:
+        """Write dataset contents to a netCDF file.
 
         Parameters
         ----------
-        path : str, path-like, file-like or None, optional
-            Path to which to save this datatree, or a file-like object to write
-            it to (which must support read and write and be seekable) or None
-            (default) to return in-memory bytes as a memoryview.
+        path : str, path-like or None, optional
+            Path to which to save this dataset. File-like objects are only
+            supported by the scipy engine. If no path is provided, this
+            function returns the resulting netCDF file as bytes; in this case,
+            we need to use scipy, which does not support netCDF version 4 (the
+            default format becomes NETCDF3_64BIT).
         mode : {"w", "a"}, default: "w"
             Write ('w') or append ('a') mode. If mode='w', any existing file at
             this location will be overwritten. If mode='a', existing variables
             will be overwritten.
-        format : {"NETCDF4", "NETCDF4_CLASSIC", "NETCDF3_64BIT_DATA", \
-                  "NETCDF3_64BIT", "NETCDF3_CLASSIC"}, optional
+        format : {"NETCDF4", "NETCDF4_CLASSIC", "NETCDF3_64BIT", \
+                  "NETCDF3_CLASSIC"}, optional
             File format for the resulting netCDF file:
 
             * NETCDF4: Data is stored in an HDF5 file, using netCDF4 API
               features.
             * NETCDF4_CLASSIC: Data is stored in an HDF5 file, using only
               netCDF 3 compatible API features.
-            * NETCDF3_64BIT_DATA: 64-bit data version of the netCDF 3 file
-              format, also called CDF5. It allows 64-bit dimension sizes and
-              needs netCDF version 4.4.0 or later. xarray writes it with the
-              same data types as the other netCDF 3 formats.
             * NETCDF3_64BIT: 64-bit offset version of the netCDF 3 file format,
               which fully supports 2+ GB files, but is only compatible with
               clients linked against netCDF version 3.6.0 or later.
@@ -4476,11 +3899,10 @@ class DataArray(
         group : str, optional
             Path to the netCDF4 group in the given file to open (only works for
             format='NETCDF4'). The group(s) will be created if necessary.
-        engine : {"netcdf4", "h5netcdf", "scipy"}, optional
+        engine : {"netcdf4", "scipy", "h5netcdf"}, optional
             Engine to use when writing netCDF files. If not provided, the
-            default engine is chosen based on available dependencies, by default
-            preferring "netcdf4" over "h5netcdf" over "scipy" (customizable via
-            ``netcdf_engine_order`` in ``xarray.set_options()``).
+            default engine is chosen based on available dependencies, with a
+            preference for 'netcdf4' if writing to a file on disk.
         encoding : dict, optional
             Nested dictionary with variable names as keys and dictionaries of
             variable specific encodings as values, e.g.,
@@ -4508,27 +3930,24 @@ class DataArray(
 
         Returns
         -------
-            * ``memoryview`` if path is None
+        store: bytes or Delayed or None
+            * ``bytes`` if path is None
             * ``dask.delayed.Delayed`` if compute is False
             * None otherwise
-
-        See Also
-        --------
-        Dataset.to_netcdf
 
         Notes
         -----
         Only xarray.Dataset objects can be written to netCDF files, so
-        the xarray.DataArray is converted to an xarray.Dataset object
+        the xarray.DataArray is converted to a xarray.Dataset object
         containing a single variable. If the DataArray has no name, or if the
         name is the same as a coordinate name, then it is given the name
         ``"__xarray_dataarray_variable__"``.
 
-        [netCDF4 backend only] netCDF4 enums are decoded into the
-        dataarray dtype metadata.
+        See Also
+        --------
+        Dataset.to_netcdf
         """
-        from xarray.backends.api import DATAARRAY_NAME, DATAARRAY_VARIABLE
-        from xarray.backends.writers import to_netcdf
+        from xarray.backends.api import DATAARRAY_NAME, DATAARRAY_VARIABLE, to_netcdf
 
         if self.name is None:
             # If no name is set then use a generic xarray name
@@ -4542,7 +3961,7 @@ class DataArray(
             # No problems with the name - so we're fine!
             dataset = self.to_dataset()
 
-        return to_netcdf(  # type: ignore[return-value]  # mypy cannot resolve the overloads:(
+        return to_netcdf(  # type: ignore  # mypy cannot resolve the overloads:(
             dataset,
             path,
             mode=mode,
@@ -4554,273 +3973,12 @@ class DataArray(
             compute=compute,
             multifile=False,
             invalid_netcdf=invalid_netcdf,
-            auto_complex=auto_complex,
         )
 
-    # compute=True (default) returns ZarrStore
-    @overload
-    def to_zarr(
-        self,
-        store: ZarrStoreLike | None = None,
-        mode: ZarrWriteModes | None = None,
-        group: str | None = None,
-        *,
-        encoding: Mapping | None = None,
-        compute: Literal[True] = True,
-        consolidated: bool | None = None,
-        append_dim: Hashable | None = None,
-        region: Mapping[str, slice | Literal["auto"]] | Literal["auto"] | None = None,
-        safe_chunks: bool = True,
-        align_chunks: bool = False,
-        storage_options: dict[str, str] | None = None,
-        zarr_format: int | None = None,
-        write_empty_chunks: bool | None = None,
-        chunkmanager_store_kwargs: dict[str, Any] | None = None,
-    ) -> ZarrStore: ...
-
-    # compute=False returns dask.Delayed
-    @overload
-    def to_zarr(
-        self,
-        store: ZarrStoreLike | None = None,
-        mode: ZarrWriteModes | None = None,
-        group: str | None = None,
-        encoding: Mapping | None = None,
-        *,
-        compute: Literal[False],
-        consolidated: bool | None = None,
-        append_dim: Hashable | None = None,
-        region: Mapping[str, slice | Literal["auto"]] | Literal["auto"] | None = None,
-        safe_chunks: bool = True,
-        align_chunks: bool = False,
-        storage_options: dict[str, str] | None = None,
-        zarr_format: int | None = None,
-        write_empty_chunks: bool | None = None,
-        chunkmanager_store_kwargs: dict[str, Any] | None = None,
-    ) -> Delayed: ...
-
-    def to_zarr(
-        self,
-        store: ZarrStoreLike | None = None,
-        mode: ZarrWriteModes | None = None,
-        group: str | None = None,
-        encoding: Mapping | None = None,
-        *,
-        compute: bool = True,
-        consolidated: bool | None = None,
-        append_dim: Hashable | None = None,
-        region: Mapping[str, slice | Literal["auto"]] | Literal["auto"] | None = None,
-        safe_chunks: bool = True,
-        align_chunks: bool = False,
-        storage_options: dict[str, str] | None = None,
-        zarr_format: int | None = None,
-        write_empty_chunks: bool | None = None,
-        chunkmanager_store_kwargs: dict[str, Any] | None = None,
-    ) -> ZarrStore | Delayed:
-        """Write DataArray contents to a Zarr store.
-
-        Zarr chunks are determined in the following way:
-
-        - From the ``chunks`` attribute in each variable's ``encoding``
-          (can be set via `DataArray.chunk`).
-        - If the variable is a Dask array, from the dask chunks
-        - If neither Dask chunks nor encoding chunks are present, chunks will
-          be determined automatically by Zarr
-        - If both Dask chunks and encoding chunks are present, encoding chunks
-          will be used, provided that there is a many-to-one relationship between
-          encoding chunks and dask chunks (i.e. Dask chunks are bigger than and
-          evenly divide encoding chunks); otherwise raise a ``ValueError``.
-          This restriction ensures that no synchronization / locks are required
-          when writing. To disable this restriction, use ``safe_chunks=False``.
-
-        Parameters
-        ----------
-        store : zarr.storage.StoreLike, optional
-            Store or path to directory in local or remote file system.
-        mode : {"w", "w-", "a", "a-", r+", None}, optional
-            Persistence mode:
-
-            - "w" means create (remove old if exists and write new);
-            - "w-" means create (fail if exists);
-            - "a" means override all existing variables including dimension coordinates (create if does not exist);
-            - "a-" means only append those variables that have ``append_dim``.
-            - "r+" means modify existing array *values* only (raise an error if
-              any metadata or shapes would change).
-
-            The default mode is "a" if ``append_dim`` is set. Otherwise, it is
-            "r+" if ``region`` is set and ``w-`` otherwise.
-
-            .. note::
-                When modifying an existing Zarr array that is lazily opened, the "w"
-                behavior can be surprising since the underlying file that is being
-                lazily read from might get deleted before the data is computed.
-        group : str, optional
-            Group path. (a.k.a. `path` in zarr terminology.)
-        encoding : dict, optional
-            Nested dictionary with variable names as keys and dictionaries of
-            variable specific encodings as values, e.g.,
-            ``{"my_variable": {"dtype": "int16", "scale_factor": 0.1,}, ...}``
-        compute : bool, default: True
-            If True write array data immediately, otherwise return a
-            ``dask.delayed.Delayed`` object that can be computed to write
-            array data later. Metadata is always updated eagerly.
-        consolidated : bool, optional
-            If True, apply zarr's `consolidate_metadata` function to the store
-            after writing metadata and read existing stores with consolidated
-            metadata; if False, do not. The default (`consolidated=None`) means
-            write consolidated metadata and attempt to read consolidated
-            metadata for existing stores (falling back to non-consolidated).
-
-        append_dim : hashable, optional
-            If set, the dimension along which the data will be appended. All
-            other dimensions on overridden variables must remain the same size.
-        region : dict, optional
-            Optional mapping from dimension names to integer slices along
-            dataarray dimensions to indicate the region of existing zarr array(s)
-            in which to write this datarray's data. For example,
-            ``{'x': slice(0, 1000), 'y': slice(10000, 11000)}`` would indicate
-            that values should be written to the region ``0:1000`` along ``x``
-            and ``10000:11000`` along ``y``.
-
-            Two restrictions apply to the use of ``region``:
-
-            - If ``region`` is set, _all_ variables in a dataarray must have at
-              least one dimension in common with the region. Other variables
-              should be written in a separate call to ``to_zarr()``.
-            - Dimensions cannot be included in both ``region`` and
-              ``append_dim`` at the same time. To create empty arrays to fill
-              in with ``region``, use a separate call to ``to_zarr()`` with
-              ``compute=False``. See "Modifying existing Zarr stores" in
-              the reference documentation for full details.
-
-            Users are expected to ensure that the specified region aligns with
-            Zarr chunk boundaries, and that dask chunks are also aligned.
-            Xarray makes limited checks that these multiple chunk boundaries line up.
-            It is possible to write incomplete chunks and corrupt the data with this
-            option if you are not careful.
-        safe_chunks : bool, default: True
-            If True, only allow writes to when there is a many-to-one relationship
-            between Zarr chunks (specified in encoding) and Dask chunks.
-            Set False to override this restriction; however, data may become corrupted
-            if Zarr arrays are written in parallel. This option may be useful in combination
-            with ``compute=False`` to initialize a Zarr store from an existing
-            DataArray with arbitrary chunk structure.
-            In addition to the many-to-one relationship validation, it also detects partial
-            chunks writes when using the region parameter,
-            these partial chunks are considered unsafe in the mode "r+" but safe in
-            the mode "a".
-            Note: Even with these validations it can still be unsafe to write
-            two or more chunked arrays in the same location in parallel if they are
-            not writing in independent regions, for those cases it is better to use
-            a synchronizer.
-        align_chunks: bool, default False
-            If True, rechunks the Dask array to align with Zarr chunks before writing.
-            This ensures each Dask chunk maps to one or more contiguous Zarr chunks,
-            which avoids race conditions.
-            Internally, the process sets safe_chunks=False and tries to preserve
-            the original Dask chunking as much as possible.
-            Note: While this alignment avoids write conflicts stemming from chunk
-            boundary misalignment, it does not protect against race conditions
-            if multiple uncoordinated processes write to the same
-            Zarr array concurrently.
-        storage_options : dict, optional
-            Any additional parameters for the storage backend (ignored for local
-            paths).
-        zarr_format : int or None, optional
-            The desired zarr format to target (currently 2 or 3). The default
-            of None will attempt to determine the zarr version from ``store`` when
-            possible, otherwise defaulting to the default version used by
-            the zarr-python library installed.
-        write_empty_chunks : bool or None, optional
-            If True, all chunks will be stored regardless of their
-            contents. If False, each chunk is compared to the array's fill value
-            prior to storing. If a chunk is uniformly equal to the fill value, then
-            that chunk is not be stored, and the store entry for that chunk's key
-            is deleted. This setting enables sparser storage, as only chunks with
-            non-fill-value data are stored, at the expense of overhead associated
-            with checking the data of each chunk. If None (default) fall back to
-            specification(s) in ``encoding`` or Zarr defaults. A ``ValueError``
-            will be raised if the value of this (if not None) differs with
-            ``encoding``.
-        chunkmanager_store_kwargs : dict, optional
-            Additional keyword arguments passed on to the `ChunkManager.store` method used to store
-            chunked arrays. For example for a dask array additional kwargs will be passed eventually to
-            :py:func:`dask.array.store()`. Experimental API that should not be relied upon.
-
-        Returns
-        -------
-            * ``dask.delayed.Delayed`` if compute is False
-            * ZarrStore otherwise
-
-        See Also
-        --------
-        Dataset.to_zarr
-        :ref:`io.zarr`
-            The I/O user guide, with more details and examples.
-
-        Notes
-        -----
-        Zarr chunking behavior:
-            If chunks are found in the encoding argument or attribute
-            corresponding to any DataArray, those chunks are used.
-            If a DataArray is a dask array, it is written with those chunks.
-            If not other chunks are found, Zarr uses its own heuristics to
-            choose automatic chunk sizes.
-
-        encoding:
-            The encoding attribute (if exists) of the DataArray(s) will be
-            used. Override any existing encodings by providing the ``encoding`` kwarg.
-
-        ``fill_value`` handling:
-            There exists a subtlety in interpreting zarr's ``fill_value`` property. For zarr v2 format
-            arrays, ``fill_value`` is *always* interpreted as an invalid value similar to the ``_FillValue`` attribute
-            in CF/netCDF. For Zarr v3 format arrays, only an explicit ``_FillValue`` attribute will be used
-            to mask the data if requested using ``mask_and_scale=True``. See this `Github issue <https://github.com/pydata/xarray/issues/5475>`_
-            for more.
-
-        References
-        ----------
-        https://zarr.readthedocs.io/
+    def to_dict(self, data: bool = True, encoding: bool = False) -> dict[str, Any]:
         """
-        from xarray.backends.api import DATAARRAY_NAME, DATAARRAY_VARIABLE
-        from xarray.backends.writers import to_zarr
-
-        if self.name is None:
-            # If no name is set then use a generic xarray name
-            dataset = self.to_dataset(name=DATAARRAY_VARIABLE)
-        elif self.name in self.coords or self.name in self.dims:
-            # The name is the same as one of the coords names, which the netCDF data model
-            # does not support, so rename it but keep track of the old name
-            dataset = self.to_dataset(name=DATAARRAY_VARIABLE)
-            dataset.attrs[DATAARRAY_NAME] = self.name
-        else:
-            # No problems with the name - so we're fine!
-            dataset = self.to_dataset()
-
-        return to_zarr(  # type: ignore[call-overload,misc]
-            dataset,
-            store=store,
-            mode=mode,
-            group=group,
-            encoding=encoding,
-            compute=compute,
-            consolidated=consolidated,
-            append_dim=append_dim,
-            region=region,
-            safe_chunks=safe_chunks,
-            align_chunks=align_chunks,
-            storage_options=storage_options,
-            zarr_format=zarr_format,
-            write_empty_chunks=write_empty_chunks,
-            chunkmanager_store_kwargs=chunkmanager_store_kwargs,
-        )
-
-    def to_dict(
-        self, data: bool | Literal["list", "array"] = "list", encoding: bool = False
-    ) -> dict[str, Any]:
-        """Convert this xarray.DataArray into a dictionary.
-
-        The dictionary follows xarray naming conventions.
+        Convert this xarray.DataArray into a dictionary following xarray
+        naming conventions.
 
         Converts all variables and attributes to native Python objects.
         Useful for converting to json. To avoid datetime incompatibility
@@ -4828,14 +3986,9 @@ class DataArray(
 
         Parameters
         ----------
-        data : bool or {"list", "array"}, default: "list"
+        data : bool, default: True
             Whether to include the actual data in the dictionary. When set to
-            False, returns just the schema. If set to "array", returns data as
-            underlying array type. If set to "list" (or True for backwards
-            compatibility), returns data in lists of Python data types. Note
-            that for obtaining the "list" output efficiently, use
-            `da.compute().to_dict(data="list")`.
-
+            False, returns just the schema.
         encoding : bool, default: False
             Whether to include the Dataset's encoding in the dictionary.
 
@@ -4857,8 +4010,8 @@ class DataArray(
         return d
 
     @classmethod
-    def from_dict(cls, d: Mapping[str, Any]) -> Self:
-        """Convert a dictionary into an xarray.DataArray.
+    def from_dict(cls: type[T_DataArray], d: Mapping[str, Any]) -> T_DataArray:
+        """Convert a dictionary into an xarray.DataArray
 
         Parameters
         ----------
@@ -4879,7 +4032,7 @@ class DataArray(
         >>> d = {"dims": "t", "data": [1, 2, 3]}
         >>> da = xr.DataArray.from_dict(d)
         >>> da
-        <xarray.DataArray (t: 3)> Size: 24B
+        <xarray.DataArray (t: 3)>
         array([1, 2, 3])
         Dimensions without coordinates: t
 
@@ -4894,10 +4047,10 @@ class DataArray(
         ... }
         >>> da = xr.DataArray.from_dict(d)
         >>> da
-        <xarray.DataArray 'a' (t: 3)> Size: 24B
+        <xarray.DataArray 'a' (t: 3)>
         array([10, 20, 30])
         Coordinates:
-          * t        (t) int64 24B 0 1 2
+          * t        (t) int64 0 1 2
         Attributes:
             title:    air temperature
         """
@@ -4910,12 +4063,13 @@ class DataArray(
                 }
             except KeyError as e:
                 raise ValueError(
-                    f"cannot convert dict when coords are missing the key '{e.args[0]}'"
-                ) from e
+                    "cannot convert dict when coords are missing the key "
+                    "'{dims_data}'".format(dims_data=str(e.args[0]))
+                )
         try:
             data = d["data"]
-        except KeyError as err:
-            raise ValueError("cannot convert dict without the key 'data''") from err
+        except KeyError:
+            raise ValueError("cannot convert dict without the key 'data''")
         else:
             obj = cls(data, coords, d.get("dims"), d.get("name"), d.get("attrs"))
 
@@ -4946,40 +4100,40 @@ class DataArray(
         Dataset.from_dataframe
         """
         temp_name = "__temporary_name"
-        if temp_name == series.index.name:
-            # See properties/test_pandas_roundtrip.py:
-            # @reproduce_failure('6.155.2', b'AEEAQQBBAQFBAEEBAJBfX3RlbXBvcmFyeV9uYW1l')
-            temp_name = "__temporary_name_fallback"
         df = pd.DataFrame({temp_name: series})
         ds = Dataset.from_dataframe(df, sparse=sparse)
-        result = ds[temp_name]
+        result = cast(DataArray, ds[temp_name])
         result.name = series.name
         return result
 
+    def to_cdms2(self) -> cdms2_Variable:
+        """Convert this array into a cdms2.Variable"""
+        from xarray.convert import to_cdms2
+
+        return to_cdms2(self)
+
+    @classmethod
+    def from_cdms2(cls, variable: cdms2_Variable) -> DataArray:
+        """Convert a cdms2.Variable into an xarray.DataArray"""
+        from xarray.convert import from_cdms2
+
+        return from_cdms2(variable)
+
     def to_iris(self) -> iris_Cube:
-        """Convert this array into an iris.cube.Cube."""
+        """Convert this array into a iris.cube.Cube"""
         from xarray.convert import to_iris
 
         return to_iris(self)
 
     @classmethod
-    def from_iris(cls, cube: iris_Cube) -> Self:
-        """Convert an iris.cube.Cube into an xarray.DataArray."""
+    def from_iris(cls, cube: iris_Cube) -> DataArray:
+        """Convert a iris.cube.Cube into an xarray.DataArray"""
         from xarray.convert import from_iris
 
         return from_iris(cube)
 
-    def _all_compat(self, other: Self, compat_str: str) -> bool:
-        """Compare with another DataArray using the given compat method.
-
-        Helper function for equals, broadcast_equals, and identical.
-        """
-        # For identical, also compare indexes
-        if compat_str == "identical":
-            from xarray.core.indexes import indexes_identical
-
-            if not indexes_identical(self.xindexes, other.xindexes):
-                return False
+    def _all_compat(self: T_DataArray, other: T_DataArray, compat_str: str) -> bool:
+        """Helper function for equals, broadcast_equals, and identical"""
 
         def compat(x, y):
             return getattr(x.variable, compat_str)(y.variable)
@@ -4988,10 +4142,8 @@ class DataArray(
             self, other
         )
 
-    def broadcast_equals(self, other: Self) -> bool:
-        """Check whether two DataArrays are broadcast equal.
-
-        Two DataArrays are broadcast equal if they are equal after
+    def broadcast_equals(self: T_DataArray, other: T_DataArray) -> bool:
+        """Two DataArrays are broadcast equal if they are equal after
         broadcasting them against each other such that they have the same
         dimensions.
 
@@ -5001,7 +4153,7 @@ class DataArray(
             DataArray to compare to.
 
         Returns
-        -------
+        ----------
         equal : bool
             True if the two DataArrays are broadcast equal.
 
@@ -5015,16 +4167,16 @@ class DataArray(
         >>> a = xr.DataArray([1, 2], dims="X")
         >>> b = xr.DataArray([[1, 1], [2, 2]], dims=["X", "Y"])
         >>> a
-        <xarray.DataArray (X: 2)> Size: 16B
+        <xarray.DataArray (X: 2)>
         array([1, 2])
         Dimensions without coordinates: X
         >>> b
-        <xarray.DataArray (X: 2, Y: 2)> Size: 32B
+        <xarray.DataArray (X: 2, Y: 2)>
         array([[1, 1],
                [2, 2]])
         Dimensions without coordinates: X, Y
 
-        .equals returns True if two DataArrays have the same values, dimensions, and coordinates. .broadcast_equals returns True if the results of broadcasting two DataArrays against each other have the same values, dimensions, and coordinates.
+        .equals returns True if two DataArrays have the same values, dimensions, and coordinates. .broadcast_equals returns True if the results of broadcasting two DataArrays against eachother have the same values, dimensions, and coordinates.
 
         >>> a.equals(b)
         False
@@ -5039,11 +4191,9 @@ class DataArray(
         except (TypeError, AttributeError):
             return False
 
-    def equals(self, other: Self) -> bool:
-        """Check whether two DataArrays are equal.
-
-        Two DataArrays are equal if they have the same dimensions, coordinates
-        and values.
+    def equals(self: T_DataArray, other: T_DataArray) -> bool:
+        """True if two DataArrays have the same dimensions, coordinates and
+        values; otherwise False.
 
         DataArrays can still be equal (like pandas objects) if they have NaN
         values in the same locations.
@@ -5057,7 +4207,7 @@ class DataArray(
             DataArray to compare to.
 
         Returns
-        -------
+        ----------
         equal : bool
             True if the two DataArrays are equal.
 
@@ -5073,21 +4223,21 @@ class DataArray(
         >>> c = xr.DataArray([1, 2, 3], dims="Y")
         >>> d = xr.DataArray([3, 2, 1], dims="X")
         >>> a
-        <xarray.DataArray (X: 3)> Size: 24B
+        <xarray.DataArray (X: 3)>
         array([1, 2, 3])
         Dimensions without coordinates: X
         >>> b
-        <xarray.DataArray (X: 3)> Size: 24B
+        <xarray.DataArray (X: 3)>
         array([1, 2, 3])
         Dimensions without coordinates: X
         Attributes:
             units:    m
         >>> c
-        <xarray.DataArray (Y: 3)> Size: 24B
+        <xarray.DataArray (Y: 3)>
         array([1, 2, 3])
         Dimensions without coordinates: Y
         >>> d
-        <xarray.DataArray (X: 3)> Size: 24B
+        <xarray.DataArray (X: 3)>
         array([3, 2, 1])
         Dimensions without coordinates: X
 
@@ -5103,11 +4253,9 @@ class DataArray(
         except (TypeError, AttributeError):
             return False
 
-    def identical(self, other: Self) -> bool:
-        """Check whether two DataArrays are identical.
-
-        Like equals, but also checks the array name, attributes, attributes on
-        all coordinates, and indexes.
+    def identical(self: T_DataArray, other: T_DataArray) -> bool:
+        """Like equals, but also checks the array name and attributes, and
+        attributes on all coordinates.
 
         Parameters
         ----------
@@ -5115,7 +4263,7 @@ class DataArray(
             DataArray to compare to.
 
         Returns
-        -------
+        ----------
         equal : bool
             True if the two DataArrays are identical.
 
@@ -5130,19 +4278,19 @@ class DataArray(
         >>> b = xr.DataArray([1, 2, 3], dims="X", attrs=dict(units="m"), name="Width")
         >>> c = xr.DataArray([1, 2, 3], dims="X", attrs=dict(units="ft"), name="Width")
         >>> a
-        <xarray.DataArray 'Width' (X: 3)> Size: 24B
+        <xarray.DataArray 'Width' (X: 3)>
         array([1, 2, 3])
         Dimensions without coordinates: X
         Attributes:
             units:    m
         >>> b
-        <xarray.DataArray 'Width' (X: 3)> Size: 24B
+        <xarray.DataArray 'Width' (X: 3)>
         array([1, 2, 3])
         Dimensions without coordinates: X
         Attributes:
             units:    m
         >>> c
-        <xarray.DataArray 'Width' (X: 3)> Size: 24B
+        <xarray.DataArray 'Width' (X: 3)>
         array([1, 2, 3])
         Dimensions without coordinates: X
         Attributes:
@@ -5163,20 +4311,28 @@ class DataArray(
         except (TypeError, AttributeError):
             return False
 
-    def __array_wrap__(self, obj, context=None, return_scalar=False) -> Self:
-        new_var = self.variable.__array_wrap__(obj, context, return_scalar)
+    def _result_name(self, other: Any = None) -> Hashable | None:
+        # use the same naming heuristics as pandas:
+        # https://github.com/ContinuumIO/blaze/issues/458#issuecomment-51936356
+        other_name = getattr(other, "name", _default)
+        if other_name is _default or other_name == self.name:
+            return self.name
+        else:
+            return None
+
+    def __array_wrap__(self: T_DataArray, obj, context=None) -> T_DataArray:
+        new_var = self.variable.__array_wrap__(obj, context)
         return self._replace(new_var)
 
-    def __matmul__(self, obj: T_Xarray) -> T_Xarray:
+    def __matmul__(self: T_DataArray, obj: T_DataArray) -> T_DataArray:
         return self.dot(obj)
 
-    def __rmatmul__(self, other: T_Xarray) -> T_Xarray:
+    def __rmatmul__(self: T_DataArray, other: T_DataArray) -> T_DataArray:
         # currently somewhat duplicative, as only other DataArrays are
         # compatible with matmul
         return computation.dot(other, self)
 
-    @override
-    def _unary_op(self, f: Callable, *args, **kwargs) -> Self:
+    def _unary_op(self: T_DataArray, f: Callable, *args, **kwargs) -> T_DataArray:
         keep_attrs = kwargs.pop("keep_attrs", None)
         if keep_attrs is None:
             keep_attrs = _get_keep_attrs(default=True)
@@ -5191,35 +4347,33 @@ class DataArray(
                 da.attrs = self.attrs
             return da
 
-    @override
     def _binary_op(
-        self, other: DaCompatible, f: Callable, reflexive: bool = False
-    ) -> Self:
-        from xarray.core.datatree import DataTree
+        self: T_DataArray,
+        other: Any,
+        f: Callable,
+        reflexive: bool = False,
+    ) -> T_DataArray:
         from xarray.core.groupby import GroupBy
 
-        if isinstance(other, DataTree | Dataset | GroupBy):
+        if isinstance(other, (Dataset, GroupBy)):
             return NotImplemented
         if isinstance(other, DataArray):
             align_type = OPTIONS["arithmetic_join"]
-            self, other = align(self, other, join=align_type, copy=False)
-        other_variable_or_arraylike: DaCompatible = getattr(other, "variable", other)
+            self, other = align(self, other, join=align_type, copy=False)  # type: ignore
+        other_variable = getattr(other, "variable", other)
         other_coords = getattr(other, "coords", None)
 
         variable = (
-            f(self.variable, other_variable_or_arraylike)
+            f(self.variable, other_variable)
             if not reflexive
-            else f(other_variable_or_arraylike, self.variable)
+            else f(other_variable, self.variable)
         )
-        coords, indexes = self.coords._merge_raw(
-            other_coords, reflexive, compat=OPTIONS["arithmetic_compat"]
-        )
-        name = result_name([self, other])
+        coords, indexes = self.coords._merge_raw(other_coords, reflexive)
+        name = self._result_name(other)
 
         return self._replace(variable, coords, name, indexes=indexes)
 
-    @override
-    def _inplace_binary_op(self, other: DaCompatible, f: Callable) -> Self:
+    def _inplace_binary_op(self: T_DataArray, other: Any, f: Callable) -> T_DataArray:
         from xarray.core.groupby import GroupBy
 
         if isinstance(other, GroupBy):
@@ -5234,9 +4388,7 @@ class DataArray(
         other_coords = getattr(other, "coords", None)
         other_variable = getattr(other, "variable", other)
         try:
-            with self.coords._merge_inplace(
-                other_coords, compat=OPTIONS["arithmetic_compat"]
-            ):
+            with self.coords._merge_inplace(other_coords):
                 f(self.variable, other_variable)
         except MergeError as exc:
             raise MergeError(
@@ -5252,10 +4404,9 @@ class DataArray(
     plot = utils.UncachedAccessor(DataArrayPlotAccessor)
 
     def _title_for_slice(self, truncate: int = 50) -> str:
-        """Create a title for the plot of a slice.
-
+        """
         If the dataarray has 1 dimensional coordinates or comes from a slice
-        we can show that info in the title.
+        we can show that info in the title
 
         Parameters
         ----------
@@ -5272,7 +4423,11 @@ class DataArray(
         for dim, coord in self.coords.items():
             if coord.size == 1:
                 one_dims.append(
-                    f"{dim} = {format_item(coord.values)}{_get_units_from_attrs(coord)}"
+                    "{dim} = {v}{unit}".format(
+                        dim=dim,
+                        v=format_item(coord.values),
+                        unit=_get_units_from_attrs(coord),
+                    )
                 )
 
         title = ", ".join(one_dims)
@@ -5282,12 +4437,11 @@ class DataArray(
         return title
 
     def diff(
-        self,
+        self: T_DataArray,
         dim: Hashable,
         n: int = 1,
-        *,
         label: Literal["upper", "lower"] = "upper",
-    ) -> Self:
+    ) -> T_DataArray:
         """Calculate the n-th order discrete difference along given axis.
 
         Parameters
@@ -5306,10 +4460,6 @@ class DataArray(
         difference : DataArray
             The n-th order finite difference of this object.
 
-        See Also
-        --------
-        DataArray.differentiate
-
         Notes
         -----
         `n` matches numpy's behavior and is different from pandas' first argument named
@@ -5319,25 +4469,29 @@ class DataArray(
         --------
         >>> arr = xr.DataArray([5, 5, 6, 6], [[1, 2, 3, 4]], ["x"])
         >>> arr.diff("x")
-        <xarray.DataArray (x: 3)> Size: 24B
+        <xarray.DataArray (x: 3)>
         array([0, 1, 0])
         Coordinates:
-          * x        (x) int64 24B 2 3 4
+          * x        (x) int64 2 3 4
         >>> arr.diff("x", 2)
-        <xarray.DataArray (x: 2)> Size: 16B
+        <xarray.DataArray (x: 2)>
         array([ 1, -1])
         Coordinates:
-          * x        (x) int64 16B 3 4
+          * x        (x) int64 3 4
+
+        See Also
+        --------
+        DataArray.differentiate
         """
         ds = self._to_temp_dataset().diff(n=n, dim=dim, label=label)
         return self._from_temp_dataset(ds)
 
     def shift(
-        self,
+        self: T_DataArray,
         shifts: Mapping[Any, int] | None = None,
         fill_value: Any = dtypes.NA,
         **shifts_kwargs: int,
-    ) -> Self:
+    ) -> T_DataArray:
         """Shift this DataArray by an offset along one or more dimensions.
 
         Only the data is moved; coordinates stay in place. This is consistent
@@ -5373,7 +4527,7 @@ class DataArray(
         --------
         >>> arr = xr.DataArray([5, 6, 7], dims="x")
         >>> arr.shift(x=1)
-        <xarray.DataArray (x: 3)> Size: 24B
+        <xarray.DataArray (x: 3)>
         array([nan,  5.,  6.])
         Dimensions without coordinates: x
         """
@@ -5383,11 +4537,11 @@ class DataArray(
         return self._replace(variable=variable)
 
     def roll(
-        self,
+        self: T_DataArray,
         shifts: Mapping[Hashable, int] | None = None,
         roll_coords: bool = False,
         **shifts_kwargs: int,
-    ) -> Self:
+    ) -> T_DataArray:
         """Roll this array by an offset along one or more dimensions.
 
         Unlike shift, roll treats the given dimensions as periodic, so will not
@@ -5422,7 +4576,7 @@ class DataArray(
         --------
         >>> arr = xr.DataArray([5, 6, 7], dims="x")
         >>> arr.roll(x=1)
-        <xarray.DataArray (x: 3)> Size: 24B
+        <xarray.DataArray (x: 3)>
         array([7, 5, 6])
         Dimensions without coordinates: x
         """
@@ -5432,8 +4586,9 @@ class DataArray(
         return self._from_temp_dataset(ds)
 
     @property
-    def real(self) -> Self:
-        """The real part of the array.
+    def real(self: T_DataArray) -> T_DataArray:
+        """
+        The real part of the array.
 
         See Also
         --------
@@ -5442,8 +4597,9 @@ class DataArray(
         return self._replace(self.variable.real)
 
     @property
-    def imag(self) -> Self:
-        """The imaginary part of the array.
+    def imag(self: T_DataArray) -> T_DataArray:
+        """
+        The imaginary part of the array.
 
         See Also
         --------
@@ -5451,12 +4607,11 @@ class DataArray(
         """
         return self._replace(self.variable.imag)
 
-    @deprecate_dims
     def dot(
-        self,
-        other: T_Xarray,
-        dim: Dims = None,
-    ) -> T_Xarray:
+        self: T_DataArray,
+        other: T_DataArray,
+        dims: Dims = None,
+    ) -> T_DataArray:
         """Perform dot product of two DataArrays along their shared dims.
 
         Equivalent to taking taking tensordot over all shared dims.
@@ -5465,7 +4620,7 @@ class DataArray(
         ----------
         other : DataArray
             The other array with which the dot product is performed.
-        dim : ..., str, Iterable of Hashable or None, optional
+        dims : ..., str, Iterable of Hashable or None, optional
             Which dimensions to sum over. Ellipsis (`...`) sums over all dimensions.
             If not specified, then all the common dimensions are summed over.
 
@@ -5478,11 +4633,6 @@ class DataArray(
         --------
         dot
         numpy.tensordot
-
-        Notes
-        -----
-        This method automatically aligns coordinates by their values (not their order).
-        See :ref:`math-automatic-alignment` and :py:func:`xarray.dot` for more details.
 
         Examples
         --------
@@ -5501,14 +4651,6 @@ class DataArray(
         >>> dot_result.dims
         ('x', 'y')
 
-        Coordinates are aligned by their values:
-
-        >>> x = xr.DataArray([1, 10], coords=[("foo", ["a", "b"])])
-        >>> y = xr.DataArray([2, 20], coords=[("foo", ["b", "a"])])
-        >>> x.dot(y)
-        <xarray.DataArray ()> Size: 8B
-        array(40)
-
         """
         if isinstance(other, Dataset):
             raise NotImplementedError(
@@ -5517,18 +4659,15 @@ class DataArray(
         if not isinstance(other, DataArray):
             raise TypeError("dot only operates on DataArrays.")
 
-        return computation.dot(self, other, dim=dim)
+        return computation.dot(self, other, dims=dims)
 
+    # change type of self and return to T_DataArray once
+    # https://github.com/python/mypy/issues/12846 is resolved
     def sortby(
         self,
-        variables: (
-            Hashable
-            | DataArray
-            | Sequence[Hashable | DataArray]
-            | Callable[[Self], Hashable | DataArray | Sequence[Hashable | DataArray]]
-        ),
+        variables: Hashable | DataArray | Sequence[Hashable | DataArray],
         ascending: bool = True,
-    ) -> Self:
+    ) -> DataArray:
         """Sort object by labels or values (along an axis).
 
         Sorts the dataarray, either along specified dimensions,
@@ -5544,15 +4683,12 @@ class DataArray(
         https://numpy.org/doc/stable/reference/generated/numpy.lexsort.html
         and the FIRST key in the sequence is used as the primary sort key,
         followed by the 2nd key, etc.
-        Sorting is stable: when all sort keys compare equal, the original order is
-        preserved.
 
         Parameters
         ----------
-        variables : Hashable, DataArray, sequence of Hashable or DataArray, or Callable
-            1D DataArray objects or name(s) of 1D variable(s) in coords whose values are
-            used to sort this array. If a callable, the callable is passed this object,
-            and the result is used as the value for cond.
+        variables : Hashable, DataArray, or sequence of Hashable or DataArray
+            1D DataArray objects or name(s) of 1D variable(s) in
+            coords whose values are used to sort this array.
         ascending : bool, default: True
             Whether to sort by ascending or descending order.
 
@@ -5572,45 +4708,34 @@ class DataArray(
         Examples
         --------
         >>> da = xr.DataArray(
-        ...     np.arange(5, 0, -1),
+        ...     np.random.rand(5),
         ...     coords=[pd.date_range("1/1/2000", periods=5)],
         ...     dims="time",
         ... )
         >>> da
-        <xarray.DataArray (time: 5)> Size: 40B
-        array([5, 4, 3, 2, 1])
+        <xarray.DataArray (time: 5)>
+        array([0.5488135 , 0.71518937, 0.60276338, 0.54488318, 0.4236548 ])
         Coordinates:
-          * time     (time) datetime64[us] 40B 2000-01-01 2000-01-02 ... 2000-01-05
+          * time     (time) datetime64[ns] 2000-01-01 2000-01-02 ... 2000-01-05
 
         >>> da.sortby(da)
-        <xarray.DataArray (time: 5)> Size: 40B
-        array([1, 2, 3, 4, 5])
+        <xarray.DataArray (time: 5)>
+        array([0.4236548 , 0.54488318, 0.5488135 , 0.60276338, 0.71518937])
         Coordinates:
-          * time     (time) datetime64[us] 40B 2000-01-05 2000-01-04 ... 2000-01-01
-
-        >>> da.sortby(lambda x: x)
-        <xarray.DataArray (time: 5)> Size: 40B
-        array([1, 2, 3, 4, 5])
-        Coordinates:
-          * time     (time) datetime64[us] 40B 2000-01-05 2000-01-04 ... 2000-01-01
+          * time     (time) datetime64[ns] 2000-01-05 2000-01-04 ... 2000-01-02
         """
-        # We need to convert the callable here rather than pass it through to the
-        # dataset method, since otherwise the dataset method would try to call the
-        # callable with the dataset as the object
-        if callable(variables):
-            variables = variables(self)
         ds = self._to_temp_dataset().sortby(variables, ascending=ascending)
         return self._from_temp_dataset(ds)
 
     def quantile(
-        self,
+        self: T_DataArray,
         q: ArrayLike,
         dim: Dims = None,
-        *,
         method: QuantileMethods = "linear",
         keep_attrs: bool | None = None,
         skipna: bool | None = None,
-    ) -> Self:
+        interpolation: QuantileMethods | None = None,
+    ) -> T_DataArray:
         """Compute the qth quantile of the data along the specified dimension.
 
         Returns the qth quantiles(s) of the array elements.
@@ -5626,15 +4751,15 @@ class DataArray(
             desired quantile lies between two data points. The options sorted by their R
             type as summarized in the H&F paper [1]_ are:
 
-                1. "inverted_cdf"
-                2. "averaged_inverted_cdf"
-                3. "closest_observation"
-                4. "interpolated_inverted_cdf"
-                5. "hazen"
-                6. "weibull"
+                1. "inverted_cdf" (*)
+                2. "averaged_inverted_cdf" (*)
+                3. "closest_observation" (*)
+                4. "interpolated_inverted_cdf" (*)
+                5. "hazen" (*)
+                6. "weibull" (*)
                 7. "linear"  (default)
-                8. "median_unbiased"
-                9. "normal_unbiased"
+                8. "median_unbiased" (*)
+                9. "normal_unbiased" (*)
 
             The first three methods are discontiuous. The following discontinuous
             variations of the default "linear" (7.) option are also available:
@@ -5647,6 +4772,8 @@ class DataArray(
             See :py:func:`numpy.quantile` or [1]_ for details. The "method" argument
             was previously called "interpolation", renamed in accordance with numpy
             version 1.22.0.
+
+            (*) These methods require numpy version 1.22 or newer.
 
         keep_attrs : bool or None, optional
             If True, the dataset's attributes (`attrs`) will be copied from
@@ -5671,12 +4798,6 @@ class DataArray(
         --------
         numpy.nanquantile, numpy.quantile, pandas.Series.quantile, Dataset.quantile
 
-        References
-        ----------
-        .. [1] R. J. Hyndman and Y. Fan,
-           "Sample quantiles in statistical packages,"
-           The American Statistician, 50(4), pp. 361-365, 1996
-
         Examples
         --------
         >>> da = xr.DataArray(
@@ -5685,46 +4806,53 @@ class DataArray(
         ...     dims=("x", "y"),
         ... )
         >>> da.quantile(0)  # or da.quantile(0, dim=...)
-        <xarray.DataArray ()> Size: 8B
+        <xarray.DataArray ()>
         array(0.7)
         Coordinates:
-            quantile  float64 8B 0.0
+            quantile  float64 0.0
         >>> da.quantile(0, dim="x")
-        <xarray.DataArray (y: 4)> Size: 32B
+        <xarray.DataArray (y: 4)>
         array([0.7, 4.2, 2.6, 1.5])
         Coordinates:
-          * y         (y) float64 32B 1.0 1.5 2.0 2.5
-            quantile  float64 8B 0.0
+          * y         (y) float64 1.0 1.5 2.0 2.5
+            quantile  float64 0.0
         >>> da.quantile([0, 0.5, 1])
-        <xarray.DataArray (quantile: 3)> Size: 24B
+        <xarray.DataArray (quantile: 3)>
         array([0.7, 3.4, 9.4])
         Coordinates:
-          * quantile  (quantile) float64 24B 0.0 0.5 1.0
+          * quantile  (quantile) float64 0.0 0.5 1.0
         >>> da.quantile([0, 0.5, 1], dim="x")
-        <xarray.DataArray (quantile: 3, y: 4)> Size: 96B
+        <xarray.DataArray (quantile: 3, y: 4)>
         array([[0.7 , 4.2 , 2.6 , 1.5 ],
                [3.6 , 5.75, 6.  , 1.7 ],
                [6.5 , 7.3 , 9.4 , 1.9 ]])
         Coordinates:
-          * quantile  (quantile) float64 24B 0.0 0.5 1.0
-          * y         (y) float64 32B 1.0 1.5 2.0 2.5
+          * y         (y) float64 1.0 1.5 2.0 2.5
+          * quantile  (quantile) float64 0.0 0.5 1.0
+
+        References
+        ----------
+        .. [1] R. J. Hyndman and Y. Fan,
+           "Sample quantiles in statistical packages,"
+           The American Statistician, 50(4), pp. 361-365, 1996
         """
+
         ds = self._to_temp_dataset().quantile(
             q,
             dim=dim,
             keep_attrs=keep_attrs,
             method=method,
             skipna=skipna,
+            interpolation=interpolation,
         )
         return self._from_temp_dataset(ds)
 
     def rank(
-        self,
+        self: T_DataArray,
         dim: Hashable,
-        *,
         pct: bool = False,
         keep_attrs: bool | None = None,
-    ) -> Self:
+    ) -> T_DataArray:
         """Ranks the data.
 
         Equal values are assigned a rank that is the average of the ranks that
@@ -5755,20 +4883,22 @@ class DataArray(
         --------
         >>> arr = xr.DataArray([5, 6, 7], dims="x")
         >>> arr.rank("x")
-        <xarray.DataArray (x: 3)> Size: 24B
+        <xarray.DataArray (x: 3)>
         array([1., 2., 3.])
         Dimensions without coordinates: x
         """
+
         ds = self._to_temp_dataset().rank(dim, pct=pct, keep_attrs=keep_attrs)
         return self._from_temp_dataset(ds)
 
     def differentiate(
-        self,
+        self: T_DataArray,
         coord: Hashable,
         edge_order: Literal[1, 2] = 1,
         datetime_unit: DatetimeUnitOptions = None,
-    ) -> Self:
-        """Differentiate the array with the second order accurate central differences.
+    ) -> T_DataArray:
+        """ Differentiate the array with the second order accurate central
+        differences.
 
         .. note::
             This feature is limited to simple cartesian geometry, i.e. coord
@@ -5780,54 +4910,56 @@ class DataArray(
             The coordinate to be used to compute the gradient.
         edge_order : {1, 2}, default: 1
             N-th order accurate differences at the boundaries.
-        datetime_unit : {"W", "D", "h", "m", "s", "ms", \
+        datetime_unit : {"Y", "M", "W", "D", "h", "m", "s", "ms", \
                          "us", "ns", "ps", "fs", "as", None}, optional
-            Unit to compute gradient. Only valid for datetime coordinate. "Y" and "M" are not available as
-            datetime_unit.
+            Unit to compute gradient. Only valid for datetime coordinate.
 
         Returns
         -------
         differentiated: DataArray
 
-        See Also
+        See also
         --------
         numpy.gradient: corresponding numpy function
 
         Examples
         --------
+
         >>> da = xr.DataArray(
         ...     np.arange(12).reshape(4, 3),
         ...     dims=["x", "y"],
         ...     coords={"x": [0, 0.1, 1.1, 1.2]},
         ... )
         >>> da
-        <xarray.DataArray (x: 4, y: 3)> Size: 96B
+        <xarray.DataArray (x: 4, y: 3)>
         array([[ 0,  1,  2],
                [ 3,  4,  5],
                [ 6,  7,  8],
                [ 9, 10, 11]])
         Coordinates:
-          * x        (x) float64 32B 0.0 0.1 1.1 1.2
+          * x        (x) float64 0.0 0.1 1.1 1.2
         Dimensions without coordinates: y
         >>>
         >>> da.differentiate("x")
-        <xarray.DataArray (x: 4, y: 3)> Size: 96B
+        <xarray.DataArray (x: 4, y: 3)>
         array([[30.        , 30.        , 30.        ],
                [27.54545455, 27.54545455, 27.54545455],
                [27.54545455, 27.54545455, 27.54545455],
                [30.        , 30.        , 30.        ]])
         Coordinates:
-          * x        (x) float64 32B 0.0 0.1 1.1 1.2
+          * x        (x) float64 0.0 0.1 1.1 1.2
         Dimensions without coordinates: y
         """
         ds = self._to_temp_dataset().differentiate(coord, edge_order, datetime_unit)
         return self._from_temp_dataset(ds)
 
+    # change type of self and return to T_DataArray once
+    # https://github.com/python/mypy/issues/12846 is resolved
     def integrate(
         self,
         coord: Hashable | Sequence[Hashable] = None,
         datetime_unit: DatetimeUnitOptions = None,
-    ) -> Self:
+    ) -> DataArray:
         """Integrate along the given coordinate using the trapezoidal rule.
 
         .. note::
@@ -5838,7 +4970,7 @@ class DataArray(
         ----------
         coord : Hashable, or sequence of Hashable
             Coordinate(s) used for the integration.
-        datetime_unit : {'W', 'D', 'h', 'm', 's', 'ms', 'us', 'ns', \
+        datetime_unit : {'Y', 'M', 'W', 'D', 'h', 'm', 's', 'ms', 'us', 'ns', \
                         'ps', 'fs', 'as', None}, optional
             Specify the unit if a datetime coordinate is used.
 
@@ -5846,41 +4978,44 @@ class DataArray(
         -------
         integrated : DataArray
 
-        See Also
+        See also
         --------
         Dataset.integrate
         numpy.trapz : corresponding numpy function
 
         Examples
         --------
+
         >>> da = xr.DataArray(
         ...     np.arange(12).reshape(4, 3),
         ...     dims=["x", "y"],
         ...     coords={"x": [0, 0.1, 1.1, 1.2]},
         ... )
         >>> da
-        <xarray.DataArray (x: 4, y: 3)> Size: 96B
+        <xarray.DataArray (x: 4, y: 3)>
         array([[ 0,  1,  2],
                [ 3,  4,  5],
                [ 6,  7,  8],
                [ 9, 10, 11]])
         Coordinates:
-          * x        (x) float64 32B 0.0 0.1 1.1 1.2
+          * x        (x) float64 0.0 0.1 1.1 1.2
         Dimensions without coordinates: y
         >>>
         >>> da.integrate("x")
-        <xarray.DataArray (y: 3)> Size: 24B
+        <xarray.DataArray (y: 3)>
         array([5.4, 6.6, 7.8])
         Dimensions without coordinates: y
         """
         ds = self._to_temp_dataset().integrate(coord, datetime_unit)
         return self._from_temp_dataset(ds)
 
+    # change type of self and return to T_DataArray once
+    # https://github.com/python/mypy/issues/12846 is resolved
     def cumulative_integrate(
         self,
         coord: Hashable | Sequence[Hashable] = None,
         datetime_unit: DatetimeUnitOptions = None,
-    ) -> Self:
+    ) -> DataArray:
         """Integrate cumulatively along the given coordinate using the trapezoidal rule.
 
         .. note::
@@ -5894,7 +5029,7 @@ class DataArray(
         ----------
         coord : Hashable, or sequence of Hashable
             Coordinate(s) used for the integration.
-        datetime_unit : {'W', 'D', 'h', 'm', 's', 'ms', 'us', 'ns', \
+        datetime_unit : {'Y', 'M', 'W', 'D', 'h', 'm', 's', 'ms', 'us', 'ns', \
                         'ps', 'fs', 'as', None}, optional
             Specify the unit if a datetime coordinate is used.
 
@@ -5902,42 +5037,43 @@ class DataArray(
         -------
         integrated : DataArray
 
-        See Also
+        See also
         --------
         Dataset.cumulative_integrate
         scipy.integrate.cumulative_trapezoid : corresponding scipy function
 
         Examples
         --------
+
         >>> da = xr.DataArray(
         ...     np.arange(12).reshape(4, 3),
         ...     dims=["x", "y"],
         ...     coords={"x": [0, 0.1, 1.1, 1.2]},
         ... )
         >>> da
-        <xarray.DataArray (x: 4, y: 3)> Size: 96B
+        <xarray.DataArray (x: 4, y: 3)>
         array([[ 0,  1,  2],
                [ 3,  4,  5],
                [ 6,  7,  8],
                [ 9, 10, 11]])
         Coordinates:
-          * x        (x) float64 32B 0.0 0.1 1.1 1.2
+          * x        (x) float64 0.0 0.1 1.1 1.2
         Dimensions without coordinates: y
         >>>
         >>> da.cumulative_integrate("x")
-        <xarray.DataArray (x: 4, y: 3)> Size: 96B
+        <xarray.DataArray (x: 4, y: 3)>
         array([[0.  , 0.  , 0.  ],
                [0.15, 0.25, 0.35],
                [4.65, 5.75, 6.85],
                [5.4 , 6.6 , 7.8 ]])
         Coordinates:
-          * x        (x) float64 32B 0.0 0.1 1.1 1.2
+          * x        (x) float64 0.0 0.1 1.1 1.2
         Dimensions without coordinates: y
         """
         ds = self._to_temp_dataset().cumulative_integrate(coord, datetime_unit)
         return self._from_temp_dataset(ds)
 
-    def unify_chunks(self) -> Self:
+    def unify_chunks(self) -> DataArray:
         """Unify chunk size along all chunked dimensions of this DataArray.
 
         Returns
@@ -5948,6 +5084,7 @@ class DataArray(
         --------
         dask.array.core.unify_chunks
         """
+
         return unify_chunks(self)[0]
 
     def map_blocks(
@@ -5957,7 +5094,8 @@ class DataArray(
         kwargs: Mapping[str, Any] | None = None,
         template: DataArray | Dataset | None = None,
     ) -> T_Xarray:
-        """Apply a function to each block of this DataArray.
+        """
+        Apply a function to each block of this DataArray.
 
         .. warning::
             This method is experimental and its signature may change.
@@ -5993,12 +5131,6 @@ class DataArray(
         A single DataArray or Dataset with dask backend, reassembled from the outputs of the
         function.
 
-        See Also
-        --------
-        dask.array.map_blocks
-        xarray.apply_ufunc
-        xarray.Dataset.map_blocks
-
         Notes
         -----
         This function is designed for when ``func`` needs to manipulate a whole xarray object
@@ -6008,8 +5140,10 @@ class DataArray(
         If none of the variables in this object is backed by dask arrays, calling this function is
         equivalent to calling ``func(obj, *args, **kwargs)``.
 
-        :doc:`xarray-tutorial:advanced/map_blocks/map_blocks`
-            Advanced Tutorial on map_blocks with dask
+        See Also
+        --------
+        dask.array.map_blocks, xarray.apply_ufunc, xarray.Dataset.map_blocks
+        xarray.DataArray.map_blocks
 
         Examples
         --------
@@ -6022,7 +5156,7 @@ class DataArray(
         ...     clim = gb.mean(dim="time")
         ...     return gb - clim
         ...
-        >>> time = xr.date_range("1990-01", "1992-01", freq="ME", use_cftime=True)
+        >>> time = xr.cftime_range("1990-01", "1992-01", freq="M")
         >>> month = xr.DataArray(time.month, coords={"time": time}, dims=["time"])
         >>> np.random.seed(123)
         >>> array = xr.DataArray(
@@ -6031,15 +5165,15 @@ class DataArray(
         ...     coords={"time": time, "month": month},
         ... ).chunk()
         >>> array.map_blocks(calculate_anomaly, template=array).compute()
-        <xarray.DataArray (time: 24)> Size: 192B
+        <xarray.DataArray (time: 24)>
         array([ 0.12894847,  0.11323072, -0.0855964 , -0.09334032,  0.26848862,
                 0.12382735,  0.22460641,  0.07650108, -0.07673453, -0.22865714,
                -0.19063865,  0.0590131 , -0.12894847, -0.11323072,  0.0855964 ,
                 0.09334032, -0.26848862, -0.12382735, -0.22460641, -0.07650108,
                 0.07673453,  0.22865714,  0.19063865, -0.0590131 ])
         Coordinates:
-          * time     (time) object 192B 1990-01-31 00:00:00 ... 1991-12-31 00:00:00
-            month    (time) int64 192B 1 2 3 4 5 6 7 8 9 10 ... 3 4 5 6 7 8 9 10 11 12
+          * time     (time) object 1990-01-31 00:00:00 ... 1991-12-31 00:00:00
+            month    (time) int64 1 2 3 4 5 6 7 8 9 10 11 12 1 2 3 4 5 6 7 8 9 10 11 12
 
         Note that one must explicitly use ``args=[]`` and ``kwargs={}`` to pass arguments
         to the function being applied in ``xr.map_blocks()``:
@@ -6047,11 +5181,11 @@ class DataArray(
         >>> array.map_blocks(
         ...     calculate_anomaly, kwargs={"groupby_type": "time.year"}, template=array
         ... )  # doctest: +ELLIPSIS
-        <xarray.DataArray (time: 24)> Size: 192B
+        <xarray.DataArray (time: 24)>
         dask.array<<this-array>-calculate_anomaly, shape=(24,), dtype=float64, chunksize=(24,), chunktype=numpy.ndarray>
         Coordinates:
-          * time     (time) object 192B 1990-01-31 00:00:00 ... 1991-12-31 00:00:00
-            month    (time) int64 192B dask.array<chunksize=(24,), meta=np.ndarray>
+          * time     (time) object 1990-01-31 00:00:00 ... 1991-12-31 00:00:00
+            month    (time) int64 dask.array<chunksize=(24,), meta=np.ndarray>
         """
         from xarray.core.parallel import map_blocks
 
@@ -6067,7 +5201,8 @@ class DataArray(
         full: bool = False,
         cov: bool | Literal["unscaled"] = False,
     ) -> Dataset:
-        """Least squares polynomial fit.
+        """
+        Least squares polynomial fit.
 
         This replicates the behaviour of `numpy.polyfit` but differs by skipping
         invalid values when `skipna = True`.
@@ -6116,28 +5251,28 @@ class DataArray(
         numpy.polyfit
         numpy.polyval
         xarray.polyval
-        DataArray.curvefit
         """
-        # For DataArray, use the original implementation by converting to a dataset
         return self._to_temp_dataset().polyfit(
             dim, deg, skipna=skipna, rcond=rcond, w=w, full=full, cov=cov
         )
 
     def pad(
-        self,
+        self: T_DataArray,
         pad_width: Mapping[Any, int | tuple[int, int]] | None = None,
         mode: PadModeOptions = "constant",
-        stat_length: (
-            int | tuple[int, int] | Mapping[Any, tuple[int, int]] | None
-        ) = None,
-        constant_values: (
-            float | tuple[float, float] | Mapping[Any, tuple[float, float]] | None
-        ) = None,
+        stat_length: int
+        | tuple[int, int]
+        | Mapping[Any, tuple[int, int]]
+        | None = None,
+        constant_values: float
+        | tuple[float, float]
+        | Mapping[Any, tuple[float, float]]
+        | None = None,
         end_values: int | tuple[int, int] | Mapping[Any, tuple[int, int]] | None = None,
         reflect_type: PadReflectOptions = None,
         keep_attrs: bool | None = None,
         **pad_width_kwargs: Any,
-    ) -> Self:
+    ) -> T_DataArray:
         """Pad this array along one or more dimensions.
 
         .. warning::
@@ -6188,7 +5323,7 @@ class DataArray(
             (stat_length,) or int is a shortcut for before = after = statistic
             length for all axes.
             Default is ``None``, to use the entire axis.
-        constant_values : scalar, tuple or mapping of Hashable to tuple, default: None
+        constant_values : scalar, tuple or mapping of Hashable to tuple, default: 0
             Used in 'constant'.  The values to set the padded values for each
             axis.
             ``{dim_1: (before_1, after_1), ... dim_N: (before_N, after_N)}`` unique
@@ -6197,7 +5332,7 @@ class DataArray(
             dimension.
             ``(constant,)`` or ``constant`` is a shortcut for ``before = after = constant`` for
             all dimensions.
-            Default is ``None``, pads with ``np.nan``.
+            Default is 0.
         end_values : scalar, tuple or mapping of Hashable to tuple, default: 0
             Used in 'linear_ramp'.  The values used for the ending value of the
             linear_ramp and that will form the edge of the padded array.
@@ -6242,10 +5377,10 @@ class DataArray(
         --------
         >>> arr = xr.DataArray([5, 6, 7], coords=[("x", [0, 1, 2])])
         >>> arr.pad(x=(1, 2), constant_values=0)
-        <xarray.DataArray (x: 6)> Size: 48B
+        <xarray.DataArray (x: 6)>
         array([0, 5, 6, 7, 0, 0])
         Coordinates:
-          * x        (x) float64 48B nan 0.0 1.0 2.0 nan nan
+          * x        (x) float64 nan 0.0 1.0 2.0 nan nan
 
         >>> da = xr.DataArray(
         ...     [[0, 1, 2, 3], [10, 11, 12, 13]],
@@ -6253,29 +5388,29 @@ class DataArray(
         ...     coords={"x": [0, 1], "y": [10, 20, 30, 40], "z": ("x", [100, 200])},
         ... )
         >>> da.pad(x=1)
-        <xarray.DataArray (x: 4, y: 4)> Size: 128B
+        <xarray.DataArray (x: 4, y: 4)>
         array([[nan, nan, nan, nan],
                [ 0.,  1.,  2.,  3.],
                [10., 11., 12., 13.],
                [nan, nan, nan, nan]])
         Coordinates:
-          * x        (x) float64 32B nan 0.0 1.0 nan
-            z        (x) float64 32B nan 100.0 200.0 nan
-          * y        (y) int64 32B 10 20 30 40
+          * x        (x) float64 nan 0.0 1.0 nan
+          * y        (y) int64 10 20 30 40
+            z        (x) float64 nan 100.0 200.0 nan
 
         Careful, ``constant_values`` are coerced to the data type of the array which may
         lead to a loss of precision:
 
         >>> da.pad(x=1, constant_values=1.23456789)
-        <xarray.DataArray (x: 4, y: 4)> Size: 128B
+        <xarray.DataArray (x: 4, y: 4)>
         array([[ 1,  1,  1,  1],
                [ 0,  1,  2,  3],
                [10, 11, 12, 13],
                [ 1,  1,  1,  1]])
         Coordinates:
-          * x        (x) float64 32B nan 0.0 1.0 nan
-            z        (x) float64 32B nan 100.0 200.0 nan
-          * y        (y) int64 32B 10 20 30 40
+          * x        (x) float64 nan 0.0 1.0 nan
+          * y        (y) int64 10 20 30 40
+            z        (x) float64 nan 100.0 200.0 nan
         """
         ds = self._to_temp_dataset().pad(
             pad_width=pad_width,
@@ -6289,89 +5424,48 @@ class DataArray(
         )
         return self._from_temp_dataset(ds)
 
-    @overload
-    def idxmin(  # type: ignore[overload-overlap]
-        self,
-        dim: str,
-        *,
-        skipna: bool | None = None,
-        fill_value: Any = dtypes.NA,
-        keep_attrs: bool | None = None,
-    ) -> Self: ...
-
-    @overload
     def idxmin(
         self,
-        dim: Sequence[Hashable] | EllipsisType,
-        *,
+        dim: Hashable | None = None,
         skipna: bool | None = None,
         fill_value: Any = dtypes.NA,
         keep_attrs: bool | None = None,
-    ) -> dict[Hashable, Self]: ...
-
-    @overload
-    def idxmin(
-        self,
-        dim: None = None,
-        *,
-        skipna: bool | None = None,
-        fill_value: Any = dtypes.NA,
-        keep_attrs: bool | None = None,
-    ) -> Self | dict[Hashable, Self]: ...
-
-    def idxmin(
-        self,
-        dim: Hashable | Sequence[Hashable] | EllipsisType | None = None,
-        *,
-        skipna: bool | None = None,
-        fill_value: Any = dtypes.NA,
-        keep_attrs: bool | None = None,
-    ) -> Self | dict[Hashable, Self]:
-        """Return the coordinate label of the minimum value along one or more dimensions.
+    ) -> DataArray:
+        """Return the coordinate label of the minimum value along a dimension.
 
         Returns a new `DataArray` named after the dimension with the values of
         the coordinate labels along that dimension corresponding to minimum
         values along that dimension.
-
-        If a sequence of dimensions or ``...`` is passed to ``dim``, the
-        minimum is taken over all of them and a dict of `DataArray` objects,
-        one for each dimension, is returned instead, like
-        :py:meth:`~DataArray.argmin`. The result can be passed to
-        :py:meth:`~DataArray.sel`.
 
         In comparison to :py:meth:`~DataArray.argmin`, this returns the
         coordinate label while :py:meth:`~DataArray.argmin` returns the index.
 
         Parameters
         ----------
-        dim : Hashable, sequence of Hashable or ..., optional
-            Dimension(s) over which to apply `idxmin`. ``...`` means all
-            dimensions. If not given, the only dimension of a 1D array is used,
-            and all dimensions of an array with 2 or more dimensions.
+        dim : str, optional
+            Dimension over which to apply `idxmin`.  This is optional for 1D
+            arrays, but required for arrays with 2 or more dimensions.
         skipna : bool or None, default: None
             If True, skip missing values (as marked by NaN). By default, only
             skips missing values for ``float``, ``complex``, and ``object``
             dtypes; other dtypes either do not have a sentinel missing value
             (``int``) or ``skipna=True`` has not been implemented
             (``datetime64`` or ``timedelta64``).
-            If False, NaN is treated as the minimum like in
-            :py:func:`numpy.argmin`, so the label of the first NaN is returned.
         fill_value : Any, default: NaN
             Value to be filled in case all of the values along a dimension are
             null.  By default this is NaN.  The fill value and result are
             automatically converted to a compatible dtype if possible.
             Ignored if ``skipna`` is False.
         keep_attrs : bool or None, optional
-            If True, the attributes (``attrs``) of the coordinate are copied to
-            the result. If False, the result is returned without attributes.
+            If True, the attributes (``attrs``) will be copied from the
+            original object to the new one. If False, the new object
+            will be returned without attributes.
 
         Returns
         -------
-        reduced : DataArray or dict of DataArray
+        reduced : DataArray
             New `DataArray` object with `idxmin` applied to its data and the
-            indicated dimension removed, or a dict of them mapping each
-            dimension to its coordinate labels if ``dim`` is a sequence or
-            ``...``.
+            indicated dimension removed.
 
         See Also
         --------
@@ -6383,43 +5477,39 @@ class DataArray(
         ...     [0, 2, 1, 0, -2], dims="x", coords={"x": ["a", "b", "c", "d", "e"]}
         ... )
         >>> array.min()
-        <xarray.DataArray ()> Size: 8B
+        <xarray.DataArray ()>
         array(-2)
         >>> array.argmin(...)
-        {'x': <xarray.DataArray ()> Size: 8B
+        {'x': <xarray.DataArray ()>
         array(4)}
         >>> array.idxmin()
-        <xarray.DataArray 'x' ()> Size: 4B
+        <xarray.DataArray 'x' ()>
         array('e', dtype='<U1')
 
         >>> array = xr.DataArray(
         ...     [
         ...         [2.0, 1.0, 2.0, 0.0, -2.0],
-        ...         [-4.0, np.nan, 2.0, np.nan, -2.0],
-        ...         [np.nan, np.nan, 1.0, np.nan, np.nan],
+        ...         [-4.0, np.NaN, 2.0, np.NaN, -2.0],
+        ...         [np.NaN, np.NaN, 1.0, np.NaN, np.NaN],
         ...     ],
         ...     dims=["y", "x"],
         ...     coords={"y": [-1, 0, 1], "x": np.arange(5.0) ** 2},
         ... )
         >>> array.min(dim="x")
-        <xarray.DataArray (y: 3)> Size: 24B
+        <xarray.DataArray (y: 3)>
         array([-2., -4.,  1.])
         Coordinates:
-          * y        (y) int64 24B -1 0 1
+          * y        (y) int64 -1 0 1
         >>> array.argmin(dim="x")
-        <xarray.DataArray (y: 3)> Size: 24B
+        <xarray.DataArray (y: 3)>
         array([4, 0, 2])
         Coordinates:
-          * y        (y) int64 24B -1 0 1
+          * y        (y) int64 -1 0 1
         >>> array.idxmin(dim="x")
-        <xarray.DataArray 'x' (y: 3)> Size: 24B
+        <xarray.DataArray 'x' (y: 3)>
         array([16.,  0.,  4.])
         Coordinates:
-          * y        (y) int64 24B -1 0 1
-        >>> array.idxmin(dim=["y", "x"])
-        {'y': <xarray.DataArray 'y' ()> Size: 8B
-        array(0), 'x': <xarray.DataArray 'x' ()> Size: 8B
-        array(0.)}
+          * y        (y) int64 -1 0 1
         """
         return computation._calc_idxminmax(
             array=self,
@@ -6430,89 +5520,48 @@ class DataArray(
             keep_attrs=keep_attrs,
         )
 
-    @overload
-    def idxmax(  # type: ignore[overload-overlap]
-        self,
-        dim: str,
-        *,
-        skipna: bool | None = None,
-        fill_value: Any = dtypes.NA,
-        keep_attrs: bool | None = None,
-    ) -> Self: ...
-
-    @overload
     def idxmax(
         self,
-        dim: Sequence[Hashable] | EllipsisType,
-        *,
+        dim: Hashable = None,
         skipna: bool | None = None,
         fill_value: Any = dtypes.NA,
         keep_attrs: bool | None = None,
-    ) -> dict[Hashable, Self]: ...
-
-    @overload
-    def idxmax(
-        self,
-        dim: None = None,
-        *,
-        skipna: bool | None = None,
-        fill_value: Any = dtypes.NA,
-        keep_attrs: bool | None = None,
-    ) -> Self | dict[Hashable, Self]: ...
-
-    def idxmax(
-        self,
-        dim: Hashable | Sequence[Hashable] | EllipsisType | None = None,
-        *,
-        skipna: bool | None = None,
-        fill_value: Any = dtypes.NA,
-        keep_attrs: bool | None = None,
-    ) -> Self | dict[Hashable, Self]:
-        """Return the coordinate label of the maximum value along one or more dimensions.
+    ) -> DataArray:
+        """Return the coordinate label of the maximum value along a dimension.
 
         Returns a new `DataArray` named after the dimension with the values of
         the coordinate labels along that dimension corresponding to maximum
         values along that dimension.
-
-        If a sequence of dimensions or ``...`` is passed to ``dim``, the
-        maximum is taken over all of them and a dict of `DataArray` objects,
-        one for each dimension, is returned instead, like
-        :py:meth:`~DataArray.argmax`. The result can be passed to
-        :py:meth:`~DataArray.sel`.
 
         In comparison to :py:meth:`~DataArray.argmax`, this returns the
         coordinate label while :py:meth:`~DataArray.argmax` returns the index.
 
         Parameters
         ----------
-        dim : Hashable, sequence of Hashable or ..., optional
-            Dimension(s) over which to apply `idxmax`. ``...`` means all
-            dimensions. If not given, the only dimension of a 1D array is used,
-            and all dimensions of an array with 2 or more dimensions.
+        dim : Hashable, optional
+            Dimension over which to apply `idxmax`.  This is optional for 1D
+            arrays, but required for arrays with 2 or more dimensions.
         skipna : bool or None, default: None
             If True, skip missing values (as marked by NaN). By default, only
             skips missing values for ``float``, ``complex``, and ``object``
             dtypes; other dtypes either do not have a sentinel missing value
             (``int``) or ``skipna=True`` has not been implemented
             (``datetime64`` or ``timedelta64``).
-            If False, NaN is treated as the maximum like in
-            :py:func:`numpy.argmax`, so the label of the first NaN is returned.
         fill_value : Any, default: NaN
             Value to be filled in case all of the values along a dimension are
             null.  By default this is NaN.  The fill value and result are
             automatically converted to a compatible dtype if possible.
             Ignored if ``skipna`` is False.
         keep_attrs : bool or None, optional
-            If True, the attributes (``attrs``) of the coordinate are copied to
-            the result. If False, the result is returned without attributes.
+            If True, the attributes (``attrs``) will be copied from the
+            original object to the new one. If False, the new object
+            will be returned without attributes.
 
         Returns
         -------
-        reduced : DataArray or dict of DataArray
+        reduced : DataArray
             New `DataArray` object with `idxmax` applied to its data and the
-            indicated dimension removed, or a dict of them mapping each
-            dimension to its coordinate labels if ``dim`` is a sequence or
-            ``...``.
+            indicated dimension removed.
 
         See Also
         --------
@@ -6524,43 +5573,39 @@ class DataArray(
         ...     [0, 2, 1, 0, -2], dims="x", coords={"x": ["a", "b", "c", "d", "e"]}
         ... )
         >>> array.max()
-        <xarray.DataArray ()> Size: 8B
+        <xarray.DataArray ()>
         array(2)
         >>> array.argmax(...)
-        {'x': <xarray.DataArray ()> Size: 8B
+        {'x': <xarray.DataArray ()>
         array(1)}
         >>> array.idxmax()
-        <xarray.DataArray 'x' ()> Size: 4B
+        <xarray.DataArray 'x' ()>
         array('b', dtype='<U1')
 
         >>> array = xr.DataArray(
         ...     [
         ...         [2.0, 1.0, 2.0, 0.0, -2.0],
-        ...         [-4.0, np.nan, 2.0, np.nan, -2.0],
-        ...         [np.nan, np.nan, 1.0, np.nan, np.nan],
+        ...         [-4.0, np.NaN, 2.0, np.NaN, -2.0],
+        ...         [np.NaN, np.NaN, 1.0, np.NaN, np.NaN],
         ...     ],
         ...     dims=["y", "x"],
         ...     coords={"y": [-1, 0, 1], "x": np.arange(5.0) ** 2},
         ... )
         >>> array.max(dim="x")
-        <xarray.DataArray (y: 3)> Size: 24B
+        <xarray.DataArray (y: 3)>
         array([2., 2., 1.])
         Coordinates:
-          * y        (y) int64 24B -1 0 1
+          * y        (y) int64 -1 0 1
         >>> array.argmax(dim="x")
-        <xarray.DataArray (y: 3)> Size: 24B
+        <xarray.DataArray (y: 3)>
         array([0, 2, 2])
         Coordinates:
-          * y        (y) int64 24B -1 0 1
+          * y        (y) int64 -1 0 1
         >>> array.idxmax(dim="x")
-        <xarray.DataArray 'x' (y: 3)> Size: 24B
+        <xarray.DataArray 'x' (y: 3)>
         array([0., 4., 4.])
         Coordinates:
-          * y        (y) int64 24B -1 0 1
-        >>> array.idxmax(dim=["y", "x"])
-        {'y': <xarray.DataArray 'y' ()> Size: 8B
-        array(-1), 'x': <xarray.DataArray 'x' ()> Size: 8B
-        array(0.)}
+          * y        (y) int64 -1 0 1
         """
         return computation._calc_idxminmax(
             array=self,
@@ -6571,34 +5616,15 @@ class DataArray(
             keep_attrs=keep_attrs,
         )
 
-    @overload
-    def argmin(  # type: ignore[overload-overlap]
-        self,
-        dim: str,
-        *,
-        axis: int | None = None,
-        keep_attrs: bool | None = None,
-        skipna: bool | None = None,
-    ) -> Self: ...
-
-    @overload
-    def argmin(
-        self,
-        dim: Collection[Hashable] | EllipsisType | None = None,
-        *,
-        axis: int | None = None,
-        keep_attrs: bool | None = None,
-        skipna: bool | None = None,
-    ) -> dict[Hashable, Self]: ...
-
+    # change type of self and return to T_DataArray once
+    # https://github.com/python/mypy/issues/12846 is resolved
     def argmin(
         self,
         dim: Dims = None,
-        *,
         axis: int | None = None,
         keep_attrs: bool | None = None,
         skipna: bool | None = None,
-    ) -> Self | dict[Hashable, Self]:
+    ) -> DataArray | dict[Hashable, DataArray]:
         """Index or indices of the minimum of the DataArray over one or more dimensions.
 
         If a sequence is passed to 'dim', then result returned as dict of DataArrays,
@@ -6640,13 +5666,13 @@ class DataArray(
         --------
         >>> array = xr.DataArray([0, 2, -1, 3], dims="x")
         >>> array.min()
-        <xarray.DataArray ()> Size: 8B
+        <xarray.DataArray ()>
         array(-1)
         >>> array.argmin(...)
-        {'x': <xarray.DataArray ()> Size: 8B
+        {'x': <xarray.DataArray ()>
         array(2)}
         >>> array.isel(array.argmin(...))
-        <xarray.DataArray ()> Size: 8B
+        <xarray.DataArray ()>
         array(-1)
 
         >>> array = xr.DataArray(
@@ -6654,35 +5680,35 @@ class DataArray(
         ...     dims=("x", "y", "z"),
         ... )
         >>> array.min(dim="x")
-        <xarray.DataArray (y: 3, z: 3)> Size: 72B
+        <xarray.DataArray (y: 3, z: 3)>
         array([[ 1,  2,  1],
                [ 2, -5,  1],
                [ 2,  1,  1]])
         Dimensions without coordinates: y, z
         >>> array.argmin(dim="x")
-        <xarray.DataArray (y: 3, z: 3)> Size: 72B
+        <xarray.DataArray (y: 3, z: 3)>
         array([[1, 0, 0],
                [1, 1, 1],
                [0, 0, 1]])
         Dimensions without coordinates: y, z
         >>> array.argmin(dim=["x"])
-        {'x': <xarray.DataArray (y: 3, z: 3)> Size: 72B
+        {'x': <xarray.DataArray (y: 3, z: 3)>
         array([[1, 0, 0],
                [1, 1, 1],
                [0, 0, 1]])
         Dimensions without coordinates: y, z}
         >>> array.min(dim=("x", "z"))
-        <xarray.DataArray (y: 3)> Size: 24B
+        <xarray.DataArray (y: 3)>
         array([ 1, -5,  1])
         Dimensions without coordinates: y
         >>> array.argmin(dim=["x", "z"])
-        {'x': <xarray.DataArray (y: 3)> Size: 24B
+        {'x': <xarray.DataArray (y: 3)>
         array([0, 1, 0])
-        Dimensions without coordinates: y, 'z': <xarray.DataArray (y: 3)> Size: 24B
+        Dimensions without coordinates: y, 'z': <xarray.DataArray (y: 3)>
         array([2, 1, 1])
         Dimensions without coordinates: y}
         >>> array.isel(array.argmin(dim=["x", "z"]))
-        <xarray.DataArray (y: 3)> Size: 24B
+        <xarray.DataArray (y: 3)>
         array([ 1, -5,  1])
         Dimensions without coordinates: y
         """
@@ -6692,34 +5718,15 @@ class DataArray(
         else:
             return self._replace_maybe_drop_dims(result)
 
-    @overload
-    def argmax(  # type: ignore[overload-overlap]
-        self,
-        dim: str,
-        *,
-        axis: int | None = None,
-        keep_attrs: bool | None = None,
-        skipna: bool | None = None,
-    ) -> Self: ...
-
-    @overload
-    def argmax(
-        self,
-        dim: Collection[Hashable] | EllipsisType | None = None,
-        *,
-        axis: int | None = None,
-        keep_attrs: bool | None = None,
-        skipna: bool | None = None,
-    ) -> dict[Hashable, Self]: ...
-
+    # change type of self and return to T_DataArray once
+    # https://github.com/python/mypy/issues/12846 is resolved
     def argmax(
         self,
         dim: Dims = None,
-        *,
         axis: int | None = None,
         keep_attrs: bool | None = None,
         skipna: bool | None = None,
-    ) -> Self | dict[Hashable, Self]:
+    ) -> DataArray | dict[Hashable, DataArray]:
         """Index or indices of the maximum of the DataArray over one or more dimensions.
 
         If a sequence is passed to 'dim', then result returned as dict of DataArrays,
@@ -6761,13 +5768,13 @@ class DataArray(
         --------
         >>> array = xr.DataArray([0, 2, -1, 3], dims="x")
         >>> array.max()
-        <xarray.DataArray ()> Size: 8B
+        <xarray.DataArray ()>
         array(3)
         >>> array.argmax(...)
-        {'x': <xarray.DataArray ()> Size: 8B
+        {'x': <xarray.DataArray ()>
         array(3)}
         >>> array.isel(array.argmax(...))
-        <xarray.DataArray ()> Size: 8B
+        <xarray.DataArray ()>
         array(3)
 
         >>> array = xr.DataArray(
@@ -6775,35 +5782,35 @@ class DataArray(
         ...     dims=("x", "y", "z"),
         ... )
         >>> array.max(dim="x")
-        <xarray.DataArray (y: 3, z: 3)> Size: 72B
+        <xarray.DataArray (y: 3, z: 3)>
         array([[3, 3, 2],
                [3, 5, 2],
                [2, 3, 3]])
         Dimensions without coordinates: y, z
         >>> array.argmax(dim="x")
-        <xarray.DataArray (y: 3, z: 3)> Size: 72B
+        <xarray.DataArray (y: 3, z: 3)>
         array([[0, 1, 1],
                [0, 1, 0],
                [0, 1, 0]])
         Dimensions without coordinates: y, z
         >>> array.argmax(dim=["x"])
-        {'x': <xarray.DataArray (y: 3, z: 3)> Size: 72B
+        {'x': <xarray.DataArray (y: 3, z: 3)>
         array([[0, 1, 1],
                [0, 1, 0],
                [0, 1, 0]])
         Dimensions without coordinates: y, z}
         >>> array.max(dim=("x", "z"))
-        <xarray.DataArray (y: 3)> Size: 24B
+        <xarray.DataArray (y: 3)>
         array([3, 5, 3])
         Dimensions without coordinates: y
         >>> array.argmax(dim=["x", "z"])
-        {'x': <xarray.DataArray (y: 3)> Size: 24B
+        {'x': <xarray.DataArray (y: 3)>
         array([0, 1, 0])
-        Dimensions without coordinates: y, 'z': <xarray.DataArray (y: 3)> Size: 24B
+        Dimensions without coordinates: y, 'z': <xarray.DataArray (y: 3)>
         array([0, 1, 2])
         Dimensions without coordinates: y}
         >>> array.isel(array.argmax(dim=["x", "z"]))
-        <xarray.DataArray (y: 3)> Size: 24B
+        <xarray.DataArray (y: 3)>
         array([3, 5, 3])
         Dimensions without coordinates: y
         """
@@ -6821,10 +5828,9 @@ class DataArray(
         missing_dims: ErrorOptionsWithWarn = "raise",
         **queries_kwargs: Any,
     ) -> DataArray:
-        """Return a new data array indexed along the specified dimension(s).
-
-        The indexers are given as strings containing Python expressions to be
-        evaluated against the values in the array.
+        """Return a new data array indexed along the specified
+        dimension(s), where the indexers are given as strings containing
+        Python expressions to be evaluated against the values in the array.
 
         Parameters
         ----------
@@ -6874,14 +5880,15 @@ class DataArray(
         --------
         >>> da = xr.DataArray(np.arange(0, 5, 1), dims="x", name="a")
         >>> da
-        <xarray.DataArray 'a' (x: 5)> Size: 40B
+        <xarray.DataArray 'a' (x: 5)>
         array([0, 1, 2, 3, 4])
         Dimensions without coordinates: x
         >>> da.query(x="a > 2")
-        <xarray.DataArray 'a' (x: 2)> Size: 16B
+        <xarray.DataArray 'a' (x: 2)>
         array([3, 4])
         Dimensions without coordinates: x
         """
+
         ds = self._to_dataset_whole(shallow_copy=True)
         ds = ds.query(
             queries=queries,
@@ -6898,15 +5905,15 @@ class DataArray(
         func: Callable[..., Any],
         reduce_dims: Dims = None,
         skipna: bool = True,
-        p0: Mapping[str, float | DataArray] | None = None,
-        bounds: Mapping[str, tuple[float | DataArray, float | DataArray]] | None = None,
+        p0: dict[str, Any] | None = None,
+        bounds: dict[str, Any] | None = None,
         param_names: Sequence[str] | None = None,
-        errors: ErrorOptions = "raise",
         kwargs: dict[str, Any] | None = None,
     ) -> Dataset:
-        """Curve fitting optimization for arbitrary functions.
+        """
+        Curve fitting optimization for arbitrary functions.
 
-        Wraps :py:func:`scipy.optimize.curve_fit` with :py:func:`~xarray.apply_ufunc`.
+        Wraps `scipy.optimize.curve_fit` with `apply_ufunc`.
 
         Parameters
         ----------
@@ -6930,26 +5937,18 @@ class DataArray(
             Whether to skip missing values when fitting. Default is True.
         p0 : dict-like or None, optional
             Optional dictionary of parameter names to initial guesses passed to the
-            `curve_fit` `p0` arg. If the values are DataArrays, they will be appropriately
-            broadcast to the coordinates of the array. If none or only some parameters are
-            passed, the rest will be assigned initial values following the default scipy
-            behavior.
-        bounds : dict-like, optional
-            Optional dictionary of parameter names to tuples of bounding values passed to the
-            `curve_fit` `bounds` arg. If any of the bounds are DataArrays, they will be
-            appropriately broadcast to the coordinates of the array. If none or only some
-            parameters are passed, the rest will be unbounded following the default scipy
-            behavior.
+            `curve_fit` `p0` arg. If none or only some parameters are passed, the rest will
+            be assigned initial values following the default scipy behavior.
+        bounds : dict-like or None, optional
+            Optional dictionary of parameter names to bounding values passed to the
+            `curve_fit` `bounds` arg. If none or only some parameters are passed, the rest
+            will be unbounded following the default scipy behavior.
         param_names : sequence of Hashable or None, optional
             Sequence of names for the fittable parameters of `func`. If not supplied,
             this will be automatically determined by arguments of `func`. `param_names`
             should be manually supplied when fitting a function that takes a variable
             number of parameters.
-        errors : {"raise", "ignore"}, default: "raise"
-            If 'raise', any errors from the `scipy.optimize_curve_fit` optimization will
-            raise an exception. If 'ignore', the coefficients and covariances for the
-            coordinates where the fitting failed will be NaN.
-        kwargs : dict[str, Any], optional
+        **kwargs : optional
             Additional keyword arguments to passed to scipy curve_fit.
 
         Returns
@@ -6966,91 +5965,7 @@ class DataArray(
         --------
         DataArray.polyfit
         scipy.optimize.curve_fit
-        xarray.DataArray.xlm.modelfit
-            External method from `xarray-lmfit <https://xarray-lmfit.readthedocs.io/>`_
-            with more curve fitting functionality.
-
-        Examples
-        --------
-        Generate some exponentially decaying data, where the decay constant and amplitude are
-        different for different values of the coordinate ``x``:
-
-        >>> rng = np.random.default_rng(seed=0)
-        >>> def exp_decay(t, time_constant, amplitude):
-        ...     return np.exp(-t / time_constant) * amplitude
-        ...
-        >>> t = np.arange(11)
-        >>> da = xr.DataArray(
-        ...     np.stack(
-        ...         [
-        ...             exp_decay(t, 1, 0.1),
-        ...             exp_decay(t, 2, 0.2),
-        ...             exp_decay(t, 3, 0.3),
-        ...         ]
-        ...     )
-        ...     + rng.normal(size=(3, t.size)) * 0.01,
-        ...     coords={"x": [0, 1, 2], "time": t},
-        ... )
-        >>> da
-        <xarray.DataArray (x: 3, time: 11)> Size: 264B
-        array([[ 0.1012573 ,  0.0354669 ,  0.01993775,  0.00602771, -0.00352513,
-                 0.00428975,  0.01328788,  0.009562  , -0.00700381, -0.01264187,
-                -0.0062282 ],
-               [ 0.20041326,  0.09805582,  0.07138797,  0.03216692,  0.01974438,
-                 0.01097441,  0.00679441,  0.01015578,  0.01408826,  0.00093645,
-                 0.01501222],
-               [ 0.29334805,  0.21847449,  0.16305984,  0.11130396,  0.07164415,
-                 0.04744543,  0.03602333,  0.03129354,  0.01074885,  0.01284436,
-                 0.00910995]])
-        Coordinates:
-          * x        (x) int64 24B 0 1 2
-          * time     (time) int64 88B 0 1 2 3 4 5 6 7 8 9 10
-
-        Fit the exponential decay function to the data along the ``time`` dimension:
-
-        >>> fit_result = da.curvefit("time", exp_decay)
-        >>> fit_result["curvefit_coefficients"].sel(
-        ...     param="time_constant"
-        ... )  # doctest: +NUMBER
-        <xarray.DataArray 'curvefit_coefficients' (x: 3)> Size: 24B
-        array([1.05692036, 1.73549638, 2.94215771])
-        Coordinates:
-          * x        (x) int64 24B 0 1 2
-            param    <U13 52B 'time_constant'
-        >>> fit_result["curvefit_coefficients"].sel(param="amplitude")
-        <xarray.DataArray 'curvefit_coefficients' (x: 3)> Size: 24B
-        array([0.1005489 , 0.19631423, 0.30003579])
-        Coordinates:
-          * x        (x) int64 24B 0 1 2
-            param    <U13 52B 'amplitude'
-
-        An initial guess can also be given with the ``p0`` arg (although it does not make much
-        of a difference in this simple example). To have a different guess for different
-        coordinate points, the guess can be a DataArray. Here we use the same initial guess
-        for the amplitude but different guesses for the time constant:
-
-        >>> fit_result = da.curvefit(
-        ...     "time",
-        ...     exp_decay,
-        ...     p0={
-        ...         "amplitude": 0.2,
-        ...         "time_constant": xr.DataArray([1, 2, 3], coords=[da.x]),
-        ...     },
-        ... )
-        >>> fit_result["curvefit_coefficients"].sel(param="time_constant")
-        <xarray.DataArray 'curvefit_coefficients' (x: 3)> Size: 24B
-        array([1.0569213 , 1.73550052, 2.94215733])
-        Coordinates:
-          * x        (x) int64 24B 0 1 2
-            param    <U13 52B 'time_constant'
-        >>> fit_result["curvefit_coefficients"].sel(param="amplitude")
-        <xarray.DataArray 'curvefit_coefficients' (x: 3)> Size: 24B
-        array([0.10054889, 0.1963141 , 0.3000358 ])
-        Coordinates:
-          * x        (x) int64 24B 0 1 2
-            param    <U13 52B 'amplitude'
         """
-        # For DataArray, use the original implementation by converting to a dataset first
         return self._to_temp_dataset().curvefit(
             coords,
             func,
@@ -7059,17 +5974,15 @@ class DataArray(
             p0=p0,
             bounds=bounds,
             param_names=param_names,
-            errors=errors,
             kwargs=kwargs,
         )
 
     def drop_duplicates(
-        self,
+        self: T_DataArray,
         dim: Hashable | Iterable[Hashable],
-        *,
         keep: Literal["first", "last", False] = "first",
-    ) -> Self:
-        """Return a new DataArray with duplicate dimension values removed.
+    ) -> T_DataArray:
+        """Returns a new DataArray with duplicate dimension values removed.
 
         Parameters
         ----------
@@ -7098,47 +6011,47 @@ class DataArray(
         ...     coords={"x": np.array([0, 0, 1, 2, 3]), "y": np.array([0, 1, 2, 3, 3])},
         ... )
         >>> da
-        <xarray.DataArray (x: 5, y: 5)> Size: 200B
+        <xarray.DataArray (x: 5, y: 5)>
         array([[ 0,  1,  2,  3,  4],
                [ 5,  6,  7,  8,  9],
                [10, 11, 12, 13, 14],
                [15, 16, 17, 18, 19],
                [20, 21, 22, 23, 24]])
         Coordinates:
-          * x        (x) int64 40B 0 0 1 2 3
-          * y        (y) int64 40B 0 1 2 3 3
+          * x        (x) int64 0 0 1 2 3
+          * y        (y) int64 0 1 2 3 3
 
         >>> da.drop_duplicates(dim="x")
-        <xarray.DataArray (x: 4, y: 5)> Size: 160B
+        <xarray.DataArray (x: 4, y: 5)>
         array([[ 0,  1,  2,  3,  4],
                [10, 11, 12, 13, 14],
                [15, 16, 17, 18, 19],
                [20, 21, 22, 23, 24]])
         Coordinates:
-          * x        (x) int64 32B 0 1 2 3
-          * y        (y) int64 40B 0 1 2 3 3
+          * x        (x) int64 0 1 2 3
+          * y        (y) int64 0 1 2 3 3
 
         >>> da.drop_duplicates(dim="x", keep="last")
-        <xarray.DataArray (x: 4, y: 5)> Size: 160B
+        <xarray.DataArray (x: 4, y: 5)>
         array([[ 5,  6,  7,  8,  9],
                [10, 11, 12, 13, 14],
                [15, 16, 17, 18, 19],
                [20, 21, 22, 23, 24]])
         Coordinates:
-          * x        (x) int64 32B 0 1 2 3
-          * y        (y) int64 40B 0 1 2 3 3
+          * x        (x) int64 0 1 2 3
+          * y        (y) int64 0 1 2 3 3
 
         Drop all duplicate dimension values:
 
         >>> da.drop_duplicates(dim=...)
-        <xarray.DataArray (x: 4, y: 4)> Size: 128B
+        <xarray.DataArray (x: 4, y: 4)>
         array([[ 0,  1,  2,  3],
                [10, 11, 12, 13],
                [15, 16, 17, 18],
                [20, 21, 22, 23]])
         Coordinates:
-          * x        (x) int64 32B 0 1 2 3
-          * y        (y) int64 32B 0 1 2 3
+          * x        (x) int64 0 1 2 3
+          * y        (y) int64 0 1 2 3
         """
         deduplicated = self._to_temp_dataset().drop_duplicates(dim, keep=keep)
         return self._from_temp_dataset(deduplicated)
@@ -7150,7 +6063,7 @@ class DataArray(
         align_on: str | None = None,
         missing: Any | None = None,
         use_cftime: bool | None = None,
-    ) -> Self:
+    ) -> DataArray:
         """Convert the DataArray to another calendar.
 
         Only converts the individual timestamps, does not modify any data except
@@ -7169,7 +6082,7 @@ class DataArray(
         time part of the timestamps.
 
         Parameters
-        ----------
+        ---------
         calendar : str
             The target calendar name.
         dim : str
@@ -7256,32 +6169,6 @@ class DataArray(
             will be dropped as there are no equivalent dates in a standard calendar.
 
             This option is best used with data on a frequency coarser than daily.
-
-        Examples
-        --------
-        >>> da = xr.DataArray(
-        ...     [1.0, 2.0, 3.0, 4.0],
-        ...     dims="time",
-        ...     coords={"time": pd.date_range("2000-02-27", periods=4)},
-        ... )
-
-        The 29th of February doesn't exist in the ``"noleap"`` calendar, so it
-        is dropped:
-
-        >>> noleap = da.convert_calendar("noleap")
-        >>> noleap
-        <xarray.DataArray (time: 3)> Size: 24B
-        array([1., 2., 4.])
-        Coordinates:
-          * time     (time) object 24B 2000-02-27 00:00:00 ... 2000-03-01 00:00:00
-
-        Converting back, ``missing`` fills the dates that are not in the source:
-
-        >>> noleap.convert_calendar("standard", missing=np.nan)
-        <xarray.DataArray (time: 4)> Size: 32B
-        array([ 1.,  2., nan,  4.])
-        Coordinates:
-          * time     (time) datetime64[ns] 32B 2000-02-27 2000-02-28 ... 2000-03-01
         """
         return convert_calendar(
             self,
@@ -7296,7 +6183,7 @@ class DataArray(
         self,
         target: pd.DatetimeIndex | CFTimeIndex | DataArray,
         dim: str = "time",
-    ) -> Self:
+    ) -> DataArray:
         """Interpolates the DataArray to another calendar based on decimal year measure.
 
         Each timestamp in `source` and `target` are first converted to their decimal
@@ -7316,8 +6203,8 @@ class DataArray(
         dim : str
             The time coordinate name.
 
-        Returns
-        -------
+        Return
+        ------
         DataArray
             The source interpolated on the decimal years of target,
         """
@@ -7325,59 +6212,30 @@ class DataArray(
 
     def groupby(
         self,
-        group: GroupInput = None,
-        *,
-        squeeze: Literal[False] = False,
+        group: Hashable | DataArray | IndexVariable,
+        squeeze: bool = True,
         restore_coord_dims: bool = False,
-        eagerly_compute_group: Literal[False] | None = None,
-        **groupers: Grouper,
     ) -> DataArrayGroupBy:
-        """Return a DataArrayGroupBy object for performing grouped operations.
+        """Returns a DataArrayGroupBy object for performing grouped operations.
 
         Parameters
         ----------
-        group : str or DataArray or IndexVariable or sequence of hashable or mapping of hashable to Grouper
+        group : Hashable, DataArray or IndexVariable
             Array whose unique values should be used to group this array. If a
-            Hashable, must be the name of a coordinate contained in this dataarray. If a dictionary,
-            must map an existing variable name to a :py:class:`Grouper` instance.
-        squeeze : False
-            This argument is deprecated.
+            Hashable, must be the name of a coordinate contained in this dataarray.
+        squeeze : bool, default: True
+            If "group" is a dimension of any arrays in this dataset, `squeeze`
+            controls whether the subarrays have a dimension of length 1 along
+            that dimension or if the dimension is squeezed out.
         restore_coord_dims : bool, default: False
             If True, also restore the dimension order of multi-dimensional
             coordinates.
-        eagerly_compute_group: bool, optional
-            This argument is deprecated.
-        **groupers : Mapping of str to Grouper or Resampler
-            Mapping of variable name to group by to :py:class:`Grouper` or :py:class:`Resampler` object.
-            One of ``group`` or ``groupers`` must be provided.
-            Only a single ``grouper`` is allowed at present.
 
         Returns
         -------
         grouped : DataArrayGroupBy
             A `DataArrayGroupBy` object patterned after `pandas.GroupBy` that can be
             iterated over in the form of `(unique_value, grouped_array)` pairs.
-
-        See Also
-        --------
-        :ref:`groupby`
-            Users guide explanation of how to group and bin data.
-
-        pandas.DataFrame.groupby
-        DataArray.groupby_bins
-        Dataset.groupby
-        core.groupby.DataArrayGroupBy
-        DataArray.coarsen
-        Dataset.resample
-        DataArray.resample
-
-        Notes
-        -----
-        :doc:`xarray-tutorial:intermediate/computation/01-high-level-computation-patterns`
-            Tutorial on :py:func:`~xarray.DataArray.Groupby` for windowed computation
-
-        :doc:`xarray-tutorial:fundamentals/03.2_groupby_with_xarray`
-            Tutorial on :py:func:`~xarray.DataArray.Groupby` demonstrating reductions, transformation and comparison with :py:func:`~xarray.DataArray.resample`
 
         Examples
         --------
@@ -7389,100 +6247,54 @@ class DataArray(
         ...     dims="time",
         ... )
         >>> da
-        <xarray.DataArray (time: 1827)> Size: 15kB
+        <xarray.DataArray (time: 1827)>
         array([0.000e+00, 1.000e+00, 2.000e+00, ..., 1.824e+03, 1.825e+03,
-               1.826e+03], shape=(1827,))
+               1.826e+03])
         Coordinates:
-          * time     (time) datetime64[us] 15kB 2000-01-01 2000-01-02 ... 2004-12-31
-        >>> da.groupby("time.day_of_year") - da.groupby("time.day_of_year").mean("time")
-        <xarray.DataArray (time: 1827)> Size: 15kB
-        array([-730.8, -730.8, -730.8, ...,  730.2,  730.2,  730.5], shape=(1827,))
+          * time     (time) datetime64[ns] 2000-01-01 2000-01-02 ... 2004-12-31
+        >>> da.groupby("time.dayofyear") - da.groupby("time.dayofyear").mean("time")
+        <xarray.DataArray (time: 1827)>
+        array([-730.8, -730.8, -730.8, ...,  730.2,  730.2,  730.5])
         Coordinates:
-          * time         (time) datetime64[us] 15kB 2000-01-01 2000-01-02 ... 2004-12-31
-            day_of_year  (time) int64 15kB 1 2 3 4 5 6 7 ... 360 361 362 363 364 365 366
+          * time       (time) datetime64[ns] 2000-01-01 2000-01-02 ... 2004-12-31
+            dayofyear  (time) int64 1 2 3 4 5 6 7 8 ... 359 360 361 362 363 364 365 366
 
-        Use a ``Grouper`` object to be more explicit
-
-        >>> da.coords["day_of_year"] = da.time.dt.day_of_year
-        >>> da.groupby(day_of_year=xr.groupers.UniqueGrouper()).mean()
-        <xarray.DataArray (day_of_year: 366)> Size: 3kB
-        array([ 730.8,  731.8,  732.8, ..., 1093.8, 1094.8, 1095.5])
-        Coordinates:
-          * day_of_year  (day_of_year) int64 3kB 1 2 3 4 5 6 ... 361 362 363 364 365 366
-
-        >>> da = xr.DataArray(
-        ...     data=np.arange(12).reshape((4, 3)),
-        ...     dims=("x", "y"),
-        ...     coords={"x": [10, 20, 30, 40], "letters": ("x", list("abba"))},
-        ... )
-
-        Grouping by a single variable is easy
-
-        >>> da.groupby("letters")
-        <DataArrayGroupBy, grouped over 1 grouper(s), 2 groups in total:
-            'letters': UniqueGrouper('letters'), 2/2 groups with labels 'a', 'b'>
-
-        Execute a reduction
-
-        >>> da.groupby("letters").sum()
-        <xarray.DataArray (letters: 2, y: 3)> Size: 48B
-        array([[ 9, 11, 13],
-               [ 9, 11, 13]])
-        Coordinates:
-          * letters  (letters) object 16B 'a' 'b'
-        Dimensions without coordinates: y
-
-        Grouping by multiple variables
-
-        >>> da.groupby(["letters", "x"])
-        <DataArrayGroupBy, grouped over 2 grouper(s), 8 groups in total:
-            'letters': UniqueGrouper('letters'), 2/2 groups with labels 'a', 'b'
-            'x': UniqueGrouper('x'), 4/4 groups with labels 10, 20, 30, 40>
-
-        Use Grouper objects to express more complicated GroupBy operations
-
-        >>> from xarray.groupers import BinGrouper, UniqueGrouper
-        >>>
-        >>> da.groupby(x=BinGrouper(bins=[5, 15, 25]), letters=UniqueGrouper()).sum()
-        <xarray.DataArray (x_bins: 2, letters: 2, y: 3)> Size: 96B
-        array([[[ 0.,  1.,  2.],
-                [nan, nan, nan]],
-        <BLANKLINE>
-               [[nan, nan, nan],
-                [ 3.,  4.,  5.]]])
-        Coordinates:
-          * x_bins   (x_bins) interval[int64, right] 32B (5, 15] (15, 25]
-          * letters  (letters) object 16B 'a' 'b'
-        Dimensions without coordinates: y
+        See Also
+        --------
+        DataArray.groupby_bins
+        Dataset.groupby
+        core.groupby.DataArrayGroupBy
+        pandas.DataFrame.groupby
         """
-        from xarray.core.groupby import (
-            DataArrayGroupBy,
-            _parse_group_and_groupers,
-            _validate_groupby_squeeze,
+        from xarray.core.groupby import DataArrayGroupBy
+
+        # While we don't generally check the type of every arg, passing
+        # multiple dimensions as multiple arguments is common enough, and the
+        # consequences hidden enough (strings evaluate as true) to warrant
+        # checking here.
+        # A future version could make squeeze kwarg only, but would face
+        # backward-compat issues.
+        if not isinstance(squeeze, bool):
+            raise TypeError(
+                f"`squeeze` must be True or False, but {squeeze} was supplied"
+            )
+
+        return DataArrayGroupBy(
+            self, group, squeeze=squeeze, restore_coord_dims=restore_coord_dims
         )
 
-        _validate_groupby_squeeze(squeeze)
-        rgroupers = _parse_group_and_groupers(
-            self, group, groupers, eagerly_compute_group=eagerly_compute_group
-        )
-        return DataArrayGroupBy(self, rgroupers, restore_coord_dims=restore_coord_dims)
-
-    @_deprecate_positional_args("v2026.12.0")
     def groupby_bins(
         self,
         group: Hashable | DataArray | IndexVariable,
-        bins: Bins,
-        *,
+        bins: ArrayLike,
         right: bool = True,
         labels: ArrayLike | Literal[False] | None = None,
         precision: int = 3,
         include_lowest: bool = False,
-        squeeze: Literal[False] = False,
+        squeeze: bool = True,
         restore_coord_dims: bool = False,
-        duplicates: Literal["raise", "drop"] = "raise",
-        eagerly_compute_group: Literal[False] | None = None,
     ) -> DataArrayGroupBy:
-        """Return a DataArrayGroupBy object for performing grouped operations.
+        """Returns a DataArrayGroupBy object for performing grouped operations.
 
         Rather than using all unique values of `group`, the values are discretized
         first by applying `pandas.cut` [1]_ to `group`.
@@ -7510,15 +6322,13 @@ class DataArray(
             The precision at which to store and display the bins labels.
         include_lowest : bool, default: False
             Whether the first interval should be left-inclusive or not.
-        squeeze : False
-            This argument is deprecated.
+        squeeze : bool, default: True
+            If "group" is a dimension of any arrays in this dataset, `squeeze`
+            controls whether the subarrays have a dimension of length 1 along
+            that dimension or if the dimension is squeezed out.
         restore_coord_dims : bool, default: False
             If True, also restore the dimension order of multi-dimensional
             coordinates.
-        duplicates : {"raise", "drop"}, default: "raise"
-            If bin edges are not unique, raise ValueError or drop non-uniques.
-        eagerly_compute_group: bool, optional
-            This argument is deprecated.
 
         Returns
         -------
@@ -7530,8 +6340,6 @@ class DataArray(
 
         See Also
         --------
-        :ref:`groupby`
-            Users guide explanation of how to group and bin data.
         DataArray.groupby
         Dataset.groupby_bins
         core.groupby.DataArrayGroupBy
@@ -7539,35 +6347,27 @@ class DataArray(
 
         References
         ----------
-        .. [1] https://pandas.pydata.org/pandas-docs/stable/reference/api/pandas.cut.html
+        .. [1] http://pandas.pydata.org/pandas-docs/stable/generated/pandas.cut.html
         """
-        from xarray.core.groupby import (
-            DataArrayGroupBy,
-            ResolvedGrouper,
-            _validate_groupby_squeeze,
-        )
-        from xarray.groupers import BinGrouper
-
-        _validate_groupby_squeeze(squeeze)
-        grouper = BinGrouper(
-            bins=bins,
-            right=right,
-            labels=labels,
-            precision=precision,
-            include_lowest=include_lowest,
-        )
-        rgrouper = ResolvedGrouper(
-            grouper, group, self, eagerly_compute_group=eagerly_compute_group
-        )
+        from xarray.core.groupby import DataArrayGroupBy
 
         return DataArrayGroupBy(
             self,
-            (rgrouper,),
+            group,
+            squeeze=squeeze,
+            bins=bins,
             restore_coord_dims=restore_coord_dims,
+            cut_kwargs={
+                "right": right,
+                "labels": labels,
+                "precision": precision,
+                "include_lowest": include_lowest,
+            },
         )
 
     def weighted(self, weights: DataArray) -> DataArrayWeighted:
-        """Weighted DataArray operations.
+        """
+        Weighted DataArray operations.
 
         Parameters
         ----------
@@ -7576,26 +6376,20 @@ class DataArray(
             Each value in the data contributes to the reduction operation
             according to its associated weight.
 
-        Returns
-        -------
-        computation.weighted.DataArrayWeighted
-
-        See Also
-        --------
-        Dataset.weighted
-
-        :ref:`compute.weighted`
-            User guide on weighted array reduction using :py:func:`~xarray.DataArray.weighted`
-
         Notes
         -----
         ``weights`` must be a DataArray and cannot contain missing values.
         Missing values can be replaced by ``weights.fillna(0)``.
 
-        :doc:`xarray-tutorial:fundamentals/03.4_weighted`
-            Tutorial on Weighted Reduction using :py:func:`~xarray.DataArray.weighted`
+        Returns
+        -------
+        core.weighted.DataArrayWeighted
+
+        See Also
+        --------
+        Dataset.weighted
         """
-        from xarray.computation.weighted import DataArrayWeighted
+        from xarray.core.weighted import DataArrayWeighted
 
         return DataArrayWeighted(self, weights)
 
@@ -7606,7 +6400,8 @@ class DataArray(
         center: bool | Mapping[Any, bool] = False,
         **window_kwargs: int,
     ) -> DataArrayRolling:
-        """Return a rolling window object for DataArrays.
+        """
+        Rolling window object for DataArrays.
 
         Parameters
         ----------
@@ -7618,21 +6413,14 @@ class DataArray(
             (otherwise result is NA). The default, None, is equivalent to
             setting min_periods equal to the size of the window.
         center : bool or Mapping to int, default: False
-            Set the labels at the center of the window. The default, False,
-            sets the labels at the right edge of the window.
+            Set the labels at the center of the window.
         **window_kwargs : optional
             The keyword arguments form of ``dim``.
             One of dim or window_kwargs must be provided.
 
         Returns
         -------
-        computation.rolling.DataArrayRolling
-
-        See Also
-        --------
-        DataArray.cumulative
-        Dataset.rolling
-        computation.rolling.DataArrayRolling
+        core.rolling.DataArrayRolling
 
         Examples
         --------
@@ -7650,102 +6438,33 @@ class DataArray(
         ...     dims="time",
         ... )
         >>> da
-        <xarray.DataArray (time: 12)> Size: 96B
+        <xarray.DataArray (time: 12)>
         array([ 0.,  1.,  2.,  3.,  4.,  5.,  6.,  7.,  8.,  9., 10., 11.])
         Coordinates:
-          * time     (time) datetime64[us] 96B 1999-12-15 2000-01-15 ... 2000-11-15
+          * time     (time) datetime64[ns] 1999-12-15 2000-01-15 ... 2000-11-15
         >>> da.rolling(time=3, center=True).mean()
-        <xarray.DataArray (time: 12)> Size: 96B
+        <xarray.DataArray (time: 12)>
         array([nan,  1.,  2.,  3.,  4.,  5.,  6.,  7.,  8.,  9., 10., nan])
         Coordinates:
-          * time     (time) datetime64[us] 96B 1999-12-15 2000-01-15 ... 2000-11-15
+          * time     (time) datetime64[ns] 1999-12-15 2000-01-15 ... 2000-11-15
 
         Remove the NaNs using ``dropna()``:
 
         >>> da.rolling(time=3, center=True).mean().dropna("time")
-        <xarray.DataArray (time: 10)> Size: 80B
+        <xarray.DataArray (time: 10)>
         array([ 1.,  2.,  3.,  4.,  5.,  6.,  7.,  8.,  9., 10.])
         Coordinates:
-          * time     (time) datetime64[us] 80B 2000-01-15 2000-02-15 ... 2000-10-15
-        """
-        from xarray.computation.rolling import DataArrayRolling
-
-        dim = either_dict_or_kwargs(dim, window_kwargs, "rolling")
-        return DataArrayRolling(self, dim, min_periods=min_periods, center=center)
-
-    def cumulative(
-        self,
-        dim: str | Iterable[Hashable],
-        min_periods: int = 1,
-    ) -> DataArrayRolling:
-        """Return an accumulating object for DataArrays.
-
-        Parameters
-        ----------
-        dim : iterable of hashable
-            The name(s) of the dimensions to create the cumulative window along
-        min_periods : int, default: 1
-            Minimum number of observations in window required to have a value
-            (otherwise result is NA). The default is 1 (note this is different
-            from ``Rolling``, whose default is the size of the window).
-
-        Returns
-        -------
-        computation.rolling.DataArrayRolling
+          * time     (time) datetime64[ns] 2000-01-15 2000-02-15 ... 2000-10-15
 
         See Also
         --------
-        DataArray.rolling
-        Dataset.cumulative
-        computation.rolling.DataArrayRolling
-
-        Examples
-        --------
-        Create rolling seasonal average of monthly data e.g. DJF, JFM, ..., SON:
-
-        >>> da = xr.DataArray(
-        ...     np.linspace(0, 11, num=12),
-        ...     coords=[
-        ...         pd.date_range(
-        ...             "1999-12-15",
-        ...             periods=12,
-        ...             freq=pd.DateOffset(months=1),
-        ...         )
-        ...     ],
-        ...     dims="time",
-        ... )
-
-        >>> da
-        <xarray.DataArray (time: 12)> Size: 96B
-        array([ 0.,  1.,  2.,  3.,  4.,  5.,  6.,  7.,  8.,  9., 10., 11.])
-        Coordinates:
-          * time     (time) datetime64[us] 96B 1999-12-15 2000-01-15 ... 2000-11-15
-
-        >>> da.cumulative("time").sum()
-        <xarray.DataArray (time: 12)> Size: 96B
-        array([ 0.,  1.,  3.,  6., 10., 15., 21., 28., 36., 45., 55., 66.])
-        Coordinates:
-          * time     (time) datetime64[us] 96B 1999-12-15 2000-01-15 ... 2000-11-15
+        core.rolling.DataArrayRolling
+        Dataset.rolling
         """
-        from xarray.computation.rolling import DataArrayRolling
+        from xarray.core.rolling import DataArrayRolling
 
-        # Could we abstract this "normalize and check 'dim'" logic? It's currently shared
-        # with the same method in Dataset.
-        if isinstance(dim, str):
-            if dim not in self.dims:
-                raise ValueError(
-                    f"Dimension {dim} not found in data dimensions: {self.dims}"
-                )
-            dim = {dim: self.sizes[dim]}
-        else:
-            missing_dims = set(dim) - set(self.dims)
-            if missing_dims:
-                raise ValueError(
-                    f"Dimensions {missing_dims} not found in data dimensions: {self.dims}"
-                )
-            dim = {d: self.sizes[d] for d in dim}
-
-        return DataArrayRolling(self, dim, min_periods=min_periods, center=False)
+        dim = either_dict_or_kwargs(dim, window_kwargs, "rolling")
+        return DataArrayRolling(self, dim, min_periods=min_periods, center=center)
 
     def coarsen(
         self,
@@ -7755,7 +6474,8 @@ class DataArray(
         coord_func: str | Callable | Mapping[Any, str | Callable] = "mean",
         **window_kwargs: int,
     ) -> DataArrayCoarsen:
-        """Coarsen object for DataArrays.
+        """
+        Coarsen object for DataArrays.
 
         Parameters
         ----------
@@ -7772,27 +6492,11 @@ class DataArray(
 
         Returns
         -------
-        computation.rolling.DataArrayCoarsen
-
-        See Also
-        --------
-        computation.rolling.DataArrayCoarsen
-        Dataset.coarsen
-
-        :ref:`reshape.coarsen`
-            User guide describing :py:func:`~xarray.DataArray.coarsen`
-
-        :ref:`compute.coarsen`
-            User guide on block aggregation :py:func:`~xarray.DataArray.coarsen`
-
-        Notes
-        -----
-        :doc:`xarray-tutorial:fundamentals/03.3_windowed`
-            Tutorial on windowed computation using :py:func:`~xarray.DataArray.coarsen`
+        core.rolling.DataArrayCoarsen
 
         Examples
         --------
-        Coarsen the long time series by averaging over every three days.
+        Coarsen the long time series by averaging over every four days.
 
         >>> da = xr.DataArray(
         ...     np.linspace(0, 364, num=364),
@@ -7800,88 +6504,33 @@ class DataArray(
         ...     coords={"time": pd.date_range("1999-12-15", periods=364)},
         ... )
         >>> da  # +doctest: ELLIPSIS
-        <xarray.DataArray (time: 364)> Size: 3kB
+        <xarray.DataArray (time: 364)>
         array([  0.        ,   1.00275482,   2.00550964,   3.00826446,
                  4.01101928,   5.0137741 ,   6.01652893,   7.01928375,
                  8.02203857,   9.02479339,  10.02754821,  11.03030303,
-                12.03305785,  13.03581267,  14.03856749,  15.04132231,
-                16.04407713,  17.04683196,  18.04958678,  19.0523416 ,
-                20.05509642,  21.05785124,  22.06060606,  23.06336088,
-                24.0661157 ,  25.06887052,  26.07162534,  27.07438017,
-                28.07713499,  29.07988981,  30.08264463,  31.08539945,
-                32.08815427,  33.09090909,  34.09366391,  35.09641873,
-                36.09917355,  37.10192837,  38.1046832 ,  39.10743802,
-                40.11019284,  41.11294766,  42.11570248,  43.1184573 ,
-                44.12121212,  45.12396694,  46.12672176,  47.12947658,
-                48.1322314 ,  49.13498623,  50.13774105,  51.14049587,
-                52.14325069,  53.14600551,  54.14876033,  55.15151515,
-                56.15426997,  57.15702479,  58.15977961,  59.16253444,
-                60.16528926,  61.16804408,  62.1707989 ,  63.17355372,
-                64.17630854,  65.17906336,  66.18181818,  67.184573  ,
-                68.18732782,  69.19008264,  70.19283747,  71.19559229,
-                72.19834711,  73.20110193,  74.20385675,  75.20661157,
-                76.20936639,  77.21212121,  78.21487603,  79.21763085,
         ...
-               284.78236915, 285.78512397, 286.78787879, 287.79063361,
-               288.79338843, 289.79614325, 290.79889807, 291.80165289,
-               292.80440771, 293.80716253, 294.80991736, 295.81267218,
-               296.815427  , 297.81818182, 298.82093664, 299.82369146,
-               300.82644628, 301.8292011 , 302.83195592, 303.83471074,
-               304.83746556, 305.84022039, 306.84297521, 307.84573003,
-               308.84848485, 309.85123967, 310.85399449, 311.85674931,
-               312.85950413, 313.86225895, 314.86501377, 315.8677686 ,
-               316.87052342, 317.87327824, 318.87603306, 319.87878788,
-               320.8815427 , 321.88429752, 322.88705234, 323.88980716,
-               324.89256198, 325.8953168 , 326.89807163, 327.90082645,
-               328.90358127, 329.90633609, 330.90909091, 331.91184573,
-               332.91460055, 333.91735537, 334.92011019, 335.92286501,
-               336.92561983, 337.92837466, 338.93112948, 339.9338843 ,
-               340.93663912, 341.93939394, 342.94214876, 343.94490358,
-               344.9476584 , 345.95041322, 346.95316804, 347.95592287,
-               348.95867769, 349.96143251, 350.96418733, 351.96694215,
-               352.96969697, 353.97245179, 354.97520661, 355.97796143,
                356.98071625, 357.98347107, 358.9862259 , 359.98898072,
                360.99173554, 361.99449036, 362.99724518, 364.        ])
         Coordinates:
-          * time     (time) datetime64[us] 3kB 1999-12-15 1999-12-16 ... 2000-12-12
+          * time     (time) datetime64[ns] 1999-12-15 1999-12-16 ... 2000-12-12
         >>> da.coarsen(time=3, boundary="trim").mean()  # +doctest: ELLIPSIS
-        <xarray.DataArray (time: 121)> Size: 968B
+        <xarray.DataArray (time: 121)>
         array([  1.00275482,   4.01101928,   7.01928375,  10.02754821,
                 13.03581267,  16.04407713,  19.0523416 ,  22.06060606,
                 25.06887052,  28.07713499,  31.08539945,  34.09366391,
-                37.10192837,  40.11019284,  43.1184573 ,  46.12672176,
-                49.13498623,  52.14325069,  55.15151515,  58.15977961,
-                61.16804408,  64.17630854,  67.184573  ,  70.19283747,
-                73.20110193,  76.20936639,  79.21763085,  82.22589532,
-                85.23415978,  88.24242424,  91.25068871,  94.25895317,
-                97.26721763, 100.27548209, 103.28374656, 106.29201102,
-               109.30027548, 112.30853994, 115.31680441, 118.32506887,
-               121.33333333, 124.3415978 , 127.34986226, 130.35812672,
-               133.36639118, 136.37465565, 139.38292011, 142.39118457,
-               145.39944904, 148.4077135 , 151.41597796, 154.42424242,
-               157.43250689, 160.44077135, 163.44903581, 166.45730028,
-               169.46556474, 172.4738292 , 175.48209366, 178.49035813,
-               181.49862259, 184.50688705, 187.51515152, 190.52341598,
-               193.53168044, 196.5399449 , 199.54820937, 202.55647383,
-               205.56473829, 208.57300275, 211.58126722, 214.58953168,
-               217.59779614, 220.60606061, 223.61432507, 226.62258953,
-               229.63085399, 232.63911846, 235.64738292, 238.65564738,
-               241.66391185, 244.67217631, 247.68044077, 250.68870523,
-               253.6969697 , 256.70523416, 259.71349862, 262.72176309,
-               265.73002755, 268.73829201, 271.74655647, 274.75482094,
-               277.7630854 , 280.77134986, 283.77961433, 286.78787879,
-               289.79614325, 292.80440771, 295.81267218, 298.82093664,
-               301.8292011 , 304.83746556, 307.84573003, 310.85399449,
-               313.86225895, 316.87052342, 319.87878788, 322.88705234,
-               325.8953168 , 328.90358127, 331.91184573, 334.92011019,
-               337.92837466, 340.93663912, 343.94490358, 346.95316804,
+        ...
                349.96143251, 352.96969697, 355.97796143, 358.9862259 ,
                361.99449036])
         Coordinates:
-          * time     (time) datetime64[us] 968B 1999-12-16 1999-12-19 ... 2000-12-10
+          * time     (time) datetime64[ns] 1999-12-16 1999-12-19 ... 2000-12-10
         >>>
+
+        See Also
+        --------
+        core.rolling.DataArrayCoarsen
+        Dataset.coarsen
         """
-        from xarray.computation.rolling import DataArrayCoarsen
+        from xarray.core.rolling import DataArrayCoarsen
 
         dim = either_dict_or_kwargs(dim, window_kwargs, "coarsen")
         return DataArrayCoarsen(
@@ -7894,17 +6543,19 @@ class DataArray(
 
     def resample(
         self,
-        indexer: Mapping[Hashable, ResampleCompatible | Resampler] | None = None,
-        *,
+        indexer: Mapping[Any, str] | None = None,
         skipna: bool | None = None,
         closed: SideOptions | None = None,
         label: SideOptions | None = None,
+        base: int | None = None,
         offset: pd.Timedelta | datetime.timedelta | str | None = None,
         origin: str | DatetimeLike = "start_day",
+        keep_attrs: bool | None = None,
+        loffset: datetime.timedelta | str | None = None,
         restore_coord_dims: bool | None = None,
-        **indexer_kwargs: ResampleCompatible | Resampler,
+        **indexer_kwargs: str,
     ) -> DataArrayResample:
-        """Return a Resample object for performing resampling operations.
+        """Returns a Resample object for performing resampling operations.
 
         Handles both downsampling and upsampling. The resampled
         dimension must be a datetime-like coordinate. If any intervals
@@ -7913,7 +6564,7 @@ class DataArray(
 
         Parameters
         ----------
-        indexer : Mapping of Hashable to str, datetime.timedelta, pd.Timedelta, pd.DateOffset, or Resampler, optional
+        indexer : Mapping of Hashable to str, optional
             Mapping from the dimension name to resample frequency [1]_. The
             dimension must be datetime-like.
         skipna : bool, optional
@@ -7922,6 +6573,10 @@ class DataArray(
             Side of each interval to treat as closed.
         label : {"left", "right"}, optional
             Side of each interval to use for labeling.
+        base : int, optional
+            For frequencies that evenly subdivide 1 day, the "origin" of the
+            aggregated intervals. For example, for "24H" frequency, base could
+            range from 0 through 23.
         origin : {'epoch', 'start', 'start_day', 'end', 'end_day'}, pd.Timestamp, datetime.datetime, np.datetime64, or cftime.datetime, default 'start_day'
             The datetime on which to adjust the grouping. The timezone of origin
             must match the timezone of the index.
@@ -7934,10 +6589,13 @@ class DataArray(
             - 'end_day': `origin` is the ceiling midnight of the last day
         offset : pd.Timedelta, datetime.timedelta, or str, default is None
             An offset timedelta added to the origin.
+        loffset : timedelta or str, optional
+            Offset used to adjust the resampled time labels. Some pandas date
+            offset strings are supported.
         restore_coord_dims : bool, optional
             If True, also restore the dimension order of multi-dimensional
             coordinates.
-        **indexer_kwargs : str, datetime.timedelta, pd.Timedelta, pd.DateOffset, or Resampler
+        **indexer_kwargs : str
             The keyword arguments form of ``indexer``.
             One of indexer or indexer_kwargs must be provided.
 
@@ -7945,16 +6603,6 @@ class DataArray(
         -------
         resampled : core.resample.DataArrayResample
             This object resampled.
-
-        See Also
-        --------
-        Dataset.resample
-        pandas.Series.resample
-        pandas.DataFrame.resample
-
-        References
-        ----------
-        .. [1] https://pandas.pydata.org/pandas-docs/stable/user_guide/timeseries.html#offset-aliases
 
         Examples
         --------
@@ -7972,63 +6620,46 @@ class DataArray(
         ...     dims="time",
         ... )
         >>> da
-        <xarray.DataArray (time: 12)> Size: 96B
+        <xarray.DataArray (time: 12)>
         array([ 0.,  1.,  2.,  3.,  4.,  5.,  6.,  7.,  8.,  9., 10., 11.])
         Coordinates:
-          * time     (time) datetime64[us] 96B 1999-12-15 2000-01-15 ... 2000-11-15
+          * time     (time) datetime64[ns] 1999-12-15 2000-01-15 ... 2000-11-15
         >>> da.resample(time="QS-DEC").mean()
-        <xarray.DataArray (time: 4)> Size: 32B
+        <xarray.DataArray (time: 4)>
         array([ 1.,  4.,  7., 10.])
         Coordinates:
-          * time     (time) datetime64[us] 32B 1999-12-01 2000-03-01 ... 2000-09-01
+          * time     (time) datetime64[ns] 1999-12-01 2000-03-01 2000-06-01 2000-09-01
 
         Upsample monthly time-series data to daily data:
 
         >>> da.resample(time="1D").interpolate("linear")  # +doctest: ELLIPSIS
-        <xarray.DataArray (time: 337)> Size: 3kB
+        <xarray.DataArray (time: 337)>
         array([ 0.        ,  0.03225806,  0.06451613,  0.09677419,  0.12903226,
                 0.16129032,  0.19354839,  0.22580645,  0.25806452,  0.29032258,
                 0.32258065,  0.35483871,  0.38709677,  0.41935484,  0.4516129 ,
-                0.48387097,  0.51612903,  0.5483871 ,  0.58064516,  0.61290323,
-                0.64516129,  0.67741935,  0.70967742,  0.74193548,  0.77419355,
-                0.80645161,  0.83870968,  0.87096774,  0.90322581,  0.93548387,
-                0.96774194,  1.        ,  ...,
-                9.        ,  9.03333333,  9.06666667,  9.1       ,  9.13333333,
-                9.16666667,  9.2       ,  9.23333333,  9.26666667,  9.3       ,
-                9.33333333,  9.36666667,  9.4       ,  9.43333333,  9.46666667,
-                9.5       ,  9.53333333,  9.56666667,  9.6       ,  9.63333333,
-                9.66666667,  9.7       ,  9.73333333,  9.76666667,  9.8       ,
-                9.83333333,  9.86666667,  9.9       ,  9.93333333,  9.96666667,
-               10.        , 10.03225806, 10.06451613, 10.09677419, 10.12903226,
-               10.16129032, 10.19354839, 10.22580645, 10.25806452, 10.29032258,
-               10.32258065, 10.35483871, 10.38709677, 10.41935484, 10.4516129 ,
-               10.48387097, 10.51612903, 10.5483871 , 10.58064516, 10.61290323,
-               10.64516129, 10.67741935, 10.70967742, 10.74193548, 10.77419355,
+        ...
                10.80645161, 10.83870968, 10.87096774, 10.90322581, 10.93548387,
                10.96774194, 11.        ])
         Coordinates:
-          * time     (time) datetime64[us] 3kB 1999-12-15 1999-12-16 ... 2000-11-15
+          * time     (time) datetime64[ns] 1999-12-15 1999-12-16 ... 2000-11-15
 
         Limit scope of upsampling method
 
         >>> da.resample(time="1D").nearest(tolerance="1D")
-        <xarray.DataArray (time: 337)> Size: 3kB
-        array([ 0.,  0., nan, nan, nan, nan, nan, nan, nan, nan, nan, nan, nan,
-               nan, nan, nan, nan, nan, nan, nan, nan, nan, nan, nan, nan, nan,
-               nan, nan, nan, nan,  1.,  1.,  1., nan, nan, nan, nan, nan, nan,
-               nan, nan, nan, nan, nan, nan, nan, nan, nan, nan, nan, nan, nan,
-               nan, nan, nan, nan, nan, nan, nan, nan, nan,  2.,  2.,  2., nan,
-               nan, nan, nan, nan, nan, nan, nan, nan, nan, nan, nan, nan, nan,
-               nan, nan, nan, nan, nan, nan, nan, nan, nan, nan, nan, nan,  3.,
-                3.,  3., nan, nan, nan, nan, nan, nan, nan, nan, nan, nan, nan,
-               nan, nan, nan, nan, nan, nan, nan, nan, nan, nan, nan, nan, nan,
-               nan, nan, nan, nan,  4.,  4.,  4., nan, nan, nan, nan, nan, ...,
-               nan, nan, nan, nan, nan, nan, nan, nan, nan, nan, nan, nan, nan,
-               nan, nan, nan, nan, nan, 10., 10., 10., nan, nan, nan, nan, nan,
-               nan, nan, nan, nan, nan, nan, nan, nan, nan, nan, nan, nan, nan,
-               nan, nan, nan, nan, nan, nan, nan, nan, nan, nan, 11., 11.])
+        <xarray.DataArray (time: 337)>
+        array([ 0.,  0., nan, ..., nan, 11., 11.])
         Coordinates:
-          * time     (time) datetime64[us] 3kB 1999-12-15 1999-12-16 ... 2000-11-15
+          * time     (time) datetime64[ns] 1999-12-15 1999-12-16 ... 2000-11-15
+
+        See Also
+        --------
+        Dataset.resample
+        pandas.Series.resample
+        pandas.DataFrame.resample
+
+        References
+        ----------
+        .. [1] http://pandas.pydata.org/pandas-docs/stable/timeseries.html#offset-aliases
         """
         from xarray.core.resample import DataArrayResample
 
@@ -8038,98 +6669,15 @@ class DataArray(
             skipna=skipna,
             closed=closed,
             label=label,
+            base=base,
             offset=offset,
             origin=origin,
+            keep_attrs=keep_attrs,
+            loffset=loffset,
             restore_coord_dims=restore_coord_dims,
             **indexer_kwargs,
         )
 
-    def to_dask_dataframe(
-        self,
-        dim_order: Sequence[Hashable] | None = None,
-        set_index: bool = False,
-    ) -> DaskDataFrame:
-        """Convert this array into a dask.dataframe.DataFrame.
-
-        Parameters
-        ----------
-        dim_order : Sequence of Hashable or None , optional
-            Hierarchical dimension order for the resulting dataframe.
-            Array content is transposed to this order and then written out as flat
-            vectors in contiguous order, so the last dimension in this list
-            will be contiguous in the resulting DataFrame. This has a major influence
-            on which operations are efficient on the resulting dask dataframe.
-        set_index : bool, default: False
-            If set_index=True, the dask DataFrame is indexed by this dataset's
-            coordinate. Since dask DataFrames do not support multi-indexes,
-            set_index only works if the dataset only contains one dimension.
-
-        Returns
-        -------
-        dask.dataframe.DataFrame
-
-        Examples
-        --------
-        >>> da = xr.DataArray(
-        ...     np.arange(4 * 2 * 2).reshape(4, 2, 2),
-        ...     dims=("time", "lat", "lon"),
-        ...     coords={
-        ...         "time": np.arange(4),
-        ...         "lat": [-30, -20],
-        ...         "lon": [120, 130],
-        ...     },
-        ...     name="eg_dataarray",
-        ...     attrs={"units": "Celsius", "description": "Random temperature data"},
-        ... )
-        >>> da.to_dask_dataframe(["lat", "lon", "time"]).compute()
-            lat  lon  time  eg_dataarray
-        0   -30  120     0             0
-        1   -30  120     1             4
-        2   -30  120     2             8
-        3   -30  120     3            12
-        4   -30  130     0             1
-        5   -30  130     1             5
-        6   -30  130     2             9
-        7   -30  130     3            13
-        8   -20  120     0             2
-        9   -20  120     1             6
-        10  -20  120     2            10
-        11  -20  120     3            14
-        12  -20  130     0             3
-        13  -20  130     1             7
-        14  -20  130     2            11
-        15  -20  130     3            15
-        """
-        if self.name is None:
-            raise ValueError(
-                "Cannot convert an unnamed DataArray to a "
-                "dask dataframe : use the ``.rename`` method to assign a name."
-            )
-        name = self.name
-        ds = self._to_dataset_whole(name, shallow_copy=False)
-        return ds.to_dask_dataframe(dim_order, set_index)
-
     # this needs to be at the end, or mypy will confuse with `str`
     # https://mypy.readthedocs.io/en/latest/common_issues.html#dealing-with-conflicting-names
     str = utils.UncachedAccessor(StringAccessor["DataArray"])
-
-    def drop_attrs(self, *, deep: bool = True) -> Self:
-        """Remove all attributes from the DataArray.
-
-        Parameters
-        ----------
-        deep : bool, default True
-            Removes attributes from coordinates.
-
-        Returns
-        -------
-        DataArray
-        """
-        if not deep:
-            return self._replace(attrs={})
-        else:
-            return (
-                self._to_temp_dataset()
-                .drop_attrs(deep=deep)
-                .pipe(self._from_temp_dataset)
-            )

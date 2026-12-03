@@ -3,53 +3,39 @@
 For internal xarray development use only.
 
 Usage:
-    pixi run generate-aggregations
-    pixi run pre-commit
-"""
+    python xarray/util/generate_aggregations.py
+    pytest --doctest-modules xarray/core/_aggregations.py --accept || true
+    pytest --doctest-modules xarray/core/_aggregations.py
 
+This requires [pytest-accept](https://github.com/max-sixty/pytest-accept).
+The second run of pytest is deliberate, since the first will return an error
+while replacing the doctests.
+
+"""
+import collections
 import textwrap
-from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Literal, NamedTuple
+from dataclasses import dataclass
 
 MODULE_PREAMBLE = '''\
 """Mixin classes with reduction operations."""
-
 # This file was generated using xarray.util.generate_aggregations. Do not edit manually.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 
-from xarray.core import duck_array_ops
-from xarray.core.options import OPTIONS
-from xarray.core.types import Dims, Self
-from xarray.core.utils import contains_only_chunked_or_numpy, module_available
+from . import duck_array_ops
+from .options import OPTIONS
+from .types import Dims
+from .utils import contains_only_dask_or_numpy, module_available
 
 if TYPE_CHECKING:
-    from xarray.core.coordinates import DatasetCoordinates
-    from xarray.core.dataarray import DataArray
-    from xarray.core.dataset import Dataset
+    from .dataarray import DataArray
+    from .dataset import Dataset
 
-flox_available = module_available("flox")
-'''
+flox_available = module_available("flox")'''
 
-NAMED_ARRAY_MODULE_PREAMBLE = '''\
-"""Mixin classes with reduction operations."""
-# This file was generated using xarray.util.generate_aggregations. Do not edit manually.
-
-from __future__ import annotations
-
-from collections.abc import Callable, Sequence
-from typing import Any, Generic
-
-from xarray.core import duck_array_ops
-from xarray.core.types import Self
-from xarray.namedarray._typing import DimsLike, DimType_co
-'''
-
-AGGREGATIONS_PREAMBLE = """
+DEFAULT_PREAMBLE = """
 
 class {obj}{cls}Aggregations:
     __slots__ = ()
@@ -63,53 +49,8 @@ class {obj}{cls}Aggregations:
         keep_attrs: bool | None = None,
         keepdims: bool = False,
         **kwargs: Any,
-    ) -> Self:
+    ) -> {obj}:
         raise NotImplementedError()"""
-
-DATASET_PREAMBLE = """
-
-class {obj}{cls}Aggregations:
-    __slots__ = ()
-
-    def reduce(
-        self,
-        func: Callable[..., Any],
-        dim: Dims = None,
-        *,
-        axis: int | Sequence[int] | None = None,
-        keep_attrs: bool | None = None,
-        keepdims: bool = False,
-        **kwargs: Any,
-    ) -> Self:
-        raise NotImplementedError()
-
-    @property
-    def coords(self) -> DatasetCoordinates:
-        raise NotImplementedError()
-
-    def assign_coords(
-        self,
-        coords: Mapping | None = None,
-        **coords_kwargs: Any,
-    ) -> Self:
-        raise NotImplementedError()"""
-
-NAMED_ARRAY_AGGREGATIONS_PREAMBLE = """
-
-class {obj}{cls}Aggregations(Generic[DimType_co]):  # noqa: UP046
-    __slots__ = ()
-
-    def reduce(
-        self,
-        func: Callable[..., Any],
-        dim: DimsLike[DimType_co] = None,
-        *,
-        axis: int | Sequence[int] | None = None,
-        keepdims: bool = False,
-        **kwargs: Any,
-    ) -> Self:
-        raise NotImplementedError()"""
-
 
 GROUPBY_PREAMBLE = """
 
@@ -131,17 +72,6 @@ class {obj}{cls}Aggregations:
     def _flox_reduce(
         self,
         dim: Dims,
-        **kwargs: Any,
-    ) -> {obj}:
-        raise NotImplementedError()
-
-    def _flox_scan(
-        self,
-        dim: Dims,
-        *,
-        func: str,
-        skipna: bool | None = None,
-        keep_attrs: bool | None = None,
         **kwargs: Any,
     ) -> {obj}:
         raise NotImplementedError()"""
@@ -168,26 +98,18 @@ class {obj}{cls}Aggregations:
         dim: Dims,
         **kwargs: Any,
     ) -> {obj}:
-        raise NotImplementedError()
-
-    def _flox_scan(
-        self,
-        dim: Dims,
-        *,
-        func: str,
-        skipna: bool | None = None,
-        keep_attrs: bool | None = None,
-        **kwargs: Any,
-    ) -> {obj}:
         raise NotImplementedError()"""
 
 TEMPLATE_REDUCTION_SIGNATURE = '''
     def {method}(
         self,
-        dim: {dim_type} = None,{kw_only}{extra_kwargs}{keep_attrs}
+        dim: Dims = None,
+        *,{extra_kwargs}
+        keep_attrs: bool | None = None,
         **kwargs: Any,
-    ) -> Self:
-        """Reduce this {obj}'s data by applying ``{method}`` {clarification}along some dimension(s).
+    ) -> {obj}:
+        """
+        Reduce this {obj}'s data by applying ``{method}`` along some dimension(s).
 
         Parameters
         ----------'''
@@ -195,12 +117,13 @@ TEMPLATE_REDUCTION_SIGNATURE = '''
 TEMPLATE_REDUCTION_SIGNATURE_GROUPBY = '''
     def {method}(
         self,
-        dim: {dim_type} = None,
+        dim: Dims = None,
         *,{extra_kwargs}
         keep_attrs: bool | None = None,
         **kwargs: Any,
     ) -> {obj}:
-        """Reduce this {obj}'s data by applying ``{method}`` {clarification}along some dimension(s).
+        """
+        Reduce this {obj}'s data by applying ``{method}`` along some dimension(s).
 
         Parameters
         ----------'''
@@ -215,14 +138,16 @@ TEMPLATE_RETURNS = """
 TEMPLATE_SEE_ALSO = """
         See Also
         --------
-{see_also_methods}
+        numpy.{method}
+        dask.array.{method}
+        {see_also_obj}.{method}
         :ref:`{docref}`
             User guide on {docref_description}."""
 
 TEMPLATE_NOTES = """
         Notes
         -----
-{notes}"""
+        {notes}"""
 
 _DIM_DOCSTRING = """dim : str, Iterable of Hashable, "..." or None, default: None
     Name of dimension[s] along which to apply ``{method}``. For e.g. ``dim="x"``
@@ -260,26 +185,9 @@ _KWARGS_DOCSTRING = """**kwargs : Any
     function for calculating ``{method}`` on this object's data.
     These could include dask-specific kwargs like ``split_every``."""
 
-_NUMERIC_ONLY_NOTES = "Non-numeric variables will be removed prior to reducing. datetime64 and timedelta64 dtypes are treated as numeric for aggregation operations."
+_NUMERIC_ONLY_NOTES = "Non-numeric variables will be removed prior to reducing."
 
-_FLOX_NOTES_TEMPLATE = """Use the ``flox`` package to significantly speed up {kind} computations,
-especially with dask arrays. Xarray will use flox by default if installed.
-Pass flox-specific keyword arguments in ``**kwargs``.
-See the `flox documentation <https://flox.readthedocs.io>`_ for more."""
-_FLOX_GROUPBY_NOTES = _FLOX_NOTES_TEMPLATE.format(kind="groupby")
-_FLOX_RESAMPLE_NOTES = _FLOX_NOTES_TEMPLATE.format(kind="resampling")
-_CUM_NOTES = """Note that the methods on the ``cumulative`` method are more performant (with numbagg installed)
-and better supported. ``cumsum`` and ``cumprod`` may be deprecated
-in the future."""
-
-
-class ExtraKwarg(NamedTuple):
-    docs: str
-    kwarg: str
-    call: str
-    example: str
-
-
+ExtraKwarg = collections.namedtuple("ExtraKwarg", "docs kwarg call example")
 skipna = ExtraKwarg(
     docs=_SKIPNA_DOCSTRING,
     kwarg="skipna: bool | None = None,",
@@ -309,97 +217,64 @@ ddof = ExtraKwarg(
 )
 
 
-@dataclass
-class DataStructure:
-    name: str
-    create_example: str
-    example_var_name: str
-    numeric_only: bool = False
-    see_also_modules: tuple[str, ...] = tuple
-
-
 class Method:
     def __init__(
         self,
         name,
-        long_name=None,
         bool_reduce=False,
         extra_kwargs=tuple(),
         numeric_only=False,
-        see_also_modules=("numpy", "dask.array"),
-        see_also_methods=(),
-        min_flox_version=None,
-        additional_notes="",
-        aggregation_type: Literal["reduce", "scan"] = "reduce",
     ):
         self.name = name
-        self.long_name = long_name
         self.extra_kwargs = extra_kwargs
         self.numeric_only = numeric_only
-        self.see_also_modules = see_also_modules
-        self.see_also_methods = see_also_methods
-        self.min_flox_version = min_flox_version
-        self.additional_notes = additional_notes
-        self.aggregation_type = aggregation_type
+
         if bool_reduce:
             self.array_method = f"array_{name}"
-            self.np_example_array = (
-                """np.array([True, True, True, True, True, False], dtype=bool)"""
-            )
+            self.np_example_array = """
+        ...     np.array([True, True, True, True, True, False], dtype=bool)"""
 
         else:
             self.array_method = name
-            self.np_example_array = """np.array([1, 2, 3, 0, 2, np.nan])"""
-
-    @property
-    def clarification(self):
-        if self.long_name is None:
-            return ""
-        return f"(i.e., {self.long_name}) "
+            self.np_example_array = """
+        ...     np.array([1, 2, 3, 1, 2, np.nan])"""
 
 
-@dataclass
 class AggregationGenerator:
+
     _dim_docstring = _DIM_DOCSTRING
     _template_signature = TEMPLATE_REDUCTION_SIGNATURE
 
-    cls: str
-    datastructure: DataStructure
-    methods: tuple[Method, ...]
-    docref: str
-    docref_description: str
-    example_call_preamble: str
-    definition_preamble: str
-    has_keep_attrs: bool = True
-    notes: str = ""
-    dim_type: str = "Dims"
-    preamble: str = field(init=False)
-
-    def __post_init__(self):
-        self.preamble = self.definition_preamble.format(
-            obj=self.datastructure.name, cls=self.cls
-        )
+    def __init__(
+        self,
+        cls,
+        datastructure,
+        methods,
+        docref,
+        docref_description,
+        example_call_preamble,
+        definition_preamble,
+        see_also_obj=None,
+    ):
+        self.datastructure = datastructure
+        self.cls = cls
+        self.methods = methods
+        self.docref = docref
+        self.docref_description = docref_description
+        self.example_call_preamble = example_call_preamble
+        self.preamble = definition_preamble.format(obj=datastructure.name, cls=cls)
+        if not see_also_obj:
+            self.see_also_obj = self.datastructure.name
+        else:
+            self.see_also_obj = see_also_obj
 
     def generate_methods(self):
         yield [self.preamble]
         for method in self.methods:
             yield self.generate_method(method)
 
-    def generate_method(self, method: Method):
-        has_kw_only = method.extra_kwargs or self.has_keep_attrs
-
-        template_kwargs = dict(
-            obj=self.datastructure.name,
-            method=method.name,
-            clarification=method.clarification,
-            keep_attrs=(
-                "\n        keep_attrs: bool | None = None,"
-                if self.has_keep_attrs
-                else ""
-            ),
-            kw_only="\n        *," if has_kw_only else "",
-            dim_type=self.dim_type,
-        )
+    def generate_method(self, method):
+        template_kwargs = dict(obj=self.datastructure.name, method=method.name)
 
         if method.extra_kwargs:
             extra_kwargs = "\n        " + "\n        ".join(
@@ -416,7 +291,7 @@ class AggregationGenerator:
         for text in [
             self._dim_docstring.format(method=method.name, cls=self.cls),
             *(kwarg.docs for kwarg in method.extra_kwargs if kwarg.docs),
-            _KEEP_ATTRS_DOCSTRING if self.has_keep_attrs else None,
+            _KEEP_ATTRS_DOCSTRING,
             _KWARGS_DOCSTRING.format(method=method.name),
         ]:
             if text:
@@ -424,56 +299,31 @@ class AggregationGenerator:
 
         yield TEMPLATE_RETURNS.format(**template_kwargs)
 
-        # we want Dataset.count to refer to DataArray.count
-        # but we also want DatasetGroupBy.count to refer to Dataset.count
-        # The generic aggregations have self.cls == ''
-        others = (
-            self.datastructure.see_also_modules
-            if self.cls == ""
-            else (self.datastructure.name,)
-        )
-        see_also_methods_from_modules = (
-            " " * 8 + f"{mod}.{method.name}"
-            for mod in (method.see_also_modules + others)
-        )
-        see_also_methods_from_methods = (
-            " " * 8 + f"{self.datastructure.name}.{method}"
-            for method in method.see_also_methods
-        )
-        see_also_methods = "\n".join(
-            [*see_also_methods_from_modules, *see_also_methods_from_methods]
-        )
-        # Fixes broken links mentioned in #8055
         yield TEMPLATE_SEE_ALSO.format(
             **template_kwargs,
             docref=self.docref,
             docref_description=self.docref_description,
-            see_also_methods=see_also_methods,
+            see_also_obj=self.see_also_obj,
         )
 
-        notes = self.notes
         if method.numeric_only:
-            if notes != "":
-                notes += "\n\n"
-            notes += _NUMERIC_ONLY_NOTES
-
-        if method.additional_notes:
-            if notes != "":
-                notes += "\n\n"
-            notes += method.additional_notes
-
-        if notes != "":
-            yield TEMPLATE_NOTES.format(notes=textwrap.indent(notes, 8 * " "))
+            yield TEMPLATE_NOTES.format(notes=_NUMERIC_ONLY_NOTES)
 
         yield textwrap.indent(self.generate_example(method=method), "")
         yield '        """'
 
-        yield self.generate_code(method, self.has_keep_attrs)
+        yield self.generate_code(method)
 
     def generate_example(self, method):
-        created = self.datastructure.create_example.format(
-            example_array=method.np_example_array
-        )
+        create_da = f"""
+        >>> da = xr.DataArray({method.np_example_array},
+        ...     dims="time",
+        ...     coords=dict(
+        ...         time=("time", pd.date_range("01-01-2001", freq="M", periods=6)),
+        ...         labels=("time", np.array(["a", "b", "c", "c", "b", "a"])),
+        ...     ),
+        ... )"""
+
         calculation = f"{self.datastructure.example_var_name}{self.example_call_preamble}.{method.name}"
         if method.extra_kwargs:
             extra_examples = "".join(
@@ -484,8 +334,7 @@ class AggregationGenerator:
 
         return f"""
         Examples
-        --------{created}
-        >>> {self.datastructure.example_var_name}
+        --------{create_da}{self.datastructure.docstring_create}
 
         >>> {calculation}(){extra_examples}"""
 
@@ -494,14 +343,15 @@ class GroupByAggregationGenerator(AggregationGenerator):
     _dim_docstring = _DIM_DOCSTRING_GROUPBY
     _template_signature = TEMPLATE_REDUCTION_SIGNATURE_GROUPBY
 
-    def generate_code(self, method, has_keep_attrs):
+    def generate_code(self, method):
         extra_kwargs = [kwarg.call for kwarg in method.extra_kwargs if kwarg.call]
 
         if self.datastructure.numeric_only:
             extra_kwargs.append(f"numeric_only={method.numeric_only},")
 
-        # cumprod isn't enabled yet, since flox doesn't implement it.
-        method_is_not_flox_supported = method.name == "cumprod"
+        # numpy_groupies & flox do not support median
+        # https://github.com/ml31415/numpy-groupies/issues/43
+        method_is_not_flox_supported = method.name in ("median", "cumsum", "cumprod")
         if method_is_not_flox_supported:
             indent = 12
         else:
@@ -512,44 +362,23 @@ class GroupByAggregationGenerator(AggregationGenerator):
         else:
             extra_kwargs = ""
 
-        if method.aggregation_type == "scan":
-            # Scans retain dimensions.
-            out_finalized = "out.assign_coords(self._obj.coords)"
-        else:
-            out_finalized = "out"
-
         if method_is_not_flox_supported:
             return f"""\
-        out = self.reduce(
+        return self.reduce(
             duck_array_ops.{method.array_method},
             dim=dim,{extra_kwargs}
             keep_attrs=keep_attrs,
             **kwargs,
-        )
-        return {out_finalized}"""
+        )"""
 
-        min_version_check = f"""
-            and module_available("flox", minversion="{method.min_flox_version}")"""
-
-        flox_defaults = (
-            """
-            kwargs.setdefault("method", "blockwise")"""
-            if method.name == "median"
-            else ""
-        )
-
-        return (
-            """\
+        else:
+            return f"""\
         if (
             flox_available
-            and OPTIONS["use_flox"]"""
-            + (min_version_check if method.min_flox_version is not None else "")
-            + """
-            and contains_only_chunked_or_numpy(self._obj)
-        ):"""
-            + flox_defaults
-            + f"""
-            return self._flox_{method.aggregation_type}(
+            and OPTIONS["use_flox"]
+            and contains_only_dask_or_numpy(self._obj)
+        ):
+            return self._flox_reduce(
                 func="{method.name}",
                 dim=dim,{extra_kwargs}
                 # fill_value=fill_value,
@@ -557,18 +386,16 @@ class GroupByAggregationGenerator(AggregationGenerator):
                 **kwargs,
             )
         else:
-            out = self.reduce(
+            return self.reduce(
                 duck_array_ops.{method.array_method},
                 dim=dim,{extra_kwargs}
                 keep_attrs=keep_attrs,
                 **kwargs,
-            )
-            return {out_finalized}"""
-        )
+            )"""
 
 
 class GenericAggregationGenerator(AggregationGenerator):
-    def generate_code(self, method, has_keep_attrs):
+    def generate_code(self, method):
         extra_kwargs = [kwarg.call for kwarg in method.extra_kwargs if kwarg.call]
 
         if self.datastructure.numeric_only:
@@ -578,123 +405,56 @@ class GenericAggregationGenerator(AggregationGenerator):
             extra_kwargs = textwrap.indent("\n" + "\n".join(extra_kwargs), 12 * " ")
         else:
             extra_kwargs = ""
-        keep_attrs = (
-            "\n" + 12 * " " + "keep_attrs=keep_attrs," if has_keep_attrs else ""
-        )
-
-        if method.aggregation_type == "scan" and self.datastructure.name == "Dataset":
-            # Scans retain dimensions, datasets drops them somehow:
-            out_finalized = "out.assign_coords(self.coords)"
-        else:
-            out_finalized = "out"
-
         return f"""\
-        out = self.reduce(
+        return self.reduce(
             duck_array_ops.{method.array_method},
-            dim=dim,{extra_kwargs}{keep_attrs}
+            dim=dim,{extra_kwargs}
+            keep_attrs=keep_attrs,
             **kwargs,
-        )
-        return {out_finalized}"""
+        )"""
 
 
 AGGREGATION_METHODS = (
     # Reductions:
-    Method("count", see_also_modules=("pandas.DataFrame", "dask.dataframe.DataFrame")),
+    Method("count"),
     Method("all", bool_reduce=True),
     Method("any", bool_reduce=True),
-    Method("max", long_name="maximum", extra_kwargs=(skipna,)),
-    Method("min", long_name="minimum", extra_kwargs=(skipna,)),
+    Method("max", extra_kwargs=(skipna,)),
+    Method("min", extra_kwargs=(skipna,)),
     Method("mean", extra_kwargs=(skipna,), numeric_only=True),
-    Method(
-        "prod", long_name="product", extra_kwargs=(skipna, min_count), numeric_only=True
-    ),
+    Method("prod", extra_kwargs=(skipna, min_count), numeric_only=True),
     Method("sum", extra_kwargs=(skipna, min_count), numeric_only=True),
-    Method(
-        "std",
-        long_name="standard deviation",
-        extra_kwargs=(skipna, ddof),
-        numeric_only=True,
-    ),
-    Method("var", long_name="variance", extra_kwargs=(skipna, ddof), numeric_only=True),
+    Method("std", extra_kwargs=(skipna, ddof), numeric_only=True),
+    Method("var", extra_kwargs=(skipna, ddof), numeric_only=True),
     Method("median", extra_kwargs=(skipna,), numeric_only=True),
-    # Scans:
-    Method(
-        "cumsum",
-        long_name="cumulative sum",
-        extra_kwargs=(skipna,),
-        numeric_only=True,
-        see_also_methods=("cumulative",),
-        additional_notes=_CUM_NOTES,
-        min_flox_version="0.10.5",
-        aggregation_type="scan",
-    ),
-    Method(
-        "cumprod",
-        long_name="cumulative product",
-        extra_kwargs=(skipna,),
-        numeric_only=True,
-        see_also_methods=("cumulative",),
-        additional_notes=_CUM_NOTES,
-        aggregation_type="scan",
-    ),
+    # Cumulatives:
+    Method("cumsum", extra_kwargs=(skipna,), numeric_only=True),
+    Method("cumprod", extra_kwargs=(skipna,), numeric_only=True),
 )
 
 
-DATATREE_OBJECT = DataStructure(
-    name="DataTree",
-    create_example="""
-        >>> dt = xr.DataTree(
-        ...     xr.Dataset(
-        ...         data_vars=dict(foo=("time", {example_array})),
-        ...         coords=dict(
-        ...             time=("time", pd.date_range("2001-01-01", freq="ME", periods=6)),
-        ...             labels=("time", np.array(["a", "b", "c", "c", "b", "a"])),
-        ...         ),
-        ...     ),
-        ... )""",
-    example_var_name="dt",
-    numeric_only=True,
-    see_also_modules=("Dataset", "DataArray"),
-)
+@dataclass
+class DataStructure:
+    name: str
+    docstring_create: str
+    example_var_name: str
+    numeric_only: bool = False
+
+
 DATASET_OBJECT = DataStructure(
     name="Dataset",
-    create_example="""
-        >>> da = xr.DataArray(
-        ...     {example_array},
-        ...     dims="time",
-        ...     coords=dict(
-        ...         time=("time", pd.date_range("2001-01-01", freq="ME", periods=6)),
-        ...         labels=("time", np.array(["a", "b", "c", "c", "b", "a"])),
-        ...     ),
-        ... )
-        >>> ds = xr.Dataset(dict(da=da))""",
+    docstring_create="""
+        >>> ds = xr.Dataset(dict(da=da))
+        >>> ds""",
     example_var_name="ds",
     numeric_only=True,
-    see_also_modules=("DataArray",),
 )
 DATAARRAY_OBJECT = DataStructure(
     name="DataArray",
-    create_example="""
-        >>> da = xr.DataArray(
-        ...     {example_array},
-        ...     dims="time",
-        ...     coords=dict(
-        ...         time=("time", pd.date_range("2001-01-01", freq="ME", periods=6)),
-        ...         labels=("time", np.array(["a", "b", "c", "c", "b", "a"])),
-        ...     ),
-        ... )""",
+    docstring_create="""
+        >>> da""",
     example_var_name="da",
     numeric_only=False,
-    see_also_modules=("Dataset",),
-)
-DATATREE_GENERATOR = GenericAggregationGenerator(
-    cls="",
-    datastructure=DATATREE_OBJECT,
-    methods=AGGREGATION_METHODS,
-    docref="agg",
-    docref_description="reduction or aggregation operations",
-    example_call_preamble="",
-    definition_preamble=AGGREGATIONS_PREAMBLE,
 )
 DATASET_GENERATOR = GenericAggregationGenerator(
     cls="",
@@ -703,7 +463,8 @@ DATASET_GENERATOR = GenericAggregationGenerator(
     docref="agg",
     docref_description="reduction or aggregation operations",
     example_call_preamble="",
-    definition_preamble=DATASET_PREAMBLE,
+    see_also_obj="DataArray",
+    definition_preamble=DEFAULT_PREAMBLE,
 )
 DATAARRAY_GENERATOR = GenericAggregationGenerator(
     cls="",
@@ -712,7 +473,8 @@ DATAARRAY_GENERATOR = GenericAggregationGenerator(
     docref="agg",
     docref_description="reduction or aggregation operations",
     example_call_preamble="",
-    definition_preamble=AGGREGATIONS_PREAMBLE,
+    see_also_obj="Dataset",
+    definition_preamble=DEFAULT_PREAMBLE,
 )
 DATAARRAY_GROUPBY_GENERATOR = GroupByAggregationGenerator(
     cls="GroupBy",
@@ -722,7 +484,6 @@ DATAARRAY_GROUPBY_GENERATOR = GroupByAggregationGenerator(
     docref_description="groupby operations",
     example_call_preamble='.groupby("labels")',
     definition_preamble=GROUPBY_PREAMBLE,
-    notes=_FLOX_GROUPBY_NOTES,
 )
 DATAARRAY_RESAMPLE_GENERATOR = GroupByAggregationGenerator(
     cls="Resample",
@@ -730,9 +491,8 @@ DATAARRAY_RESAMPLE_GENERATOR = GroupByAggregationGenerator(
     methods=AGGREGATION_METHODS,
     docref="resampling",
     docref_description="resampling operations",
-    example_call_preamble='.resample(time="3ME")',
+    example_call_preamble='.resample(time="3M")',
     definition_preamble=RESAMPLE_PREAMBLE,
-    notes=_FLOX_RESAMPLE_NOTES,
 )
 DATASET_GROUPBY_GENERATOR = GroupByAggregationGenerator(
     cls="GroupBy",
@@ -742,7 +502,6 @@ DATASET_GROUPBY_GENERATOR = GroupByAggregationGenerator(
     docref_description="groupby operations",
     example_call_preamble='.groupby("labels")',
     definition_preamble=GROUPBY_PREAMBLE,
-    notes=_FLOX_GROUPBY_NOTES,
 )
 DATASET_RESAMPLE_GENERATOR = GroupByAggregationGenerator(
     cls="Resample",
@@ -750,67 +509,28 @@ DATASET_RESAMPLE_GENERATOR = GroupByAggregationGenerator(
     methods=AGGREGATION_METHODS,
     docref="resampling",
     docref_description="resampling operations",
-    example_call_preamble='.resample(time="3ME")',
+    example_call_preamble='.resample(time="3M")',
     definition_preamble=RESAMPLE_PREAMBLE,
-    notes=_FLOX_RESAMPLE_NOTES,
 )
-
-NAMED_ARRAY_OBJECT = DataStructure(
-    name="NamedArray",
-    create_example="""
-        >>> from xarray.namedarray.core import NamedArray
-        >>> na = NamedArray(
-        ...     "x", {example_array}
-        ... )""",
-    example_var_name="na",
-    numeric_only=False,
-    see_also_modules=("Dataset", "DataArray"),
-)
-
-NAMED_ARRAY_GENERATOR = GenericAggregationGenerator(
-    cls="",
-    datastructure=NAMED_ARRAY_OBJECT,
-    methods=AGGREGATION_METHODS,
-    docref="agg",
-    docref_description="reduction or aggregation operations",
-    example_call_preamble="",
-    definition_preamble=NAMED_ARRAY_AGGREGATIONS_PREAMBLE,
-    has_keep_attrs=False,
-    dim_type="DimsLike[DimType_co]",
-)
-
-
-def write_methods(filepath, generators, preamble):
-    with open(filepath, mode="w", encoding="utf-8") as f:
-        f.write(preamble)
-        for gen in generators:
-            for lines in gen.generate_methods():
-                f.writelines(line + "\n" for line in lines)
 
 
 if __name__ == "__main__":
-    # the xarray package, independent of the working directory and checkout name
-    p = Path(__file__).resolve().parents[1]
+    import os
+    from pathlib import Path
 
-    filepath = p / "core" / "_aggregations.py"
-    write_methods(
-        filepath=filepath,
-        generators=[
-            DATATREE_GENERATOR,
+    p = Path(os.getcwd())
+    filepath = p.parent / "xarray" / "xarray" / "core" / "_aggregations.py"
+    # filepath = p.parent / "core" / "_aggregations.py"  # Run from script location
+    with open(filepath, mode="w", encoding="utf-8") as f:
+        f.write(MODULE_PREAMBLE + "\n")
+        for gen in [
             DATASET_GENERATOR,
             DATAARRAY_GENERATOR,
             DATASET_GROUPBY_GENERATOR,
             DATASET_RESAMPLE_GENERATOR,
             DATAARRAY_GROUPBY_GENERATOR,
             DATAARRAY_RESAMPLE_GENERATOR,
-        ],
-        preamble=MODULE_PREAMBLE,
-    )
-
-    # NamedArray:
-    filepath = p / "namedarray" / "_aggregations.py"
-    write_methods(
-        filepath=filepath,
-        generators=[NAMED_ARRAY_GENERATOR],
-        preamble=NAMED_ARRAY_MODULE_PREAMBLE,
-    )
+        ]:
+            for lines in gen.generate_methods():
+                for line in lines:
+                    f.write(line + "\n")

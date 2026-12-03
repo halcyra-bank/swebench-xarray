@@ -42,19 +42,15 @@ from __future__ import annotations
 import codecs
 import re
 import textwrap
-from collections.abc import Callable, Hashable, Mapping
 from functools import reduce
-from operator import methodcaller
 from operator import or_ as set_union
-from re import Pattern
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable, Generic, Hashable, Mapping, Pattern
 from unicodedata import normalize
 
 import numpy as np
 
-from xarray.core import duck_array_ops
+from xarray.core.computation import apply_ufunc
 from xarray.core.types import T_DataArray
-from xarray.namedarray.pycompat import is_chunked_array
 
 if TYPE_CHECKING:
     from numpy.typing import DTypeLike
@@ -91,7 +87,7 @@ def _contains_obj_type(*, pat: Any, checker: Any) -> bool:
 
 def _contains_str_like(pat: Any) -> bool:
     """Determine if the object is a str-like or array of str-like."""
-    if isinstance(pat, str | bytes):
+    if isinstance(pat, (str, bytes)):
         return True
 
     if not hasattr(pat, "dtype"):
@@ -114,12 +110,11 @@ def _apply_str_ufunc(
     *,
     func: Callable,
     obj: Any,
-    dtype: DTypeLike | None = None,
+    dtype: DTypeLike = None,
     output_core_dims: list | tuple = ((),),
     output_sizes: Mapping[Any, int] | None = None,
     func_args: tuple = (),
     func_kwargs: Mapping = {},
-    vectorize: bool = True,
 ) -> Any:
     # TODO handling of na values ?
     if dtype is None:
@@ -129,13 +124,11 @@ def _apply_str_ufunc(
     if output_sizes is not None:
         dask_gufunc_kwargs["output_sizes"] = output_sizes
 
-    from xarray.computation.apply_ufunc import apply_ufunc
-
     return apply_ufunc(
         func,
         obj,
         *func_args,
-        vectorize=vectorize,
+        vectorize=True,
         dask="parallelized",
         output_dtypes=[dtype],
         output_core_dims=output_core_dims,
@@ -144,55 +137,55 @@ def _apply_str_ufunc(
     )
 
 
-class StringAccessor[T_DataArray: DataArray]:
+class StringAccessor(Generic[T_DataArray]):
     r"""Vectorized string functions for string-like arrays.
 
     Similar to pandas, fields can be accessed through the `.str` attribute
     for applicable DataArrays.
 
-    >>> da = xr.DataArray(["some", "text", "in", "an", "array"])
-    >>> da.str.len()
-    <xarray.DataArray (dim_0: 5)> Size: 40B
-    array([4, 4, 2, 2, 5])
-    Dimensions without coordinates: dim_0
+        >>> da = xr.DataArray(["some", "text", "in", "an", "array"])
+        >>> da.str.len()
+        <xarray.DataArray (dim_0: 5)>
+        array([4, 4, 2, 2, 5])
+        Dimensions without coordinates: dim_0
 
     It also implements ``+``, ``*``, and ``%``, which operate as elementwise
     versions of the corresponding ``str`` methods. These will automatically
     broadcast for array-like inputs.
 
-    >>> da1 = xr.DataArray(["first", "second", "third"], dims=["X"])
-    >>> da2 = xr.DataArray([1, 2, 3], dims=["Y"])
-    >>> da1.str + da2
-    <xarray.DataArray (X: 3, Y: 3)> Size: 252B
-    array([['first1', 'first2', 'first3'],
-           ['second1', 'second2', 'second3'],
-           ['third1', 'third2', 'third3']], dtype='<U7')
-    Dimensions without coordinates: X, Y
+        >>> da1 = xr.DataArray(["first", "second", "third"], dims=["X"])
+        >>> da2 = xr.DataArray([1, 2, 3], dims=["Y"])
+        >>> da1.str + da2
+        <xarray.DataArray (X: 3, Y: 3)>
+        array([['first1', 'first2', 'first3'],
+               ['second1', 'second2', 'second3'],
+               ['third1', 'third2', 'third3']], dtype='<U7')
+        Dimensions without coordinates: X, Y
 
-    >>> da1 = xr.DataArray(["a", "b", "c", "d"], dims=["X"])
-    >>> reps = xr.DataArray([3, 4], dims=["Y"])
-    >>> da1.str * reps
-    <xarray.DataArray (X: 4, Y: 2)> Size: 128B
-    array([['aaa', 'aaaa'],
-           ['bbb', 'bbbb'],
-           ['ccc', 'cccc'],
-           ['ddd', 'dddd']], dtype='<U4')
-    Dimensions without coordinates: X, Y
+        >>> da1 = xr.DataArray(["a", "b", "c", "d"], dims=["X"])
+        >>> reps = xr.DataArray([3, 4], dims=["Y"])
+        >>> da1.str * reps
+        <xarray.DataArray (X: 4, Y: 2)>
+        array([['aaa', 'aaaa'],
+               ['bbb', 'bbbb'],
+               ['ccc', 'cccc'],
+               ['ddd', 'dddd']], dtype='<U4')
+        Dimensions without coordinates: X, Y
 
-    >>> da1 = xr.DataArray(["%s_%s", "%s-%s", "%s|%s"], dims=["X"])
-    >>> da2 = xr.DataArray([1, 2], dims=["Y"])
-    >>> da3 = xr.DataArray([0.1, 0.2], dims=["Z"])
-    >>> da1.str % (da2, da3)
-    <xarray.DataArray (X: 3, Y: 2, Z: 2)> Size: 240B
-    array([[['1_0.1', '1_0.2'],
-            ['2_0.1', '2_0.2']],
-    <BLANKLINE>
-           [['1-0.1', '1-0.2'],
-            ['2-0.1', '2-0.2']],
-    <BLANKLINE>
-           [['1|0.1', '1|0.2'],
-            ['2|0.1', '2|0.2']]], dtype='<U5')
-    Dimensions without coordinates: X, Y, Z
+        >>> da1 = xr.DataArray(["%s_%s", "%s-%s", "%s|%s"], dims=["X"])
+        >>> da2 = xr.DataArray([1, 2], dims=["Y"])
+        >>> da3 = xr.DataArray([0.1, 0.2], dims=["Z"])
+        >>> da1.str % (da2, da3)
+        <xarray.DataArray (X: 3, Y: 2, Z: 2)>
+        array([[['1_0.1', '1_0.2'],
+                ['2_0.1', '2_0.2']],
+        <BLANKLINE>
+               [['1-0.1', '1-0.2'],
+                ['2-0.1', '2-0.2']],
+        <BLANKLINE>
+               [['1|0.1', '1|0.2'],
+                ['2|0.1', '2|0.2']]], dtype='<U5')
+        Dimensions without coordinates: X, Y, Z
 
     .. note::
         When using ``%`` formatting with a dict, the values are always used as a
@@ -201,8 +194,8 @@ class StringAccessor[T_DataArray: DataArray]:
             >>> da1 = xr.DataArray(["%(a)s"], dims=["X"])
             >>> da2 = xr.DataArray([1, 2, 3], dims=["Y"])
             >>> da1 % {"a": da2}
-            <xarray.DataArray (X: 1)> Size: 8B
-            array(['<xarray.DataArray (Y: 3)> Size: 24B\narray([1, 2, 3])\nDimensions without coordinates: Y'],
+            <xarray.DataArray (X: 1)>
+            array(['<xarray.DataArray (Y: 3)>\narray([1, 2, 3])\nDimensions without coordinates: Y'],
                   dtype=object)
             Dimensions without coordinates: X
     """
@@ -213,7 +206,8 @@ class StringAccessor[T_DataArray: DataArray]:
         self._obj = obj
 
     def _stringify(self, invar: Any) -> str | bytes | Any:
-        """Convert a string-like to the correct string/bytes type.
+        """
+        Convert a string-like to the correct string/bytes type.
 
         This is mostly here to tell mypy a pattern is a str/bytes not a re.Pattern.
         """
@@ -222,36 +216,16 @@ class StringAccessor[T_DataArray: DataArray]:
         else:
             return self._obj.dtype.type(invar)
 
-    def _method(self, name: str) -> Callable:
-        """Get the str/bytes method ``name`` to apply to each element.
-
-        Object arrays have no string type to take the method from,
-        so look it up on each element instead.
-        """
-        if self._obj.dtype == np.object_:
-            return lambda x, *args, **kwargs: getattr(x, name)(*args, **kwargs)
-        return getattr(self._obj.dtype.type, name)
-
     def _apply(
         self,
         *,
         func: Callable,
-        np_func: Callable | None = None,
-        dtype: DTypeLike | None = None,
+        dtype: DTypeLike = None,
         output_core_dims: list | tuple = ((),),
         output_sizes: Mapping[Any, int] | None = None,
         func_args: tuple = (),
         func_kwargs: Mapping = {},
     ) -> T_DataArray:
-        """Apply ``func`` to each element, or ``np_func`` to the whole array.
-
-        ``np_func`` is the vectorized equivalent from ``np.strings``, used if it
-        supports the dtypes.
-        """
-        vectorize = True
-        if np_func is not None and self._supports_np_strings(func_args):
-            func = np_func
-            vectorize = False
         return _apply_str_ufunc(
             obj=self._obj,
             func=func,
@@ -260,20 +234,6 @@ class StringAccessor[T_DataArray: DataArray]:
             output_sizes=output_sizes,
             func_args=func_args,
             func_kwargs=func_kwargs,
-            vectorize=vectorize,
-        )
-
-    def _supports_np_strings(self, func_args: tuple) -> bool:
-        """Whether the functions of ``np.strings`` support the array and arguments.
-
-        They support string dtypes, but not object arrays of strings. Empty
-        arrays use the elementwise path, as e.g. ``np.strings.center`` fails on
-        them.
-        """
-        return (
-            self._obj.dtype.kind in "UST"
-            and self._obj.size > 0
-            and not any(getattr(arg, "dtype", None) == np.object_ for arg in func_args)
         )
 
     def _re_compile(
@@ -317,13 +277,14 @@ class StringAccessor[T_DataArray: DataArray]:
             return _apply_str_ufunc(func=func, obj=pat, dtype=np.object_)
 
     def len(self) -> T_DataArray:
-        """Compute the length of each string in the array.
+        """
+        Compute the length of each string in the array.
 
         Returns
         -------
         lengths array : array of int
         """
-        return self._apply(func=len, np_func=np.strings.str_len, dtype=int)
+        return self._apply(func=len, dtype=int)
 
     def __getitem__(
         self,
@@ -361,7 +322,8 @@ class StringAccessor[T_DataArray: DataArray]:
         i: int | Any,
         default: str | bytes = "",
     ) -> T_DataArray:
-        """Extract character number `i` from each string in the array.
+        """
+        Extract character number `i` from each string in the array.
 
         If `i` is array-like, they are broadcast against the array and
         applied elementwise.
@@ -383,7 +345,7 @@ class StringAccessor[T_DataArray: DataArray]:
             islice = slice(-1, None) if iind == -1 else slice(iind, iind + 1)
             item = x[islice]
 
-            return item or default
+            return item if item else default
 
         return self._apply(func=f, func_args=(i,))
 
@@ -393,7 +355,8 @@ class StringAccessor[T_DataArray: DataArray]:
         stop: int | Any | None = None,
         step: int | Any | None = None,
     ) -> T_DataArray:
-        """Slice substrings from each string in the array.
+        """
+        Slice substrings from each string in the array.
 
         If `start`, `stop`, or 'step` is array-like, they are broadcast
         against the array and applied elementwise.
@@ -423,7 +386,8 @@ class StringAccessor[T_DataArray: DataArray]:
         stop: int | Any | None = None,
         repl: str | bytes | Any = "",
     ) -> T_DataArray:
-        """Replace a positional slice of a string with another value.
+        """
+        Replace a positional slice of a string with another value.
 
         If `start`, `stop`, or 'repl` is array-like, they are broadcast
         against the array and applied elementwise.
@@ -464,7 +428,8 @@ class StringAccessor[T_DataArray: DataArray]:
         return self._apply(func=func, func_args=(start, stop, repl))
 
     def cat(self, *others, sep: str | bytes | Any = "") -> T_DataArray:
-        """Concatenate strings elementwise in the DataArray with other strings.
+        """
+        Concatenate strings elementwise in the DataArray with other strings.
 
         The other strings can either be string scalars or other array-like.
         Dimensions are automatically broadcast together.
@@ -486,11 +451,6 @@ class StringAccessor[T_DataArray: DataArray]:
         -------
         concatenated : same type as values
 
-        See Also
-        --------
-        pandas.Series.str.cat
-        str.join
-
         Examples
         --------
         Create a string array
@@ -508,7 +468,7 @@ class StringAccessor[T_DataArray: DataArray]:
         ... )
         >>> values_2 = np.array(3.4)
         >>> values_3 = ""
-        >>> values_4 = np.array("test", dtype=np.str_)
+        >>> values_4 = np.array("test", dtype=np.unicode_)
 
         Determine the separator to use
 
@@ -520,7 +480,7 @@ class StringAccessor[T_DataArray: DataArray]:
         Concatenate the arrays using the separator
 
         >>> myarray.str.cat(values_1, values_2, values_3, values_4, sep=seps)
-        <xarray.DataArray (X: 2, Y: 3, ZZ: 2)> Size: 1kB
+        <xarray.DataArray (X: 2, Y: 3, ZZ: 2)>
         array([[['11111 a 3.4  test', '11111, a, 3.4, , test'],
                 ['11111 bb 3.4  test', '11111, bb, 3.4, , test'],
                 ['11111 cccc 3.4  test', '11111, cccc, 3.4, , test']],
@@ -529,6 +489,11 @@ class StringAccessor[T_DataArray: DataArray]:
                 ['4 bb 3.4  test', '4, bb, 3.4, , test'],
                 ['4 cccc 3.4  test', '4, cccc, 3.4, , test']]], dtype='<U24')
         Dimensions without coordinates: X, Y, ZZ
+
+        See Also
+        --------
+        pandas.Series.str.cat
+        str.join
         """
         sep = self._stringify(sep)
         others = tuple(self._stringify(x) for x in others)
@@ -548,7 +513,8 @@ class StringAccessor[T_DataArray: DataArray]:
         dim: Hashable = None,
         sep: str | bytes | Any = "",
     ) -> T_DataArray:
-        """Concatenate strings in a DataArray along a particular dimension.
+        """
+        Concatenate strings in a DataArray along a particular dimension.
 
         An optional separator `sep` can also be specified. If `sep` is
         array-like, it is broadcast against the array and applied elementwise.
@@ -567,11 +533,6 @@ class StringAccessor[T_DataArray: DataArray]:
         Returns
         -------
         joined : same type as values
-
-        See Also
-        --------
-        pandas.Series.str.join
-        str.join
 
         Examples
         --------
@@ -592,10 +553,15 @@ class StringAccessor[T_DataArray: DataArray]:
         Join the strings along a given dimension
 
         >>> values.str.join(dim="Y", sep=seps)
-        <xarray.DataArray (X: 2, ZZ: 2)> Size: 192B
+        <xarray.DataArray (X: 2, ZZ: 2)>
         array([['a-bab-abc', 'a_bab_abc'],
                ['abcd--abcdef', 'abcd__abcdef']], dtype='<U12')
         Dimensions without coordinates: X, ZZ
+
+        See Also
+        --------
+        pandas.Series.str.join
+        str.join
         """
         if self._obj.ndim > 1 and dim is None:
             raise ValueError("Dimension must be specified for multidimensional arrays.")
@@ -618,7 +584,8 @@ class StringAccessor[T_DataArray: DataArray]:
         *args: Any,
         **kwargs: Any,
     ) -> T_DataArray:
-        """Perform python string formatting on each element of the DataArray.
+        """
+        Perform python string formatting on each element of the DataArray.
 
         This is equivalent to calling `str.format` on every element of the
         DataArray. The replacement values can either be a string-like
@@ -650,10 +617,6 @@ class StringAccessor[T_DataArray: DataArray]:
         -------
         formatted : same type as values
 
-        See Also
-        --------
-        str.format
-
         Examples
         --------
         Create an array to format.
@@ -679,7 +642,7 @@ class StringAccessor[T_DataArray: DataArray]:
         Insert the values into the array
 
         >>> values.str.format(noun0, noun1, adj0=adj0, adj1=adj1)
-        <xarray.DataArray (X: 2, Y: 2, ZZ: 2)> Size: 1kB
+        <xarray.DataArray (X: 2, Y: 2, ZZ: 2)>
         array([[['spam is unexpected', 'spam is unexpected'],
                 ['egg is unexpected', 'egg is unexpected']],
         <BLANKLINE>
@@ -688,167 +651,80 @@ class StringAccessor[T_DataArray: DataArray]:
                 ['egg and lancelot are like a duck',
                  'egg and arthur are like a duck']]], dtype='<U33')
         Dimensions without coordinates: X, Y, ZZ
+
+        See Also
+        --------
+        str.format
         """
         args = tuple(self._stringify(x) for x in args)
         kwargs = {key: self._stringify(val) for key, val in kwargs.items()}
-        return self._apply(
-            func=self._method("format"),
-            func_args=args,
-            func_kwargs={"kwargs": kwargs},
+        func = lambda x, *args, **kwargs: self._obj.dtype.type.format(
+            x, *args, **kwargs
         )
+        return self._apply(func=func, func_args=args, func_kwargs={"kwargs": kwargs})
 
     def capitalize(self) -> T_DataArray:
-        """Convert strings in the array to be capitalized.
+        """
+        Convert strings in the array to be capitalized.
 
         Returns
         -------
         capitalized : same type as values
-
-        Examples
-        --------
-        >>> da = xr.DataArray(
-        ...     ["temperature", "PRESSURE", "PreCipiTation", "daily rainfall"], dims="x"
-        ... )
-        >>> da
-        <xarray.DataArray (x: 4)> Size: 224B
-        array(['temperature', 'PRESSURE', 'PreCipiTation', 'daily rainfall'],
-              dtype='<U14')
-        Dimensions without coordinates: x
-        >>> capitalized = da.str.capitalize()
-        >>> capitalized
-        <xarray.DataArray (x: 4)> Size: 224B
-        array(['Temperature', 'Pressure', 'Precipitation', 'Daily rainfall'],
-              dtype='<U14')
-        Dimensions without coordinates: x
         """
         return self._apply(func=lambda x: x.capitalize())
 
     def lower(self) -> T_DataArray:
-        """Convert strings in the array to lowercase.
+        """
+        Convert strings in the array to lowercase.
 
         Returns
         -------
-        lowered : same type as values
-
-        Examples
-        --------
-        >>> da = xr.DataArray(["Temperature", "PRESSURE"], dims="x")
-        >>> da
-        <xarray.DataArray (x: 2)> Size: 88B
-        array(['Temperature', 'PRESSURE'], dtype='<U11')
-        Dimensions without coordinates: x
-        >>> lowered = da.str.lower()
-        >>> lowered
-        <xarray.DataArray (x: 2)> Size: 88B
-        array(['temperature', 'pressure'], dtype='<U11')
-        Dimensions without coordinates: x
+        lowerd : same type as values
         """
         return self._apply(func=lambda x: x.lower())
 
     def swapcase(self) -> T_DataArray:
-        """Convert strings in the array to be swapcased.
+        """
+        Convert strings in the array to be swapcased.
 
         Returns
         -------
         swapcased : same type as values
-
-        Examples
-        --------
-        >>> import xarray as xr
-        >>> da = xr.DataArray(["temperature", "PRESSURE", "HuMiDiTy"], dims="x")
-        >>> da
-        <xarray.DataArray (x: 3)> Size: 132B
-        array(['temperature', 'PRESSURE', 'HuMiDiTy'], dtype='<U11')
-        Dimensions without coordinates: x
-        >>> swapcased = da.str.swapcase()
-        >>> swapcased
-        <xarray.DataArray (x: 3)> Size: 132B
-        array(['TEMPERATURE', 'pressure', 'hUmIdItY'], dtype='<U11')
-        Dimensions without coordinates: x
         """
         return self._apply(func=lambda x: x.swapcase())
 
     def title(self) -> T_DataArray:
-        """Convert strings in the array to titlecase.
+        """
+        Convert strings in the array to titlecase.
 
         Returns
         -------
         titled : same type as values
-
-        Examples
-        --------
-        >>> da = xr.DataArray(["temperature", "PRESSURE", "HuMiDiTy"], dims="x")
-        >>> da
-        <xarray.DataArray (x: 3)> Size: 132B
-        array(['temperature', 'PRESSURE', 'HuMiDiTy'], dtype='<U11')
-        Dimensions without coordinates: x
-        >>> titled = da.str.title()
-        >>> titled
-        <xarray.DataArray (x: 3)> Size: 132B
-        array(['Temperature', 'Pressure', 'Humidity'], dtype='<U11')
-        Dimensions without coordinates: x
         """
         return self._apply(func=lambda x: x.title())
 
     def upper(self) -> T_DataArray:
-        """Convert strings in the array to uppercase.
+        """
+        Convert strings in the array to uppercase.
 
         Returns
         -------
         uppered : same type as values
-
-        Examples
-        --------
-        >>> da = xr.DataArray(["temperature", "HuMiDiTy"], dims="x")
-        >>> da
-        <xarray.DataArray (x: 2)> Size: 88B
-        array(['temperature', 'HuMiDiTy'], dtype='<U11')
-        Dimensions without coordinates: x
-        >>> uppered = da.str.upper()
-        >>> uppered
-        <xarray.DataArray (x: 2)> Size: 88B
-        array(['TEMPERATURE', 'HUMIDITY'], dtype='<U11')
-        Dimensions without coordinates: x
         """
         return self._apply(func=lambda x: x.upper())
 
     def casefold(self) -> T_DataArray:
-        """Convert strings in the array to be casefolded.
+        """
+        Convert strings in the array to be casefolded.
 
         Casefolding is similar to converting to lowercase,
         but removes all case distinctions.
         This is important in some languages that have more complicated
-        cases and case conversions. For example,
-        the 'ß' character in German is case-folded to 'ss', whereas it is lowercased
-        to 'ß'.
+        cases and case conversions.
 
         Returns
         -------
         casefolded : same type as values
-
-        Examples
-        --------
-        >>> da = xr.DataArray(["TEMPERATURE", "HuMiDiTy"], dims="x")
-        >>> da
-        <xarray.DataArray (x: 2)> Size: 88B
-        array(['TEMPERATURE', 'HuMiDiTy'], dtype='<U11')
-        Dimensions without coordinates: x
-        >>> casefolded = da.str.casefold()
-        >>> casefolded
-        <xarray.DataArray (x: 2)> Size: 88B
-        array(['temperature', 'humidity'], dtype='<U11')
-        Dimensions without coordinates: x
-
-        >>> da = xr.DataArray(["ß", "İ"], dims="x")
-        >>> da
-        <xarray.DataArray (x: 2)> Size: 8B
-        array(['ß', 'İ'], dtype='<U1')
-        Dimensions without coordinates: x
-        >>> casefolded = da.str.casefold()
-        >>> casefolded
-        <xarray.DataArray (x: 2)> Size: 16B
-        array(['ss', 'i̇'], dtype='<U2')
-        Dimensions without coordinates: x
         """
         return self._apply(func=lambda x: x.casefold())
 
@@ -856,7 +732,8 @@ class StringAccessor[T_DataArray: DataArray]:
         self,
         form: str,
     ) -> T_DataArray:
-        """Return the Unicode normal form for the strings in the datarray.
+        """
+        Return the Unicode normal form for the strings in the datarray.
 
         For more information on the forms, see the documentation for
         :func:`unicodedata.normalize`.
@@ -871,246 +748,112 @@ class StringAccessor[T_DataArray: DataArray]:
         normalized : same type as values
 
         """
-        return self._apply(func=lambda x: normalize(form, x))  # type: ignore[arg-type]
+        return self._apply(func=lambda x: normalize(form, x))
 
     def isalnum(self) -> T_DataArray:
-        """Check whether all characters in each string are alphanumeric.
+        """
+        Check whether all characters in each string are alphanumeric.
 
         Returns
         -------
         isalnum : array of bool
             Array of boolean values with the same shape as the original array.
-
-        Examples
-        --------
-        >>> da = xr.DataArray(["H2O", "NaCl-"], dims="x")
-        >>> da
-        <xarray.DataArray (x: 2)> Size: 40B
-        array(['H2O', 'NaCl-'], dtype='<U5')
-        Dimensions without coordinates: x
-        >>> isalnum = da.str.isalnum()
-        >>> isalnum
-        <xarray.DataArray (x: 2)> Size: 2B
-        array([ True, False])
-        Dimensions without coordinates: x
         """
-        return self._apply(
-            func=lambda x: x.isalnum(), np_func=np.strings.isalnum, dtype=bool
-        )
+        return self._apply(func=lambda x: x.isalnum(), dtype=bool)
 
     def isalpha(self) -> T_DataArray:
-        """Check whether all characters in each string are alphabetic.
+        """
+        Check whether all characters in each string are alphabetic.
 
         Returns
         -------
         isalpha : array of bool
             Array of boolean values with the same shape as the original array.
-
-        Examples
-        --------
-        >>> da = xr.DataArray(["Mn", "H2O", "NaCl-"], dims="x")
-        >>> da
-        <xarray.DataArray (x: 3)> Size: 60B
-        array(['Mn', 'H2O', 'NaCl-'], dtype='<U5')
-        Dimensions without coordinates: x
-        >>> isalpha = da.str.isalpha()
-        >>> isalpha
-        <xarray.DataArray (x: 3)> Size: 3B
-        array([ True, False, False])
-        Dimensions without coordinates: x
         """
-        return self._apply(
-            func=lambda x: x.isalpha(), np_func=np.strings.isalpha, dtype=bool
-        )
+        return self._apply(func=lambda x: x.isalpha(), dtype=bool)
 
     def isdecimal(self) -> T_DataArray:
-        """Check whether all characters in each string are decimal.
+        """
+        Check whether all characters in each string are decimal.
 
         Returns
         -------
         isdecimal : array of bool
             Array of boolean values with the same shape as the original array.
-
-        Examples
-        --------
-        >>> da = xr.DataArray(["2.3", "123", "0"], dims="x")
-        >>> da
-        <xarray.DataArray (x: 3)> Size: 36B
-        array(['2.3', '123', '0'], dtype='<U3')
-        Dimensions without coordinates: x
-        >>> isdecimal = da.str.isdecimal()
-        >>> isdecimal
-        <xarray.DataArray (x: 3)> Size: 3B
-        array([False,  True,  True])
-        Dimensions without coordinates: x
         """
-        return self._apply(
-            func=lambda x: x.isdecimal(), np_func=np.strings.isdecimal, dtype=bool
-        )
+        return self._apply(func=lambda x: x.isdecimal(), dtype=bool)
 
     def isdigit(self) -> T_DataArray:
-        """Check whether all characters in each string are digits.
+        """
+        Check whether all characters in each string are digits.
 
         Returns
         -------
         isdigit : array of bool
             Array of boolean values with the same shape as the original array.
-
-        Examples
-        --------
-        >>> da = xr.DataArray(["123", "1.2", "0", "CO2", "NaCl"], dims="x")
-        >>> da
-        <xarray.DataArray (x: 5)> Size: 80B
-        array(['123', '1.2', '0', 'CO2', 'NaCl'], dtype='<U4')
-        Dimensions without coordinates: x
-        >>> isdigit = da.str.isdigit()
-        >>> isdigit
-        <xarray.DataArray (x: 5)> Size: 5B
-        array([ True, False,  True, False, False])
-        Dimensions without coordinates: x
         """
-        return self._apply(
-            func=lambda x: x.isdigit(), np_func=np.strings.isdigit, dtype=bool
-        )
+        return self._apply(func=lambda x: x.isdigit(), dtype=bool)
 
     def islower(self) -> T_DataArray:
-        """Check whether all characters in each string are lowercase.
+        """
+        Check whether all characters in each string are lowercase.
 
         Returns
         -------
         islower : array of bool
-            Array of boolean values with the same shape as the original array indicating whether all characters of each
-            element of the string array are lowercase (True) or not (False).
-
-        Examples
-        --------
-        >>> da = xr.DataArray(["temperature", "HUMIDITY", "pREciPiTaTioN"], dims="x")
-        >>> da
-        <xarray.DataArray (x: 3)> Size: 156B
-        array(['temperature', 'HUMIDITY', 'pREciPiTaTioN'], dtype='<U13')
-        Dimensions without coordinates: x
-        >>> islower = da.str.islower()
-        >>> islower
-        <xarray.DataArray (x: 3)> Size: 3B
-        array([ True, False, False])
-        Dimensions without coordinates: x
+            Array of boolean values with the same shape as the original array.
         """
-        return self._apply(
-            func=lambda x: x.islower(), np_func=np.strings.islower, dtype=bool
-        )
+        return self._apply(func=lambda x: x.islower(), dtype=bool)
 
     def isnumeric(self) -> T_DataArray:
-        """Check whether all characters in each string are numeric.
+        """
+        Check whether all characters in each string are numeric.
 
         Returns
         -------
         isnumeric : array of bool
             Array of boolean values with the same shape as the original array.
-
-        Examples
-        --------
-        >>> da = xr.DataArray(["123", "2.3", "H2O", "NaCl-", "Mn"], dims="x")
-        >>> da
-        <xarray.DataArray (x: 5)> Size: 100B
-        array(['123', '2.3', 'H2O', 'NaCl-', 'Mn'], dtype='<U5')
-        Dimensions without coordinates: x
-        >>> isnumeric = da.str.isnumeric()
-        >>> isnumeric
-        <xarray.DataArray (x: 5)> Size: 5B
-        array([ True, False, False, False, False])
-        Dimensions without coordinates: x
         """
-        return self._apply(
-            func=lambda x: x.isnumeric(), np_func=np.strings.isnumeric, dtype=bool
-        )
+        return self._apply(func=lambda x: x.isnumeric(), dtype=bool)
 
     def isspace(self) -> T_DataArray:
-        r"""Check whether all characters in each string are spaces.
+        """
+        Check whether all characters in each string are spaces.
 
         Returns
         -------
         isspace : array of bool
             Array of boolean values with the same shape as the original array.
-
-        Examples
-        --------
-        >>> da = xr.DataArray(["", " ", "\t", "\n"], dims="x")
-        >>> da
-        <xarray.DataArray (x: 4)> Size: 16B
-        array(['', ' ', '\t', '\n'], dtype='<U1')
-        Dimensions without coordinates: x
-        >>> isspace = da.str.isspace()
-        >>> isspace
-        <xarray.DataArray (x: 4)> Size: 4B
-        array([False,  True,  True,  True])
-        Dimensions without coordinates: x
         """
-        return self._apply(
-            func=lambda x: x.isspace(), np_func=np.strings.isspace, dtype=bool
-        )
+        return self._apply(func=lambda x: x.isspace(), dtype=bool)
 
     def istitle(self) -> T_DataArray:
-        """Check whether all characters in each string are titlecase.
+        """
+        Check whether all characters in each string are titlecase.
 
         Returns
         -------
         istitle : array of bool
             Array of boolean values with the same shape as the original array.
-
-        Examples
-        --------
-        >>> da = xr.DataArray(
-        ...     [
-        ...         "The Evolution Of Species",
-        ...         "The Theory of relativity",
-        ...         "the quantum mechanics of atoms",
-        ...     ],
-        ...     dims="title",
-        ... )
-        >>> da
-        <xarray.DataArray (title: 3)> Size: 360B
-        array(['The Evolution Of Species', 'The Theory of relativity',
-               'the quantum mechanics of atoms'], dtype='<U30')
-        Dimensions without coordinates: title
-        >>> istitle = da.str.istitle()
-        >>> istitle
-        <xarray.DataArray (title: 3)> Size: 3B
-        array([ True, False, False])
-        Dimensions without coordinates: title
         """
-        return self._apply(
-            func=lambda x: x.istitle(), np_func=np.strings.istitle, dtype=bool
-        )
+        return self._apply(func=lambda x: x.istitle(), dtype=bool)
 
     def isupper(self) -> T_DataArray:
-        """Check whether all characters in each string are uppercase.
+        """
+        Check whether all characters in each string are uppercase.
 
         Returns
         -------
         isupper : array of bool
             Array of boolean values with the same shape as the original array.
-
-        Examples
-        --------
-        >>> da = xr.DataArray(["TEMPERATURE", "humidity", "PreCIpiTAtioN"], dims="x")
-        >>> da
-        <xarray.DataArray (x: 3)> Size: 156B
-        array(['TEMPERATURE', 'humidity', 'PreCIpiTAtioN'], dtype='<U13')
-        Dimensions without coordinates: x
-        >>> isupper = da.str.isupper()
-        >>> isupper
-        <xarray.DataArray (x: 3)> Size: 3B
-        array([ True, False, False])
-        Dimensions without coordinates: x
         """
-        return self._apply(
-            func=lambda x: x.isupper(), np_func=np.strings.isupper, dtype=bool
-        )
+        return self._apply(func=lambda x: x.isupper(), dtype=bool)
 
     def count(
         self, pat: str | bytes | Pattern | Any, flags: int = 0, case: bool | None = None
     ) -> T_DataArray:
-        """Count occurrences of pattern in each string of the array.
+        """
+        Count occurrences of pattern in each string of the array.
 
         This function is used to count the number of times a particular regex
         pattern is repeated in each of the string elements of the
@@ -1138,46 +881,6 @@ class StringAccessor[T_DataArray: DataArray]:
         Returns
         -------
         counts : array of int
-
-        Examples
-        --------
-        >>> da = xr.DataArray(["jjklmn", "opjjqrs", "t-JJ99vwx"], dims="x")
-        >>> da
-        <xarray.DataArray (x: 3)> Size: 108B
-        array(['jjklmn', 'opjjqrs', 't-JJ99vwx'], dtype='<U9')
-        Dimensions without coordinates: x
-
-        Using a string:
-        >>> da.str.count("jj")
-        <xarray.DataArray (x: 3)> Size: 24B
-        array([1, 1, 0])
-        Dimensions without coordinates: x
-
-        Enable case-insensitive matching by setting case to false:
-        >>> counts = da.str.count("jj", case=False)
-        >>> counts
-        <xarray.DataArray (x: 3)> Size: 24B
-        array([1, 1, 1])
-        Dimensions without coordinates: x
-
-        Using regex:
-        >>> pat = "JJ[0-9]{2}[a-z]{3}"
-        >>> counts = da.str.count(pat)
-        >>> counts
-        <xarray.DataArray (x: 3)> Size: 24B
-        array([0, 0, 1])
-        Dimensions without coordinates: x
-
-        Using an array of strings (the pattern will be broadcast against the array):
-
-        >>> pat = xr.DataArray(["jj", "JJ"], dims="y")
-        >>> counts = da.str.count(pat)
-        >>> counts
-        <xarray.DataArray (x: 3, y: 2)> Size: 48B
-        array([[1, 0],
-               [1, 0],
-               [0, 1]])
-        Dimensions without coordinates: x, y
         """
         pat = self._re_compile(pat=pat, flags=flags, case=case)
 
@@ -1185,7 +888,8 @@ class StringAccessor[T_DataArray: DataArray]:
         return self._apply(func=func, func_args=(pat,), dtype=int)
 
     def startswith(self, pat: str | bytes | Any) -> T_DataArray:
-        """Test if the start of each string in the array matches a pattern.
+        """
+        Test if the start of each string in the array matches a pattern.
 
         The pattern `pat` can either be a ``str`` or array-like of ``str``.
         If array-like, it will be broadcast and applied elementwise.
@@ -1201,28 +905,14 @@ class StringAccessor[T_DataArray: DataArray]:
         startswith : array of bool
             An array of booleans indicating whether the given pattern matches
             the start of each string element.
-
-        Examples
-        --------
-        >>> da = xr.DataArray(["$100", "£23", "100"], dims="x")
-        >>> da
-        <xarray.DataArray (x: 3)> Size: 48B
-        array(['$100', '£23', '100'], dtype='<U4')
-        Dimensions without coordinates: x
-        >>> startswith = da.str.startswith("$")
-        >>> startswith
-        <xarray.DataArray (x: 3)> Size: 3B
-        array([ True, False, False])
-        Dimensions without coordinates: x
         """
         pat = self._stringify(pat)
         func = lambda x, y: x.startswith(y)
-        return self._apply(
-            func=func, np_func=np.strings.startswith, func_args=(pat,), dtype=bool
-        )
+        return self._apply(func=func, func_args=(pat,), dtype=bool)
 
     def endswith(self, pat: str | bytes | Any) -> T_DataArray:
-        """Test if the end of each string in the array matches a pattern.
+        """
+        Test if the end of each string in the array matches a pattern.
 
         The pattern `pat` can either be a ``str`` or array-like of ``str``.
         If array-like, it will be broadcast and applied elementwise.
@@ -1238,25 +928,10 @@ class StringAccessor[T_DataArray: DataArray]:
         endswith : array of bool
             A Series of booleans indicating whether the given pattern matches
             the end of each string element.
-
-        Examples
-        --------
-        >>> da = xr.DataArray(["10C", "10c", "100F"], dims="x")
-        >>> da
-        <xarray.DataArray (x: 3)> Size: 48B
-        array(['10C', '10c', '100F'], dtype='<U4')
-        Dimensions without coordinates: x
-        >>> endswith = da.str.endswith("C")
-        >>> endswith
-        <xarray.DataArray (x: 3)> Size: 3B
-        array([ True, False, False])
-        Dimensions without coordinates: x
         """
         pat = self._stringify(pat)
         func = lambda x, y: x.endswith(y)
-        return self._apply(
-            func=func, np_func=np.strings.endswith, func_args=(pat,), dtype=bool
-        )
+        return self._apply(func=func, func_args=(pat,), dtype=bool)
 
     def pad(
         self,
@@ -1264,7 +939,8 @@ class StringAccessor[T_DataArray: DataArray]:
         side: str = "left",
         fillchar: str | bytes | Any = " ",
     ) -> T_DataArray:
-        """Pad strings in the array up to width.
+        """
+        Pad strings in the array up to width.
 
         If `width` or 'fillchar` is array-like, they are broadcast
         against the array and applied elementwise.
@@ -1285,66 +961,6 @@ class StringAccessor[T_DataArray: DataArray]:
         -------
         filled : same type as values
             Array with a minimum number of char in each element.
-
-        Examples
-        --------
-        Pad strings in the array with a single string on the left side.
-
-        Define the string in the array.
-
-        >>> da = xr.DataArray(["PAR184", "TKO65", "NBO9139", "NZ39"], dims="x")
-        >>> da
-        <xarray.DataArray (x: 4)> Size: 112B
-        array(['PAR184', 'TKO65', 'NBO9139', 'NZ39'], dtype='<U7')
-        Dimensions without coordinates: x
-
-        Pad the strings
-
-        >>> filled = da.str.pad(8, side="left", fillchar="0")
-        >>> filled
-        <xarray.DataArray (x: 4)> Size: 128B
-        array(['00PAR184', '000TKO65', '0NBO9139', '0000NZ39'], dtype='<U8')
-        Dimensions without coordinates: x
-
-        Pad strings on the right side
-
-        >>> filled = da.str.pad(8, side="right", fillchar="0")
-        >>> filled
-        <xarray.DataArray (x: 4)> Size: 128B
-        array(['PAR18400', 'TKO65000', 'NBO91390', 'NZ390000'], dtype='<U8')
-        Dimensions without coordinates: x
-
-        Pad strings on both sides
-
-        >>> filled = da.str.pad(8, side="both", fillchar="0")
-        >>> filled
-        <xarray.DataArray (x: 4)> Size: 128B
-        array(['0PAR1840', '0TKO6500', 'NBO91390', '00NZ3900'], dtype='<U8')
-        Dimensions without coordinates: x
-
-        Using an array-like width
-
-        >>> width = xr.DataArray([8, 10], dims="y")
-        >>> filled = da.str.pad(width, side="left", fillchar="0")
-        >>> filled
-        <xarray.DataArray (x: 4, y: 2)> Size: 320B
-        array([['00PAR184', '0000PAR184'],
-               ['000TKO65', '00000TKO65'],
-               ['0NBO9139', '000NBO9139'],
-               ['0000NZ39', '000000NZ39']], dtype='<U10')
-        Dimensions without coordinates: x, y
-
-        Using an array-like value for fillchar
-
-        >>> fillchar = xr.DataArray(["0", "-"], dims="y")
-        >>> filled = da.str.pad(8, side="left", fillchar=fillchar)
-        >>> filled
-        <xarray.DataArray (x: 4, y: 2)> Size: 256B
-        array([['00PAR184', '--PAR184'],
-               ['000TKO65', '---TKO65'],
-               ['0NBO9139', '-NBO9139'],
-               ['0000NZ39', '----NZ39']], dtype='<U8')
-        Dimensions without coordinates: x, y
         """
         if side == "left":
             func = self.rjust
@@ -1361,29 +977,26 @@ class StringAccessor[T_DataArray: DataArray]:
         self,
         *,
         func: Callable,
-        np_func: Callable,
         width: int | Any,
         fillchar: str | bytes | Any = " ",
     ) -> T_DataArray:
-        """Handle padding operations."""
+        """
+        Wrapper function to handle padding operations
+        """
         fillchar = self._stringify(fillchar)
-        # check here, np.strings raises a different error
-        if isinstance(fillchar, str | bytes) and len(fillchar) != 1:
-            raise TypeError("fillchar must be a character, not str")
-        # np.strings requires integer widths
-        width = width.astype(int) if hasattr(width, "astype") else int(width)
 
         def overfunc(x, iwidth, ifillchar):
             if len(ifillchar) != 1:
                 raise TypeError("fillchar must be a character, not str")
-            return func(x, iwidth, ifillchar)
+            return func(x, int(iwidth), ifillchar)
 
-        return self._apply(func=overfunc, np_func=np_func, func_args=(width, fillchar))
+        return self._apply(func=overfunc, func_args=(width, fillchar))
 
     def center(
         self, width: int | Any, fillchar: str | bytes | Any = " "
     ) -> T_DataArray:
-        """Pad left and right side of each string in the array.
+        """
+        Pad left and right side of each string in the array.
 
         If `width` or 'fillchar` is array-like, they are broadcast
         against the array and applied elementwise.
@@ -1401,17 +1014,16 @@ class StringAccessor[T_DataArray: DataArray]:
         -------
         filled : same type as values
         """
-        func = self._method("center")
-        return self._padder(
-            func=func, np_func=np.strings.center, width=width, fillchar=fillchar
-        )
+        func = self._obj.dtype.type.center
+        return self._padder(func=func, width=width, fillchar=fillchar)
 
     def ljust(
         self,
         width: int | Any,
         fillchar: str | bytes | Any = " ",
     ) -> T_DataArray:
-        """Pad right side of each string in the array.
+        """
+        Pad right side of each string in the array.
 
         If `width` or 'fillchar` is array-like, they are broadcast
         against the array and applied elementwise.
@@ -1429,17 +1041,16 @@ class StringAccessor[T_DataArray: DataArray]:
         -------
         filled : same type as values
         """
-        func = self._method("ljust")
-        return self._padder(
-            func=func, np_func=np.strings.ljust, width=width, fillchar=fillchar
-        )
+        func = self._obj.dtype.type.ljust
+        return self._padder(func=func, width=width, fillchar=fillchar)
 
     def rjust(
         self,
         width: int | Any,
         fillchar: str | bytes | Any = " ",
     ) -> T_DataArray:
-        """Pad left side of each string in the array.
+        """
+        Pad left side of each string in the array.
 
         If `width` or 'fillchar` is array-like, they are broadcast
         against the array and applied elementwise.
@@ -1457,19 +1068,16 @@ class StringAccessor[T_DataArray: DataArray]:
         -------
         filled : same type as values
         """
-        func = self._method("rjust")
-        return self._padder(
-            func=func, np_func=np.strings.rjust, width=width, fillchar=fillchar
-        )
+        func = self._obj.dtype.type.rjust
+        return self._padder(func=func, width=width, fillchar=fillchar)
 
     def zfill(self, width: int | Any) -> T_DataArray:
-        """Pad each string in the array by prepending '0' characters.
+        """
+        Pad each string in the array by prepending '0' characters.
 
         Strings in the array are padded with '0' characters on the
         left of the string to reach a total string length  `width`. Strings
         in the array with length greater or equal to `width` are unchanged.
-        Like :meth:`str.zfill`, a leading sign (``+`` or ``-``) stays at the
-        start of the string and the '0' characters are inserted after it.
 
         If `width` is array-like, it is broadcast against the array and applied
         elementwise.
@@ -1484,10 +1092,7 @@ class StringAccessor[T_DataArray: DataArray]:
         -------
         filled : same type as values
         """
-        # np.strings requires integer widths
-        width = width.astype(int) if hasattr(width, "astype") else int(width)
-        func = self._method("zfill")
-        return self._apply(func=func, np_func=np.strings.zfill, func_args=(width,))
+        return self.rjust(width, fillchar="0")
 
     def contains(
         self,
@@ -1496,7 +1101,8 @@ class StringAccessor[T_DataArray: DataArray]:
         flags: int = 0,
         regex: bool = True,
     ) -> T_DataArray:
-        """Test if pattern or regex is contained within each string of the array.
+        """
+        Test if pattern or regex is contained within each string of the array.
 
         Return boolean array based on whether a given pattern or regex is
         contained within a string of the array.
@@ -1537,7 +1143,6 @@ class StringAccessor[T_DataArray: DataArray]:
                 "Must use regular expression matching for regular expression object."
             )
 
-        np_func = None
         if regex:
             if not is_compiled_re:
                 pat = self._re_compile(pat=pat, flags=flags, case=case)
@@ -1551,13 +1156,16 @@ class StringAccessor[T_DataArray: DataArray]:
             pat = self._stringify(pat)
             if case or case is None:
                 func = lambda x, ipat: ipat in x
-                np_func = lambda x, ipat: np.strings.find(x, ipat) >= 0
-            elif self._obj.dtype.kind == "S":
-                func = lambda x, ipat: ipat.upper() in x.upper()
+            elif self._obj.dtype.char == "U":
+                uppered = self.casefold()
+                uppat = StringAccessor(pat).casefold()  # type: ignore[type-var]  # hack?
+                return uppered.str.contains(uppat, regex=False)  # type: ignore[return-value]
             else:
-                func = lambda x, ipat: ipat.casefold() in x.casefold()
+                uppered = self.upper()
+                uppat = StringAccessor(pat).upper()  # type: ignore[type-var]  # hack?
+                return uppered.str.contains(uppat, regex=False)  # type: ignore[return-value]
 
-        return self._apply(func=func, np_func=np_func, func_args=(pat,), dtype=bool)
+        return self._apply(func=func, func_args=(pat,), dtype=bool)
 
     def match(
         self,
@@ -1565,7 +1173,8 @@ class StringAccessor[T_DataArray: DataArray]:
         case: bool | None = None,
         flags: int = 0,
     ) -> T_DataArray:
-        """Determine if each string in the array matches a regular expression.
+        """
+        Determine if each string in the array matches a regular expression.
 
         The pattern `pat` can either be a single ``str`` or `re.Pattern` or
         array-like of ``str`` or `re.Pattern`. If array-like, it is broadcast
@@ -1598,7 +1207,8 @@ class StringAccessor[T_DataArray: DataArray]:
     def strip(
         self, to_strip: str | bytes | Any = None, side: str = "both"
     ) -> T_DataArray:
-        """Remove leading and trailing characters.
+        """
+        Remove leading and trailing characters.
 
         Strip whitespaces (including newlines) or a set of specified characters
         from each string in the array from left and/or right sides.
@@ -1619,39 +1229,23 @@ class StringAccessor[T_DataArray: DataArray]:
         -------
         stripped : same type as values
         """
+        if to_strip is not None:
+            to_strip = self._stringify(to_strip)
+
         if side == "both":
-            method = "strip"
+            func = lambda x, y: x.strip(y)
         elif side == "left":
-            method = "lstrip"
+            func = lambda x, y: x.lstrip(y)
         elif side == "right":
-            method = "rstrip"
+            func = lambda x, y: x.rstrip(y)
         else:  # pragma: no cover
             raise ValueError("Invalid side")
 
-        if to_strip is None:
-            # don't pass None as argument, dask turns it into an object array
-            func: Callable = methodcaller(method)
-            func_args: tuple = ()
-        else:
-            func = lambda x, y: getattr(x, method)(y)
-            func_args = (self._stringify(to_strip),)
-
-        result = self._apply(
-            func=func, np_func=getattr(np.strings, method), func_args=func_args
-        )
-        if (
-            result.dtype.kind in "US"
-            and result.size > 0
-            and not is_chunked_array(result.data)
-        ):
-            # np.strings keeps the width of the input dtype, shrink it to the
-            # longest string like the elementwise path
-            width = max(int(np.strings.str_len(result.data).max()), 1)
-            result = result.astype(f"{result.dtype.kind}{width}")
-        return result
+        return self._apply(func=func, func_args=(to_strip,))
 
     def lstrip(self, to_strip: str | bytes | Any = None) -> T_DataArray:
-        """Remove leading characters.
+        """
+        Remove leading characters.
 
         Strip whitespaces (including newlines) or a set of specified characters
         from each string in the array from the left side.
@@ -1673,7 +1267,8 @@ class StringAccessor[T_DataArray: DataArray]:
         return self.strip(to_strip, side="left")
 
     def rstrip(self, to_strip: str | bytes | Any = None) -> T_DataArray:
-        """Remove trailing characters.
+        """
+        Remove trailing characters.
 
         Strip whitespaces (including newlines) or a set of specified characters
         from each string in the array from the right side.
@@ -1695,7 +1290,8 @@ class StringAccessor[T_DataArray: DataArray]:
         return self.strip(to_strip, side="right")
 
     def wrap(self, width: int | Any, **kwargs) -> T_DataArray:
-        """Wrap long strings in the array in paragraphs with length less than `width`.
+        """
+        Wrap long strings in the array in paragraphs with length less than `width`.
 
         This method has the same keyword parameters and defaults as
         :class:`textwrap.TextWrapper`.
@@ -1722,12 +1318,13 @@ class StringAccessor[T_DataArray: DataArray]:
 
     # Mapping is only covariant in its values, maybe use a custom CovariantMapping?
     def translate(self, table: Mapping[Any, str | bytes | int | None]) -> T_DataArray:
-        """Map characters of each string through the given mapping table.
+        """
+        Map characters of each string through the given mapping table.
 
         Parameters
         ----------
         table : dict-like from and to str or bytes or int
-            A mapping of Unicode ordinals to Unicode ordinals, strings, int
+            A a mapping of Unicode ordinals to Unicode ordinals, strings, int
             or None. Unmapped characters are left untouched. Characters mapped
             to None are deleted. :meth:`str.maketrans` is a helper function for
             making translation tables.
@@ -1743,7 +1340,8 @@ class StringAccessor[T_DataArray: DataArray]:
         self,
         repeats: int | Any,
     ) -> T_DataArray:
-        """Repeat each string in the array.
+        """
+        Repeat each string in the array.
 
         If `repeats` is array-like, it is broadcast against the array and applied
         elementwise.
@@ -1760,7 +1358,7 @@ class StringAccessor[T_DataArray: DataArray]:
             Array of repeated string objects.
         """
         func = lambda x, y: x * y
-        return self._apply(func=func, np_func=np.strings.multiply, func_args=(repeats,))
+        return self._apply(func=func, func_args=(repeats,))
 
     def find(
         self,
@@ -1769,10 +1367,10 @@ class StringAccessor[T_DataArray: DataArray]:
         end: int | Any = None,
         side: str = "left",
     ) -> T_DataArray:
-        """Return lowest or highest indexes of a substring in each string in the array.
-
-        Return the indexes where the substring is fully contained between
-        [start:end]. Return -1 on failure.
+        """
+        Return lowest or highest indexes in each strings in the array
+        where the substring is fully contained between [start:end].
+        Return -1 on failure.
 
         If `start`, `end`, or 'sub` is array-like, they are broadcast
         against the array and applied elementwise.
@@ -1796,9 +1394,6 @@ class StringAccessor[T_DataArray: DataArray]:
         found : array of int
         """
         sub = self._stringify(sub)
-        # don't pass None as argument, dask turns it into an object array
-        if end is None:
-            end = np.iinfo(np.int64).max
 
         if side == "left":
             method = "find"
@@ -1808,12 +1403,7 @@ class StringAccessor[T_DataArray: DataArray]:
             raise ValueError("Invalid side")
 
         func = lambda x, isub, istart, iend: getattr(x, method)(isub, istart, iend)
-        return self._apply(
-            func=func,
-            np_func=getattr(np.strings, method),
-            func_args=(sub, start, end),
-            dtype=int,
-        )
+        return self._apply(func=func, func_args=(sub, start, end), dtype=int)
 
     def rfind(
         self,
@@ -1821,10 +1411,10 @@ class StringAccessor[T_DataArray: DataArray]:
         start: int | Any = 0,
         end: int | Any = None,
     ) -> T_DataArray:
-        """Return highest indexes of a substring in each string in the array.
-
-        Return the indexes where the substring is fully contained between
-        [start:end]. Return -1 on failure.
+        """
+        Return highest indexes in each strings in the array
+        where the substring is fully contained between [start:end].
+        Return -1 on failure.
 
         If `start`, `end`, or 'sub` is array-like, they are broadcast
         against the array and applied elementwise.
@@ -1854,11 +1444,11 @@ class StringAccessor[T_DataArray: DataArray]:
         end: int | Any = None,
         side: str = "left",
     ) -> T_DataArray:
-        """Return lowest or highest indexes of a substring in each string in the array.
-
-        Return the indexes where the substring is fully contained between
-        [start:end]. This is the same as ``str.find`` except instead of
-        returning -1, it raises a ValueError when the substring is not found.
+        """
+        Return lowest or highest indexes in each strings where the substring is
+        fully contained between [start:end]. This is the same as
+        ``str.find`` except instead of returning -1, it raises a ValueError
+        when the substring is not found.
 
         If `start`, `end`, or 'sub` is array-like, they are broadcast
         against the array and applied elementwise.
@@ -1887,9 +1477,6 @@ class StringAccessor[T_DataArray: DataArray]:
             substring is not found
         """
         sub = self._stringify(sub)
-        # don't pass None as argument, dask turns it into an object array
-        if end is None:
-            end = np.iinfo(np.int64).max
 
         if side == "left":
             method = "index"
@@ -1899,12 +1486,7 @@ class StringAccessor[T_DataArray: DataArray]:
             raise ValueError("Invalid side")
 
         func = lambda x, isub, istart, iend: getattr(x, method)(isub, istart, iend)
-        return self._apply(
-            func=func,
-            np_func=getattr(np.strings, method),
-            func_args=(sub, start, end),
-            dtype=int,
-        )
+        return self._apply(func=func, func_args=(sub, start, end), dtype=int)
 
     def rindex(
         self,
@@ -1912,11 +1494,11 @@ class StringAccessor[T_DataArray: DataArray]:
         start: int | Any = 0,
         end: int | Any = None,
     ) -> T_DataArray:
-        """Return highest indexes of a substring in each string in the array.
-
-        Return the indexes where the substring is fully contained between
-        [start:end]. This is the same as ``str.rfind`` except instead of
-        returning -1, it raises a ValueError when the substring is not found.
+        """
+        Return highest indexes in each strings where the substring is
+        fully contained between [start:end]. This is the same as
+        ``str.rfind`` except instead of returning -1, it raises a ValueError
+        when the substring is not found.
 
         If `start`, `end`, or 'sub` is array-like, they are broadcast
         against the array and applied elementwise.
@@ -1953,7 +1535,8 @@ class StringAccessor[T_DataArray: DataArray]:
         flags: int = 0,
         regex: bool = True,
     ) -> T_DataArray:
-        """Replace occurrences of pattern/regex in the array with some string.
+        """
+        Replace occurrences of pattern/regex in the array with some string.
 
         If `pat`, `repl`, or 'n` is array-like, they are broadcast
         against the array and applied elementwise.
@@ -2006,34 +1589,15 @@ class StringAccessor[T_DataArray: DataArray]:
         if not regex and callable(repl):
             raise ValueError("Cannot use a callable replacement when regex=False")
 
-        np_func = None
         if regex:
             pat = self._re_compile(pat=pat, flags=flags, case=case)
-            # ``re.sub`` interprets ``count=0`` as "replace every occurrence",
-            # so ``n=0`` has to be special-cased to mean "replace nothing".
-            func = lambda x, ipat, irepl, i_n: (
-                x if i_n == 0 else ipat.sub(repl=irepl, string=x, count=max(i_n, 0))
+            func = lambda x, ipat, irepl, i_n: ipat.sub(
+                repl=irepl, string=x, count=i_n if i_n >= 0 else 0
             )
         else:
             pat = self._stringify(pat)
-            if case is False:
-                # Literal match, but case-insensitive: escape the pattern and
-                # return the replacement as-is so it is not parsed as a template.
-                func = lambda x, ipat, irepl, i_n: (
-                    x
-                    if i_n == 0
-                    else re.sub(
-                        re.escape(ipat),
-                        lambda _: irepl,
-                        x,
-                        count=max(i_n, 0),
-                        flags=re.IGNORECASE,
-                    )
-                )
-            else:
-                func = lambda x, ipat, irepl, i_n: x.replace(ipat, irepl, i_n)
-                np_func = np.strings.replace
-        return self._apply(func=func, np_func=np_func, func_args=(pat, repl, n))
+            func = lambda x, ipat, irepl, i_n: x.replace(ipat, irepl, i_n)
+        return self._apply(func=func, func_args=(pat, repl, n))
 
     def extract(
         self,
@@ -2042,7 +1606,9 @@ class StringAccessor[T_DataArray: DataArray]:
         case: bool | None = None,
         flags: int = 0,
     ) -> T_DataArray:
-        r"""Extract the first match of capture groups in the regex pat as a new dimension.
+        r"""
+        Extract the first match of capture groups in the regex pat as a new
+        dimension in a DataArray.
 
         For each string in the DataArray, extract groups from the first match
         of regular expression pat.
@@ -2084,14 +1650,6 @@ class StringAccessor[T_DataArray: DataArray]:
         KeyError
             The given dimension is already present in the DataArray.
 
-        See Also
-        --------
-        DataArray.str.extractall
-        DataArray.str.findall
-        re.compile
-        re.search
-        pandas.Series.str.extract
-
         Examples
         --------
         Create a string array
@@ -2115,7 +1673,7 @@ class StringAccessor[T_DataArray: DataArray]:
         Extract matches
 
         >>> value.str.extract(r"(\w+)_Xy_(\d*)", dim="match")
-        <xarray.DataArray (X: 2, Y: 3, match: 2)> Size: 288B
+        <xarray.DataArray (X: 2, Y: 3, match: 2)>
         array([[['a', '0'],
                 ['bab', '110'],
                 ['abc', '01']],
@@ -2124,6 +1682,14 @@ class StringAccessor[T_DataArray: DataArray]:
                 ['', ''],
                 ['abcdef', '101']]], dtype='<U6')
         Dimensions without coordinates: X, Y, match
+
+        See Also
+        --------
+        DataArray.str.extractall
+        DataArray.str.findall
+        re.compile
+        re.search
+        pandas.Series.str.extract
         """
         pat = self._re_compile(pat=pat, flags=flags, case=case)
 
@@ -2159,26 +1725,23 @@ class StringAccessor[T_DataArray: DataArray]:
         def _get_res_multi(val, pat):
             match = pat.search(val)
             if match is None:
-                return np.array([""] * maxgroups, dtype=np.object_)
+                return np.array([""], val.dtype)
             match = match.groups()
             match = [grp if grp is not None else "" for grp in match]
-            return np.array(match, dtype=np.object_)
+            return np.array(match, val.dtype)
 
         if dim is None:
             return self._apply(func=_get_res_single, func_args=(pat,))
         else:
             # dtype MUST be object or strings can be truncated
             # See: https://github.com/numpy/numpy/issues/8352
-            return duck_array_ops.astype(
-                self._apply(
-                    func=_get_res_multi,
-                    func_args=(pat,),
-                    dtype=np.object_,
-                    output_core_dims=[[dim]],
-                    output_sizes={dim: maxgroups},
-                ),
-                self._obj.dtype.kind,
-            )
+            return self._apply(
+                func=_get_res_multi,
+                func_args=(pat,),
+                dtype=np.object_,
+                output_core_dims=[[dim]],
+                output_sizes={dim: maxgroups},
+            ).astype(self._obj.dtype.kind)
 
     def extractall(
         self,
@@ -2188,7 +1751,9 @@ class StringAccessor[T_DataArray: DataArray]:
         case: bool | None = None,
         flags: int = 0,
     ) -> T_DataArray:
-        r"""Extract all matches of capture groups in the regex pat as new dimensions.
+        r"""
+        Extract all matches of capture groups in the regex pat as new
+        dimensions in a DataArray.
 
         For each string in the DataArray, extract groups from all matches
         of regular expression pat.
@@ -2234,14 +1799,6 @@ class StringAccessor[T_DataArray: DataArray]:
         KeyError
             The given dimensions names are the same.
 
-        See Also
-        --------
-        DataArray.str.extract
-        DataArray.str.findall
-        re.compile
-        re.findall
-        pandas.Series.str.extractall
-
         Examples
         --------
         Create a string array
@@ -2267,7 +1824,7 @@ class StringAccessor[T_DataArray: DataArray]:
         >>> value.str.extractall(
         ...     r"(\w+)_Xy_(\d*)", group_dim="group", match_dim="match"
         ... )
-        <xarray.DataArray (X: 2, Y: 3, group: 3, match: 2)> Size: 1kB
+        <xarray.DataArray (X: 2, Y: 3, group: 3, match: 2)>
         array([[[['a', '0'],
                  ['', ''],
                  ['', '']],
@@ -2293,6 +1850,14 @@ class StringAccessor[T_DataArray: DataArray]:
                  ['fef', '5543210'],
                  ['', '']]]], dtype='<U7')
         Dimensions without coordinates: X, Y, group, match
+
+        See Also
+        --------
+        DataArray.str.extract
+        DataArray.str.findall
+        re.compile
+        re.findall
+        pandas.Series.str.extractall
         """
         pat = self._re_compile(pat=pat, flags=flags, case=case)
 
@@ -2343,18 +1908,15 @@ class StringAccessor[T_DataArray: DataArray]:
 
             return res
 
-        return duck_array_ops.astype(
-            self._apply(
-                # dtype MUST be object or strings can be truncated
-                # See: https://github.com/numpy/numpy/issues/8352
-                func=_get_res,
-                func_args=(pat,),
-                dtype=np.object_,
-                output_core_dims=[[group_dim, match_dim]],
-                output_sizes={group_dim: maxgroups, match_dim: maxcount},
-            ),
-            self._obj.dtype.kind,
-        )
+        return self._apply(
+            # dtype MUST be object or strings can be truncated
+            # See: https://github.com/numpy/numpy/issues/8352
+            func=_get_res,
+            func_args=(pat,),
+            dtype=np.object_,
+            output_core_dims=[[group_dim, match_dim]],
+            output_sizes={group_dim: maxgroups, match_dim: maxcount},
+        ).astype(self._obj.dtype.kind)
 
     def findall(
         self,
@@ -2362,7 +1924,8 @@ class StringAccessor[T_DataArray: DataArray]:
         case: bool | None = None,
         flags: int = 0,
     ) -> T_DataArray:
-        r"""Find all occurrences of pattern or regular expression in the DataArray.
+        r"""
+        Find all occurrences of pattern or regular expression in the DataArray.
 
         Equivalent to applying re.findall() to all the elements in the DataArray.
         Results in an object array of lists.
@@ -2399,14 +1962,6 @@ class StringAccessor[T_DataArray: DataArray]:
         ValueError
             `case` is set when `pat` is a compiled regular expression.
 
-        See Also
-        --------
-        DataArray.str.extract
-        DataArray.str.extractall
-        re.compile
-        re.findall
-        pandas.Series.str.findall
-
         Examples
         --------
         Create a string array
@@ -2430,13 +1985,21 @@ class StringAccessor[T_DataArray: DataArray]:
         Extract matches
 
         >>> value.str.findall(r"(\w+)_Xy_(\d*)")
-        <xarray.DataArray (X: 2, Y: 3)> Size: 48B
+        <xarray.DataArray (X: 2, Y: 3)>
         array([[list([('a', '0')]), list([('bab', '110'), ('baab', '1100')]),
                 list([('abc', '01'), ('cbc', '2210')])],
                [list([('abcd', ''), ('dcd', '33210'), ('dccd', '332210')]),
                 list([]), list([('abcdef', '101'), ('fef', '5543210')])]],
               dtype=object)
         Dimensions without coordinates: X, Y
+
+        See Also
+        --------
+        DataArray.str.extract
+        DataArray.str.extractall
+        re.compile
+        re.findall
+        pandas.Series.str.findall
         """
         pat = self._re_compile(pat=pat, flags=flags, case=case)
 
@@ -2455,7 +2018,9 @@ class StringAccessor[T_DataArray: DataArray]:
         dim: Hashable | None,
         sep: str | bytes | Any | None,
     ) -> T_DataArray:
-        """Implement logic for `partition` and `rpartition`."""
+        """
+        Implements logic for `partition` and `rpartition`.
+        """
         sep = self._stringify(sep)
 
         if dim is None:
@@ -2464,29 +2029,27 @@ class StringAccessor[T_DataArray: DataArray]:
 
         # _apply breaks on an empty array in this case
         if not self._obj.size:
-            return self._obj.copy().expand_dims({dim: 0}, axis=-1)
+            return self._obj.copy().expand_dims({dim: 0}, axis=-1)  # type: ignore[return-value]
 
         arrfunc = lambda x, isep: np.array(func(x, isep), dtype=self._obj.dtype)
 
         # dtype MUST be object or strings can be truncated
         # See: https://github.com/numpy/numpy/issues/8352
-        return duck_array_ops.astype(
-            self._apply(
-                func=arrfunc,
-                func_args=(sep,),
-                dtype=np.object_,
-                output_core_dims=[[dim]],
-                output_sizes={dim: 3},
-            ),
-            self._obj.dtype.kind,
-        )
+        return self._apply(
+            func=arrfunc,
+            func_args=(sep,),
+            dtype=np.object_,
+            output_core_dims=[[dim]],
+            output_sizes={dim: 3},
+        ).astype(self._obj.dtype.kind)
 
     def partition(
         self,
         dim: Hashable | None,
         sep: str | bytes | Any = " ",
     ) -> T_DataArray:
-        """Split the strings in the DataArray at the first occurrence of separator `sep`.
+        """
+        Split the strings in the DataArray at the first occurrence of separator `sep`.
 
         This method splits the string at the first occurrence of `sep`,
         and returns 3 elements containing the part before the separator,
@@ -2516,14 +2079,15 @@ class StringAccessor[T_DataArray: DataArray]:
         str.partition
         pandas.Series.str.partition
         """
-        return self._partitioner(func=self._method("partition"), dim=dim, sep=sep)
+        return self._partitioner(func=self._obj.dtype.type.partition, dim=dim, sep=sep)
 
     def rpartition(
         self,
         dim: Hashable | None,
         sep: str | bytes | Any = " ",
     ) -> T_DataArray:
-        """Split the strings in the DataArray at the last occurrence of separator `sep`.
+        """
+        Split the strings in the DataArray at the last occurrence of separator `sep`.
 
         This method splits the string at the last occurrence of `sep`,
         and returns 3 elements containing the part before the separator,
@@ -2553,7 +2117,7 @@ class StringAccessor[T_DataArray: DataArray]:
         str.rpartition
         pandas.Series.str.rpartition
         """
-        return self._partitioner(func=self._method("rpartition"), dim=dim, sep=sep)
+        return self._partitioner(func=self._obj.dtype.type.rpartition, dim=dim, sep=sep)
 
     def _splitter(
         self,
@@ -2564,7 +2128,9 @@ class StringAccessor[T_DataArray: DataArray]:
         sep: str | bytes | Any | None,
         maxsplit: int,
     ) -> DataArray:
-        """Implement logic for `split` and `rsplit`."""
+        """
+        Implements logic for `split` and `rsplit`.
+        """
         if sep is not None:
             sep = self._stringify(sep)
 
@@ -2594,16 +2160,13 @@ class StringAccessor[T_DataArray: DataArray]:
 
         # dtype MUST be object or strings can be truncated
         # See: https://github.com/numpy/numpy/issues/8352
-        return duck_array_ops.astype(
-            self._apply(
-                func=_dosplit,
-                func_args=(sep,),
-                dtype=np.object_,
-                output_core_dims=[[dim]],
-                output_sizes={dim: maxsplit},
-            ),
-            self._obj.dtype.kind,
-        )
+        return self._apply(
+            func=_dosplit,
+            func_args=(sep,),
+            dtype=np.object_,
+            output_core_dims=[[dim]],
+            output_sizes={dim: maxsplit},
+        ).astype(self._obj.dtype.kind)
 
     def split(
         self,
@@ -2611,7 +2174,8 @@ class StringAccessor[T_DataArray: DataArray]:
         sep: str | bytes | Any = None,
         maxsplit: int = -1,
     ) -> DataArray:
-        r"""Split strings in a DataArray around the given separator/delimiter `sep`.
+        r"""
+        Split strings in a DataArray around the given separator/delimiter `sep`.
 
         Splits the string in the DataArray from the beginning,
         at the specified delimiter string.
@@ -2633,13 +2197,7 @@ class StringAccessor[T_DataArray: DataArray]:
 
         Returns
         -------
-        split : same type as values or object array
-
-        See Also
-        --------
-        DataArray.str.rsplit
-        str.split
-        pandas.Series.str.split
+        splitted : same type as values or object array
 
         Examples
         --------
@@ -2655,8 +2213,8 @@ class StringAccessor[T_DataArray: DataArray]:
 
         Split once and put the results in a new dimension
 
-        >>> values.str.split(dim="split", maxsplit=1)
-        <xarray.DataArray (X: 2, Y: 3, split: 2)> Size: 864B
+        >>> values.str.split(dim="splitted", maxsplit=1)
+        <xarray.DataArray (X: 2, Y: 3, splitted: 2)>
         array([[['abc', 'def'],
                 ['spam', 'eggs\tswallow'],
                 ['red_blue', '']],
@@ -2664,12 +2222,12 @@ class StringAccessor[T_DataArray: DataArray]:
                [['test0', 'test1\ntest2\n\ntest3'],
                 ['', ''],
                 ['abra', 'ka\nda\tbra']]], dtype='<U18')
-        Dimensions without coordinates: X, Y, split
+        Dimensions without coordinates: X, Y, splitted
 
         Split as many times as needed and put the results in a new dimension
 
-        >>> values.str.split(dim="split")
-        <xarray.DataArray (X: 2, Y: 3, split: 4)> Size: 768B
+        >>> values.str.split(dim="splitted")
+        <xarray.DataArray (X: 2, Y: 3, splitted: 4)>
         array([[['abc', 'def', '', ''],
                 ['spam', 'eggs', 'swallow', ''],
                 ['red_blue', '', '', '']],
@@ -2677,12 +2235,12 @@ class StringAccessor[T_DataArray: DataArray]:
                [['test0', 'test1', 'test2', 'test3'],
                 ['', '', '', ''],
                 ['abra', 'ka', 'da', 'bra']]], dtype='<U8')
-        Dimensions without coordinates: X, Y, split
+        Dimensions without coordinates: X, Y, splitted
 
         Split once and put the results in lists
 
         >>> values.str.split(dim=None, maxsplit=1)
-        <xarray.DataArray (X: 2, Y: 3)> Size: 48B
+        <xarray.DataArray (X: 2, Y: 3)>
         array([[list(['abc', 'def']), list(['spam', 'eggs\tswallow']),
                 list(['red_blue'])],
                [list(['test0', 'test1\ntest2\n\ntest3']), list([]),
@@ -2692,7 +2250,7 @@ class StringAccessor[T_DataArray: DataArray]:
         Split as many times as needed and put the results in a list
 
         >>> values.str.split(dim=None)
-        <xarray.DataArray (X: 2, Y: 3)> Size: 48B
+        <xarray.DataArray (X: 2, Y: 3)>
         array([[list(['abc', 'def']), list(['spam', 'eggs', 'swallow']),
                 list(['red_blue'])],
                [list(['test0', 'test1', 'test2', 'test3']), list([]),
@@ -2701,8 +2259,8 @@ class StringAccessor[T_DataArray: DataArray]:
 
         Split only on spaces
 
-        >>> values.str.split(dim="split", sep=" ")
-        <xarray.DataArray (X: 2, Y: 3, split: 3)> Size: 2kB
+        >>> values.str.split(dim="splitted", sep=" ")
+        <xarray.DataArray (X: 2, Y: 3, splitted: 3)>
         array([[['abc', 'def', ''],
                 ['spam\t\teggs\tswallow', '', ''],
                 ['red_blue', '', '']],
@@ -2710,10 +2268,16 @@ class StringAccessor[T_DataArray: DataArray]:
                [['test0\ntest1\ntest2\n\ntest3', '', ''],
                 ['', '', ''],
                 ['abra', '', 'ka\nda\tbra']]], dtype='<U24')
-        Dimensions without coordinates: X, Y, split
+        Dimensions without coordinates: X, Y, splitted
+
+        See Also
+        --------
+        DataArray.str.rsplit
+        str.split
+        pandas.Series.str.split
         """
         return self._splitter(
-            func=self._method("split"),
+            func=self._obj.dtype.type.split,
             pre=True,
             dim=dim,
             sep=sep,
@@ -2726,7 +2290,8 @@ class StringAccessor[T_DataArray: DataArray]:
         sep: str | bytes | Any = None,
         maxsplit: int | Any = -1,
     ) -> DataArray:
-        r"""Split strings in a DataArray around the given separator/delimiter `sep`.
+        r"""
+        Split strings in a DataArray around the given separator/delimiter `sep`.
 
         Splits the string in the DataArray from the end,
         at the specified delimiter string.
@@ -2750,13 +2315,7 @@ class StringAccessor[T_DataArray: DataArray]:
 
         Returns
         -------
-        rsplit : same type as values or object array
-
-        See Also
-        --------
-        DataArray.str.split
-        str.rsplit
-        pandas.Series.str.rsplit
+        rsplitted : same type as values or object array
 
         Examples
         --------
@@ -2772,8 +2331,8 @@ class StringAccessor[T_DataArray: DataArray]:
 
         Split once and put the results in a new dimension
 
-        >>> values.str.rsplit(dim="split", maxsplit=1)
-        <xarray.DataArray (X: 2, Y: 3, split: 2)> Size: 816B
+        >>> values.str.rsplit(dim="splitted", maxsplit=1)
+        <xarray.DataArray (X: 2, Y: 3, splitted: 2)>
         array([[['abc', 'def'],
                 ['spam\t\teggs', 'swallow'],
                 ['', 'red_blue']],
@@ -2781,12 +2340,12 @@ class StringAccessor[T_DataArray: DataArray]:
                [['test0\ntest1\ntest2', 'test3'],
                 ['', ''],
                 ['abra  ka\nda', 'bra']]], dtype='<U17')
-        Dimensions without coordinates: X, Y, split
+        Dimensions without coordinates: X, Y, splitted
 
         Split as many times as needed and put the results in a new dimension
 
-        >>> values.str.rsplit(dim="split")
-        <xarray.DataArray (X: 2, Y: 3, split: 4)> Size: 768B
+        >>> values.str.rsplit(dim="splitted")
+        <xarray.DataArray (X: 2, Y: 3, splitted: 4)>
         array([[['', '', 'abc', 'def'],
                 ['', 'spam', 'eggs', 'swallow'],
                 ['', '', '', 'red_blue']],
@@ -2794,12 +2353,12 @@ class StringAccessor[T_DataArray: DataArray]:
                [['test0', 'test1', 'test2', 'test3'],
                 ['', '', '', ''],
                 ['abra', 'ka', 'da', 'bra']]], dtype='<U8')
-        Dimensions without coordinates: X, Y, split
+        Dimensions without coordinates: X, Y, splitted
 
         Split once and put the results in lists
 
         >>> values.str.rsplit(dim=None, maxsplit=1)
-        <xarray.DataArray (X: 2, Y: 3)> Size: 48B
+        <xarray.DataArray (X: 2, Y: 3)>
         array([[list(['abc', 'def']), list(['spam\t\teggs', 'swallow']),
                 list(['red_blue'])],
                [list(['test0\ntest1\ntest2', 'test3']), list([]),
@@ -2809,7 +2368,7 @@ class StringAccessor[T_DataArray: DataArray]:
         Split as many times as needed and put the results in a list
 
         >>> values.str.rsplit(dim=None)
-        <xarray.DataArray (X: 2, Y: 3)> Size: 48B
+        <xarray.DataArray (X: 2, Y: 3)>
         array([[list(['abc', 'def']), list(['spam', 'eggs', 'swallow']),
                 list(['red_blue'])],
                [list(['test0', 'test1', 'test2', 'test3']), list([]),
@@ -2818,8 +2377,8 @@ class StringAccessor[T_DataArray: DataArray]:
 
         Split only on spaces
 
-        >>> values.str.rsplit(dim="split", sep=" ")
-        <xarray.DataArray (X: 2, Y: 3, split: 3)> Size: 2kB
+        >>> values.str.rsplit(dim="splitted", sep=" ")
+        <xarray.DataArray (X: 2, Y: 3, splitted: 3)>
         array([[['', 'abc', 'def'],
                 ['', '', 'spam\t\teggs\tswallow'],
                 ['', '', 'red_blue']],
@@ -2827,10 +2386,16 @@ class StringAccessor[T_DataArray: DataArray]:
                [['', '', 'test0\ntest1\ntest2\n\ntest3'],
                 ['', '', ''],
                 ['abra', '', 'ka\nda\tbra']]], dtype='<U24')
-        Dimensions without coordinates: X, Y, split
+        Dimensions without coordinates: X, Y, splitted
+
+        See Also
+        --------
+        DataArray.str.split
+        str.rsplit
+        pandas.Series.str.rsplit
         """
         return self._splitter(
-            func=self._method("rsplit"),
+            func=self._obj.dtype.type.rsplit,
             pre=False,
             dim=dim,
             sep=sep,
@@ -2842,7 +2407,8 @@ class StringAccessor[T_DataArray: DataArray]:
         dim: Hashable,
         sep: str | bytes | Any = "|",
     ) -> DataArray:
-        """Return DataArray of dummy/indicator variables.
+        """
+        Return DataArray of dummy/indicator variables.
 
         Each string in the DataArray is split at `sep`.
         A new dimension is created with coordinates for each unique result,
@@ -2864,10 +2430,6 @@ class StringAccessor[T_DataArray: DataArray]:
         -------
         dummies : array of bool
 
-        See Also
-        --------
-        pandas.Series.str.get_dummies
-
         Examples
         --------
         Create a string array
@@ -2883,7 +2445,7 @@ class StringAccessor[T_DataArray: DataArray]:
         Extract dummy values
 
         >>> values.str.get_dummies(dim="dummies")
-        <xarray.DataArray (X: 2, Y: 3, dummies: 5)> Size: 30B
+        <xarray.DataArray (X: 2, Y: 3, dummies: 5)>
         array([[[ True, False,  True, False,  True],
                 [False,  True, False, False, False],
                 [ True, False,  True,  True, False]],
@@ -2892,8 +2454,12 @@ class StringAccessor[T_DataArray: DataArray]:
                 [False, False,  True, False,  True],
                 [ True, False, False, False, False]]])
         Coordinates:
-          * dummies  (dummies) <U6 120B 'a' 'ab' 'abc' 'abcd' 'ab~abc'
+          * dummies  (dummies) <U6 'a' 'ab' 'abc' 'abcd' 'ab~abc'
         Dimensions without coordinates: X, Y
+
+        See Also
+        --------
+        pandas.Series.str.get_dummies
         """
         # _apply breaks on an empty array in this case
         if not self._obj.size:
@@ -2916,7 +2482,8 @@ class StringAccessor[T_DataArray: DataArray]:
         return res
 
     def decode(self, encoding: str, errors: str = "strict") -> T_DataArray:
-        """Decode character string in the array using indicated encoding.
+        """
+        Decode character string in the array using indicated encoding.
 
         Parameters
         ----------
@@ -2941,7 +2508,8 @@ class StringAccessor[T_DataArray: DataArray]:
         return self._apply(func=func, dtype=np.str_)
 
     def encode(self, encoding: str, errors: str = "strict") -> T_DataArray:
-        """Encode character string in the array using indicated encoding.
+        """
+        Encode character string in the array using indicated encoding.
 
         Parameters
         ----------

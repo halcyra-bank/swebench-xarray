@@ -5,18 +5,17 @@ import pickle
 import sys
 from contextlib import suppress
 from textwrap import dedent
-from typing import Any
 
 import numpy as np
 import pandas as pd
 import pytest
+from packaging.version import Version
 
 import xarray as xr
-import xarray.ufuncs as xu
 from xarray import DataArray, Dataset, Variable
 from xarray.core import duck_array_ops
 from xarray.core.duck_array_ops import lazy_array_equiv
-from xarray.core.indexes import PandasIndex
+from xarray.core.pycompat import mod_version
 from xarray.testing import assert_chunks_equal
 from xarray.tests import (
     assert_allclose,
@@ -24,34 +23,23 @@ from xarray.tests import (
     assert_equal,
     assert_frame_equal,
     assert_identical,
-    dask_array_api,
-    dask_array_type,
-    has_dask_array_expr,
     mock,
     raise_if_dask_computes,
-    requires_cftime,
     requires_pint,
     requires_scipy_or_netCDF4,
 )
-from xarray.tests.backends.base import create_tmp_file
+from xarray.tests.test_backends import create_tmp_file
 
 dask = pytest.importorskip("dask")
-pytest.importorskip("dask.array")
+da = pytest.importorskip("dask.array")
 dd = pytest.importorskip("dask.dataframe")
-da = dask_array_api
-
-
-def dask_compute_patch_target():
-    if has_dask_array_expr:
-        return "dask.compute"
-    return "dask.array.compute"
-
+dask_version = mod_version("dask")
 
 ON_WINDOWS = sys.platform == "win32"
 
 
 def test_raise_if_dask_computes():
-    data = da.from_array(np.random.default_rng(0).random((4, 6)), chunks=(2, 2))
+    data = da.from_array(np.random.RandomState(0).randn(4, 6), chunks=(2, 2))
     with pytest.raises(RuntimeError, match=r"Too many computes"):
         with raise_if_dask_computes():
             data.compute()
@@ -67,18 +55,18 @@ class DaskTestCase:
                 if k in actual.xindexes:
                     assert isinstance(v.data, np.ndarray)
                 else:
-                    assert isinstance(v.data, dask_array_type)
+                    assert isinstance(v.data, da.Array)
         elif isinstance(actual, DataArray):
-            assert isinstance(actual.data, dask_array_type)
+            assert isinstance(actual.data, da.Array)
             for k, v in actual.coords.items():
                 if k in actual.xindexes:
                     assert isinstance(v.data, np.ndarray)
                 else:
-                    assert isinstance(v.data, dask_array_type)
+                    assert isinstance(v.data, da.Array)
         elif isinstance(actual, Variable):
-            assert isinstance(actual.data, dask_array_type)
+            assert isinstance(actual.data, da.Array)
         else:
-            raise AssertionError()
+            assert False
 
 
 class TestVariable(DaskTestCase):
@@ -90,7 +78,7 @@ class TestVariable(DaskTestCase):
 
     @pytest.fixture(autouse=True)
     def setUp(self):
-        self.values = np.random.default_rng(0).random((4, 6))
+        self.values = np.random.RandomState(0).randn(4, 6)
         self.data = da.from_array(self.values, chunks=(2, 2))
 
         self.eager_var = Variable(("x", "y"), self.values)
@@ -107,19 +95,20 @@ class TestVariable(DaskTestCase):
         self.assertLazyAndIdentical(self.eager_var, self.lazy_var.copy(deep=True))
 
     def test_chunk(self):
-        test_cases: list[tuple[int | dict[str, Any], tuple[tuple[int, ...], ...]]] = [
+        for chunks, expected in [
             ({}, ((2, 2), (2, 2, 2))),
             (3, ((3, 1), (3, 3))),
             ({"x": 3, "y": 3}, ((3, 1), (3, 3))),
             ({"x": 3}, ((3, 1), (2, 2, 2))),
             ({"x": (3, 1)}, ((3, 1), (2, 2, 2))),
-        ]
-        for chunks, expected in test_cases:
+        ]:
             rechunked = self.lazy_var.chunk(chunks)
             assert rechunked.chunks == expected
             self.assertLazyAndIdentical(self.eager_var, rechunked)
 
-            expected_chunksizes = dict(zip(self.lazy_var.dims, expected, strict=True))
+            expected_chunksizes = {
+                dim: chunks for dim, chunks in zip(self.lazy_var.dims, expected)
+            }
             assert rechunked.chunksizes == expected_chunksizes
 
     def test_indexing(self):
@@ -129,6 +118,9 @@ class TestVariable(DaskTestCase):
         self.assertLazyAndIdentical(u[:1], v[:1])
         self.assertLazyAndIdentical(u[[0, 1], [0, 1, 2]], v[[0, 1], [0, 1, 2]])
 
+    @pytest.mark.skipif(
+        dask_version < Version("2021.04.1"), reason="Requires dask >= 2021.04.1"
+    )
     @pytest.mark.parametrize(
         "expected_data, index",
         [
@@ -137,16 +129,23 @@ class TestVariable(DaskTestCase):
             (da.array([99, 99, 3, 99]), [0, -1, 1]),
             (da.array([99, 99, 99, 4]), np.arange(3)),
             (da.array([1, 99, 99, 99]), [False, True, True, True]),
-            (da.array([1, 99, 99, 99]), np.array([False, True, True, True])),
-            (da.array([99, 99, 99, 99]), Variable(("x"), np.array([True] * 4))),
+            (da.array([1, 99, 99, 99]), np.arange(4) > 0),
+            (da.array([99, 99, 99, 99]), Variable(("x"), da.array([1, 2, 3, 4])) > 0),
         ],
     )
     def test_setitem_dask_array(self, expected_data, index):
         arr = Variable(("x"), da.array([1, 2, 3, 4]))
         expected = Variable(("x"), expected_data)
-        with raise_if_dask_computes():
-            arr[index] = 99
+        arr[index] = 99
         assert_identical(arr, expected)
+
+    @pytest.mark.skipif(
+        dask_version >= Version("2021.04.1"), reason="Requires dask < 2021.04.1"
+    )
+    def test_setitem_dask_array_error(self):
+        with pytest.raises(TypeError, match=r"stored in a dask array"):
+            v = self.lazy_var
+            v[:1] = 0
 
     def test_squeeze(self):
         u = self.eager_var
@@ -156,9 +155,9 @@ class TestVariable(DaskTestCase):
     def test_equals(self):
         v = self.lazy_var
         assert v.equals(v)
-        assert isinstance(v.data, dask_array_type)
+        assert isinstance(v.data, da.Array)
         assert v.identical(v)
-        assert isinstance(v.data, dask_array_type)
+        assert isinstance(v.data, da.Array)
 
     def test_transpose(self):
         u = self.eager_var
@@ -192,24 +191,13 @@ class TestVariable(DaskTestCase):
         self.assertLazyAndIdentical(u + u, v + v)
         self.assertLazyAndIdentical(u[0] + u, v[0] + v)
 
-    def test_binary_op_bitshift(self) -> None:
-        # bit shifts only work on ints so we need to generate
-        # new eager and lazy vars
-        rng = np.random.default_rng(0)
-        values = rng.integers(low=-10000, high=10000, size=(4, 6))
-        data = da.from_array(values, chunks=(2, 2))
-        u = Variable(("x", "y"), values)
-        v = Variable(("x", "y"), data)
-        self.assertLazyAndIdentical(u << 2, v << 2)
-        self.assertLazyAndIdentical(u << 5, v << 5)
-        self.assertLazyAndIdentical(u >> 2, v >> 2)
-        self.assertLazyAndIdentical(u >> 5, v >> 5)
-
     def test_repr(self):
         expected = dedent(
-            f"""\
-            <xarray.Variable (x: 4, y: 6)> Size: 192B
-            {self.lazy_var.data!r}"""
+            """\
+            <xarray.Variable (x: 4, y: 6)>
+            {!r}""".format(
+                self.lazy_var.data
+            )
         )
         assert expected == repr(self.lazy_var)
 
@@ -269,10 +257,14 @@ class TestVariable(DaskTestCase):
 
     def test_missing_methods(self):
         v = self.lazy_var
-        with pytest.raises(NotImplementedError, match="dask"):
+        try:
             v.argsort()
-        with pytest.raises(NotImplementedError, match="Load the data into memory"):
-            v[0].item()  # type: ignore[attr-defined]
+        except NotImplementedError as err:
+            assert "dask" in str(err)
+        try:
+            v[0].item()
+        except NotImplementedError as err:
+            assert "dask" in str(err)
 
     def test_univariate_ufunc(self):
         u = self.eager_var
@@ -284,17 +276,6 @@ class TestVariable(DaskTestCase):
         v = self.lazy_var
         self.assertLazyAndAllClose(np.maximum(u, 0), np.maximum(v, 0))
         self.assertLazyAndAllClose(np.maximum(u, 0), np.maximum(0, v))
-
-    def test_univariate_xufunc(self):
-        u = self.eager_var
-        v = self.lazy_var
-        self.assertLazyAndAllClose(np.sin(u), xu.sin(v))
-
-    def test_bivariate_xufunc(self):
-        u = self.eager_var
-        v = self.lazy_var
-        self.assertLazyAndAllClose(np.maximum(u, 0), xu.maximum(v, 0))
-        self.assertLazyAndAllClose(np.maximum(u, 0), xu.maximum(0, v))
 
     def test_compute(self):
         u = self.eager_var
@@ -312,13 +293,8 @@ class TestVariable(DaskTestCase):
 
         (v2,) = dask.persist(v)
         assert v is not v2
-        assert len(v2.__dask_graph__()) < len(v.__dask_graph__())  # type: ignore[arg-type]
-        if has_dask_array_expr:
-            assert [key[1:] for key in dask.core.flatten(v2.__dask_keys__())] == [
-                key[1:] for key in dask.core.flatten(v.__dask_keys__())
-            ]
-        else:
-            assert v2.__dask_keys__() == v.__dask_keys__()
+        assert len(v2.__dask_graph__()) < len(v.__dask_graph__())
+        assert v2.__dask_keys__() == v.__dask_keys__()
         assert dask.is_dask_collection(v)
         assert dask.is_dask_collection(v2)
 
@@ -329,7 +305,7 @@ class TestVariable(DaskTestCase):
     def test_tokenize_duck_dask_array(self):
         import pint
 
-        unit_registry: pint.UnitRegistry = pint.UnitRegistry()
+        unit_registry = pint.UnitRegistry()
 
         q = unit_registry.Quantity(self.data, "meter")
         variable = xr.Variable(("x", "y"), q)
@@ -363,33 +339,31 @@ class TestDataArrayAndDataset(DaskTestCase):
             self.data, coords={"x": range(4)}, dims=("x", "y"), name="foo"
         )
 
-    def test_chunk(self) -> None:
-        test_cases: list[
-            tuple[int | str | dict[str, Any], tuple[tuple[int, ...], ...]]
-        ] = [
+    def test_chunk(self):
+        for chunks, expected in [
             ({}, ((2, 2), (2, 2, 2))),
             (3, ((3, 1), (3, 3))),
             ({"x": 3, "y": 3}, ((3, 1), (3, 3))),
             ({"x": 3}, ((3, 1), (2, 2, 2))),
             ({"x": (3, 1)}, ((3, 1), (2, 2, 2))),
-            ({"x": "16B"}, ((1, 1, 1, 1), (2, 2, 2))),
-            ("16B", ((1, 1, 1, 1), (1,) * 6)),
-            ("16MB", ((4,), (6,))),
-        ]
-        for chunks, expected in test_cases:
+        ]:
             # Test DataArray
             rechunked = self.lazy_array.chunk(chunks)
             assert rechunked.chunks == expected
             self.assertLazyAndIdentical(self.eager_array, rechunked)
 
-            expected_chunksizes = dict(zip(self.lazy_array.dims, expected, strict=True))
+            expected_chunksizes = {
+                dim: chunks for dim, chunks in zip(self.lazy_array.dims, expected)
+            }
             assert rechunked.chunksizes == expected_chunksizes
 
             # Test Dataset
             lazy_dataset = self.lazy_array.to_dataset()
             eager_dataset = self.eager_array.to_dataset()
-            expected_chunksizes = dict(zip(lazy_dataset.dims, expected, strict=True))
-            rechunked = lazy_dataset.chunk(chunks)  # type: ignore[assignment]
+            expected_chunksizes = {
+                dim: chunks for dim, chunks in zip(lazy_dataset.dims, expected)
+            }
+            rechunked = lazy_dataset.chunk(chunks)
 
             # Dataset.chunks has a different return type to DataArray.chunks - see issue #5843
             assert rechunked.chunks == expected_chunksizes
@@ -408,7 +382,7 @@ class TestDataArrayAndDataset(DaskTestCase):
 
     def test_lazy_dataset(self):
         lazy_ds = Dataset({"foo": (("x", "y"), self.data)})
-        assert isinstance(lazy_ds.foo.variable.data, dask_array_type)
+        assert isinstance(lazy_ds.foo.variable.data, da.Array)
 
     def test_lazy_array(self):
         u = self.eager_array
@@ -437,18 +411,10 @@ class TestDataArrayAndDataset(DaskTestCase):
         u = self.eager_array
         v = self.lazy_array + 1
 
-        if has_dask_array_expr:
-            v2 = v.persist()
-        else:
-            (v2,) = dask.persist(v)
+        (v2,) = dask.persist(v)
         assert v is not v2
         assert len(v2.__dask_graph__()) < len(v.__dask_graph__())
-        if has_dask_array_expr:
-            assert [key[1:] for key in dask.core.flatten(v2.__dask_keys__())] == [
-                key[1:] for key in dask.core.flatten(v.__dask_keys__())
-            ]
-        else:
-            assert v2.__dask_keys__() == v.__dask_keys__()
+        assert v2.__dask_keys__() == v.__dask_keys__()
         assert dask.is_dask_collection(v)
         assert dask.is_dask_collection(v2)
 
@@ -472,11 +438,7 @@ class TestDataArrayAndDataset(DaskTestCase):
 
         assert kernel_call_count == 0
         out = xr.concat(
-            [ds1, ds2, ds3],
-            dim="n",
-            data_vars="different",
-            coords="different",
-            compat="equals",
+            [ds1, ds2, ds3], dim="n", data_vars="different", coords="different"
         )
         # each kernel is computed exactly once
         assert kernel_call_count == 6
@@ -487,25 +449,16 @@ class TestDataArrayAndDataset(DaskTestCase):
         out = xr.concat([ds1, ds2, ds3], dim="n", data_vars="all", coords="all")
         # no extra kernel calls
         assert kernel_call_count == 6
-        assert isinstance(out["d"].data, dask_array_type)
-        assert isinstance(out["c"].data, dask_array_type)
+        assert isinstance(out["d"].data, dask.array.Array)
+        assert isinstance(out["c"].data, dask.array.Array)
 
         out = xr.concat([ds1, ds2, ds3], dim="n", data_vars=["d"], coords=["c"])
         # no extra kernel calls
         assert kernel_call_count == 6
-        assert isinstance(out["d"].data, dask_array_type)
-        assert isinstance(out["c"].data, dask_array_type)
+        assert isinstance(out["d"].data, dask.array.Array)
+        assert isinstance(out["c"].data, dask.array.Array)
 
-        with xr.set_options(use_new_combine_kwarg_defaults=True):
-            out = xr.concat([ds1, ds2, ds3], dim="n", data_vars=[], coords=[])
-            # no extra kernel calls
-            assert kernel_call_count == 6
-            assert isinstance(out["d"].data, dask_array_type)
-            assert isinstance(out["c"].data, dask_array_type)
-
-        out = xr.concat(
-            [ds1, ds2, ds3], dim="n", data_vars=[], coords=[], compat="equals"
-        )
+        out = xr.concat([ds1, ds2, ds3], dim="n", data_vars=[], coords=[])
         # variables are loaded once as we are validating that they're identical
         assert kernel_call_count == 12
         assert isinstance(out["d"].data, np.ndarray)
@@ -527,16 +480,12 @@ class TestDataArrayAndDataset(DaskTestCase):
         # stop computing variables as it would not have any benefit
         ds4 = Dataset(data_vars={"d": ("x", [2.0])}, coords={"c": ("x", [2.0])})
         out = xr.concat(
-            [ds1, ds2, ds4, ds3],
-            dim="n",
-            data_vars="different",
-            coords="different",
-            compat="equals",
+            [ds1, ds2, ds4, ds3], dim="n", data_vars="different", coords="different"
         )
         # the variables of ds1 and ds2 were computed, but those of ds3 didn't
         assert kernel_call_count == 22
-        assert isinstance(out["d"].data, dask_array_type)
-        assert isinstance(out["c"].data, dask_array_type)
+        assert isinstance(out["d"].data, dask.array.Array)
+        assert isinstance(out["c"].data, dask.array.Array)
         # the data of ds1 and ds2 was loaded into numpy and then
         # concatenated to the data of ds3. Thus, only ds3 is computed now.
         out.compute()
@@ -552,24 +501,20 @@ class TestDataArrayAndDataset(DaskTestCase):
 
         # now check that concat() is correctly using dask name equality to skip loads
         out = xr.concat(
-            [ds1, ds1, ds1],
-            dim="n",
-            data_vars="different",
-            coords="different",
-            compat="equals",
+            [ds1, ds1, ds1], dim="n", data_vars="different", coords="different"
         )
         assert kernel_call_count == 24
         # variables are not loaded in the output
-        assert isinstance(out["d"].data, dask_array_type)
-        assert isinstance(out["c"].data, dask_array_type)
+        assert isinstance(out["d"].data, dask.array.Array)
+        assert isinstance(out["c"].data, dask.array.Array)
 
         out = xr.concat(
             [ds1, ds1, ds1], dim="n", data_vars=[], coords=[], compat="identical"
         )
         assert kernel_call_count == 24
         # variables are not loaded in the output
-        assert isinstance(out["d"].data, dask_array_type)
-        assert isinstance(out["c"].data, dask_array_type)
+        assert isinstance(out["d"].data, dask.array.Array)
+        assert isinstance(out["c"].data, dask.array.Array)
 
         out = xr.concat(
             [ds1, ds2.compute(), ds3],
@@ -600,9 +545,6 @@ class TestDataArrayAndDataset(DaskTestCase):
         assert ds3["d"].data is d3
         assert ds3["c"].data is c3
 
-    @pytest.mark.xfail_with_dask_array(
-        reason="flox groupby currently builds legacy dask arrays"
-    )
     def test_groupby(self):
         u = self.eager_array
         v = self.lazy_array
@@ -621,37 +563,28 @@ class TestDataArrayAndDataset(DaskTestCase):
             actual = v.rolling(x=2).mean()
         self.assertLazyAndAllClose(expected, actual)
 
-    @pytest.mark.parametrize("func", ["first", "last"])
-    @pytest.mark.xfail_with_dask_array(
-        reason="flox groupby currently builds legacy dask arrays"
-    )
-    def test_groupby_first_last(self, func):
-        method = operator.methodcaller(func)
+    def test_groupby_first(self):
         u = self.eager_array
         v = self.lazy_array
 
         for coords in [u.coords, v.coords]:
             coords["ab"] = ("x", ["a", "a", "b", "b"])
-        expected = method(u.groupby("ab"))
-
+        with pytest.raises(NotImplementedError, match=r"dask"):
+            v.groupby("ab").first()
+        expected = u.groupby("ab").first()
         with raise_if_dask_computes():
-            actual = method(v.groupby("ab"))
-        self.assertLazyAndAllClose(expected, actual)
-
-        with raise_if_dask_computes():
-            actual = method(v.groupby("ab"))
+            actual = v.groupby("ab").first(skipna=False)
         self.assertLazyAndAllClose(expected, actual)
 
     def test_reindex(self):
         u = self.eager_array.assign_coords(y=range(6))
         v = self.lazy_array.assign_coords(y=range(6))
 
-        kwargs_list: list[dict[str, Any]] = [
+        for kwargs in [
             {"x": [2, 3, 4]},
             {"x": [1, 100, 2, 101, 3]},
             {"x": [2.5, 3, 3.5], "y": [2, 2.5, 3]},
-        ]
-        for kwargs in kwargs_list:
+        ]:
             expected = u.reindex(**kwargs)
             actual = v.reindex(**kwargs)
             self.assertLazyAndAllClose(expected, actual)
@@ -661,11 +594,11 @@ class TestDataArrayAndDataset(DaskTestCase):
         v = self.lazy_array
 
         expected = u.assign_coords(x=u["x"])
-        self.assertLazyAndEqual(expected, v.to_dataset("x").to_dataarray("x"))
+        self.assertLazyAndEqual(expected, v.to_dataset("x").to_array("x"))
 
     def test_merge(self):
         def duplicate_and_merge(array):
-            return xr.merge([array, array.rename("bar")]).to_dataarray()
+            return xr.merge([array, array.rename("bar")]).to_array()
 
         expected = duplicate_and_merge(self.eager_array)
         actual = duplicate_and_merge(self.lazy_array)
@@ -699,22 +632,11 @@ class TestDataArrayAndDataset(DaskTestCase):
 
         assert count[0] == 1
 
-    def test_duplicate_dims(self):
-        data = np.random.normal(size=(4, 4))
-        with pytest.warns(UserWarning, match="Duplicate dimension"):
-            arr = DataArray(data, dims=("x", "x"))
-        with pytest.warns(UserWarning, match="Duplicate dimension"):
-            chunked_array = arr.chunk({"x": 2})
-        assert chunked_array.chunks == ((2, 2), (2, 2))
-        assert chunked_array.chunksizes == {"x": (2, 2)}
-
     def test_stack(self):
         data = da.random.normal(size=(2, 3, 4), chunks=(1, 3, 4))
         arr = DataArray(data, dims=("w", "x", "y"))
         stacked = arr.stack(z=("x", "y"))
-        z = pd.MultiIndex.from_product(
-            [list(range(3)), list(range(4))], names=["x", "y"]
-        )
+        z = pd.MultiIndex.from_product([np.arange(3), np.arange(4)], names=["x", "y"])
         expected = DataArray(data.reshape(2, -1), {"z": z}, dims=["w", "z"])
         assert stacked.data.chunks == expected.data.chunks
         self.assertLazyAndEqual(expected, stacked)
@@ -728,25 +650,34 @@ class TestDataArrayAndDataset(DaskTestCase):
         data = build_dask_array("data")
         nonindex_coord = build_dask_array("coord")
         a = DataArray(data, dims=["x"], coords={"y": ("x", nonindex_coord)})
-
-        actual = repr(a)
-        assert "<xarray.DataArray 'data' (x: 1)> Size: 8B" in actual
-        assert actual.count("dask.array<") == 2
-        assert "Coordinates:" in actual
-        assert "Dimensions without coordinates: x" in actual
+        expected = dedent(
+            """\
+            <xarray.DataArray 'data' (x: 1)>
+            {!r}
+            Coordinates:
+                y        (x) int64 dask.array<chunksize=(1,), meta=np.ndarray>
+            Dimensions without coordinates: x""".format(
+                data
+            )
+        )
+        assert expected == repr(a)
         assert kernel_call_count == 0  # should not evaluate dask array
 
     def test_dataset_repr(self):
         data = build_dask_array("data")
         nonindex_coord = build_dask_array("coord")
         ds = Dataset(data_vars={"a": ("x", data)}, coords={"y": ("x", nonindex_coord)})
-
-        actual = repr(ds)
-        assert "<xarray.Dataset> Size: 16B" in actual
-        assert actual.count("dask.array<") == 2
-        assert "Coordinates:" in actual
-        assert "Dimensions without coordinates: x" in actual
-        assert "Data variables:" in actual
+        expected = dedent(
+            """\
+            <xarray.Dataset>
+            Dimensions:  (x: 1)
+            Coordinates:
+                y        (x) int64 dask.array<chunksize=(1,), meta=np.ndarray>
+            Dimensions without coordinates: x
+            Data variables:
+                a        (x) int64 dask.array<chunksize=(1,), meta=np.ndarray>"""
+        )
+        assert expected == repr(ds)
         assert kernel_call_count == 0  # should not evaluate dask array
 
     def test_dataarray_pickle(self):
@@ -793,7 +724,7 @@ class TestDataArrayAndDataset(DaskTestCase):
         nonindex_coord = build_dask_array("coord")
         a = DataArray(data, dims=["x"], coords={"y": ("x", nonindex_coord)})
         with suppress(AttributeError):
-            _ = a.NOTEXIST
+            getattr(a, "NOTEXIST")
         assert kernel_call_count == 0
 
     def test_dataset_getattr(self):
@@ -803,7 +734,7 @@ class TestDataArrayAndDataset(DaskTestCase):
         nonindex_coord = build_dask_array("coord")
         ds = Dataset(data_vars={"a": ("x", data)}, coords={"y": ("x", nonindex_coord)})
         with suppress(AttributeError):
-            _ = ds.NOTEXIST
+            getattr(ds, "NOTEXIST")
         assert kernel_call_count == 0
 
     def test_values(self):
@@ -824,7 +755,7 @@ class TestDataArrayAndDataset(DaskTestCase):
     def test_tokenize_duck_dask_array(self):
         import pint
 
-        unit_registry: pint.UnitRegistry = pint.UnitRegistry()
+        unit_registry = pint.UnitRegistry()
 
         q = unit_registry.Quantity(self.data, unit_registry.meter)
         data_array = xr.DataArray(
@@ -859,7 +790,7 @@ class TestToDaskDataFrame:
         assert isinstance(actual, dd.DataFrame)
 
         # use the .equals from pandas to check dataframes are equivalent
-        assert_frame_equal(actual.compute(), expected.compute())
+        assert_frame_equal(expected.compute(), actual.compute())
 
         # test if no index is given
         expected = dd.from_pandas(expected_pd.reset_index(drop=False), chunksize=4)
@@ -867,12 +798,8 @@ class TestToDaskDataFrame:
         actual = ds.to_dask_dataframe(set_index=False)
 
         assert isinstance(actual, dd.DataFrame)
-        assert_frame_equal(actual.compute(), expected.compute())
+        assert_frame_equal(expected.compute(), actual.compute())
 
-    @pytest.mark.xfail(
-        reason="Currently pandas with pyarrow installed will return a `string[pyarrow]` type, "
-        "which causes the `y` column to have a different type depending on whether pyarrow is installed"
-    )
     def test_to_dask_dataframe_2D(self):
         # Test if 2-D dataset is supplied
         w = np.random.randn(2, 3)
@@ -891,7 +818,7 @@ class TestToDaskDataFrame:
         actual = ds.to_dask_dataframe(set_index=False)
 
         assert isinstance(actual, dd.DataFrame)
-        assert_frame_equal(actual.compute(), expected)
+        assert_frame_equal(expected, actual.compute())
 
     @pytest.mark.xfail(raises=NotImplementedError)
     def test_to_dask_dataframe_2D_set_index(self):
@@ -924,10 +851,6 @@ class TestToDaskDataFrame:
         assert isinstance(actual, dd.DataFrame)
         assert_frame_equal(expected.compute(), actual.compute())
 
-    @pytest.mark.xfail(
-        reason="Currently pandas with pyarrow installed will return a `string[pyarrow]` type, "
-        "which causes the index to have a different type depending on whether pyarrow is installed"
-    )
     def test_to_dask_dataframe_not_daskarray(self):
         # Test if DataArray is not a dask array
         x = np.random.randn(10)
@@ -976,14 +899,13 @@ class TestToDaskDataFrame:
 
 @pytest.mark.parametrize("method", ["load", "compute"])
 def test_dask_kwargs_variable(method):
-    chunked_array = da.from_array(np.arange(3), chunks=(2,))
-    x = Variable("y", chunked_array)
-    # args should be passed on to dask.compute() (via DaskManager.compute())
-    with mock.patch(
-        dask_compute_patch_target(), return_value=(np.arange(3),)
+    x = Variable("y", da.from_array(np.arange(3), chunks=(2,)))
+    # args should be passed on to da.Array.compute()
+    with mock.patch.object(
+        da.Array, "compute", return_value=np.arange(3)
     ) as mock_compute:
         getattr(x, method)(foo="bar")
-    mock_compute.assert_called_with(chunked_array, foo="bar")
+    mock_compute.assert_called_with(foo="bar")
 
 
 @pytest.mark.parametrize("method", ["load", "compute", "persist"])
@@ -991,7 +913,7 @@ def test_dask_kwargs_dataarray(method):
     data = da.from_array(np.arange(3), chunks=(2,))
     x = DataArray(data)
     if method in ["load", "compute"]:
-        dask_func = dask_compute_patch_target()
+        dask_func = "dask.array.compute"
     else:
         dask_func = "dask.persist"
     # args should be passed on to "dask_func"
@@ -1005,7 +927,7 @@ def test_dask_kwargs_dataset(method):
     data = da.from_array(np.arange(3), chunks=(2,))
     x = Dataset({"x": (("y"), data)})
     if method in ["load", "compute"]:
-        dask_func = dask_compute_patch_target()
+        dask_func = "dask.array.compute"
     else:
         dask_func = "dask.persist"
     # args should be passed on to "dask_func"
@@ -1019,7 +941,6 @@ kernel_call_count = 0
 
 def kernel(name):
     """Dask kernel to test pickling/unpickling and __repr__.
-
     Must be global to make it pickleable.
     """
     global kernel_call_count
@@ -1030,22 +951,13 @@ def kernel(name):
 def build_dask_array(name):
     global kernel_call_count
     kernel_call_count = 0
-    return da.from_delayed(
-        dask.delayed(kernel, name=name)(name),
-        shape=(1,),
-        dtype=np.int64,
-        name=name,
+    return dask.array.Array(
+        dask={(name, 0): (kernel, name)}, name=name, chunks=((1,),), dtype=np.int64
     )
 
 
 @pytest.mark.parametrize(
-    "persist",
-    [
-        lambda x: x.persist(),
-        pytest.param(
-            lambda x: dask.persist(x)[0], marks=pytest.mark.skip_with_dask_array
-        ),
-    ],
+    "persist", [lambda x: x.persist(), lambda x: dask.persist(x)[0]]
 )
 def test_persist_Dataset(persist):
     ds = Dataset({"foo": ("x", range(5)), "bar": ("x", range(5))}).chunk()
@@ -1059,13 +971,7 @@ def test_persist_Dataset(persist):
 
 
 @pytest.mark.parametrize(
-    "persist",
-    [
-        lambda x: x.persist(),
-        pytest.param(
-            lambda x: dask.persist(x)[0], marks=pytest.mark.skip_with_dask_array
-        ),
-    ],
+    "persist", [lambda x: x.persist(), lambda x: dask.persist(x)[0]]
 )
 def test_persist_DataArray(persist):
     x = da.arange(10, chunks=(5,))
@@ -1108,10 +1014,16 @@ def test_basic_compute():
             ds.foo.variable.compute()
 
 
-def test_dataset_as_delayed():
+def test_dask_layers_and_dependencies():
     ds = Dataset({"foo": ("x", range(5)), "bar": ("x", range(5))}).chunk()
 
-    assert dask.delayed(ds).compute() == ds.compute()
+    x = dask.delayed(ds)
+    assert set(x.__dask_graph__().dependencies).issuperset(
+        ds.__dask_graph__().dependencies
+    )
+    assert set(x.foo.__dask_graph__().dependencies).issuperset(
+        ds.__dask_graph__().dependencies
+    )
 
 
 def make_da():
@@ -1169,24 +1081,23 @@ def test_unify_chunks(map_ds):
     ds_copy["cxy"] = ds_copy.cxy.chunk({"y": 10})
 
     with pytest.raises(ValueError, match=r"inconsistent chunks"):
-        _ = ds_copy.chunks
+        ds_copy.chunks
 
-    expected_y_chunks = (10, 10) if has_dask_array_expr else (5, 5, 5, 5)
-    expected_chunks = {"x": (4, 4, 2), "y": expected_y_chunks}
+    expected_chunks = {"x": (4, 4, 2), "y": (5, 5, 5, 5)}
     with raise_if_dask_computes():
         actual_chunks = ds_copy.unify_chunks().chunks
     assert actual_chunks == expected_chunks
     assert_identical(map_ds, ds_copy.unify_chunks())
 
     out_a, out_b = xr.unify_chunks(ds_copy.cxy, ds_copy.drop_vars("cxy"))
-    assert out_a.chunks == ((4, 4, 2), expected_y_chunks)
+    assert out_a.chunks == ((4, 4, 2), (5, 5, 5, 5))
     assert out_b.chunks == expected_chunks
 
     # Test unordered dims
     da = ds_copy["cxy"]
     out_a, out_b = xr.unify_chunks(da.chunk({"x": -1}), da.T.chunk({"y": -1}))
-    assert out_a.chunks == ((4, 4, 2), expected_y_chunks)
-    assert out_b.chunks == (expected_y_chunks, (4, 4, 2))
+    assert out_a.chunks == ((4, 4, 2), (5, 5, 5, 5))
+    assert out_b.chunks == ((5, 5, 5, 5), (4, 4, 2))
 
     # Test mismatch
     with pytest.raises(ValueError, match=r"Dimension 'x' size mismatch: 10 != 2"):
@@ -1200,8 +1111,7 @@ def test_unify_chunks(map_ds):
 def test_unify_chunks_shallow_copy(obj, transform):
     obj = transform(obj)
     unified = obj.unify_chunks()
-    assert_identical(obj, unified)
-    # assert obj is not unified
+    assert_identical(obj, unified) and obj is not obj.unify_chunks()
 
 
 @pytest.mark.parametrize("obj", [make_da()])
@@ -1210,49 +1120,6 @@ def test_auto_chunk_da(obj):
     expected = obj.data.rechunk("auto")
     np.testing.assert_array_equal(actual, expected)
     assert actual.chunks == expected.chunks
-
-
-@pytest.mark.parametrize("obj", [make_da(), make_ds()])
-def test_partial_auto_chunk_zero_len_dim(obj):
-    obj = obj.isel(x=[])
-    obj.chunk({"y": "auto"})
-
-
-@pytest.mark.parametrize("obj", [make_ds()])
-def test_partial_auto_chunk_zero_len_dim_variable(obj):
-    obj = obj.isel(x=[])["a"].variable
-    obj.chunk({"y": "auto"})
-
-
-@requires_cftime
-def test_auto_chunk_da_cftime():
-    yrs = np.arange(2000, 2120)
-    cftime_dates = xr.date_range(
-        start=f"{yrs[0]}-01-01", end=f"{yrs[-1]}-12-31", freq="1YE", use_cftime=True
-    )
-    yr_array = np.tile(cftime_dates.values, (10, 1))
-    da = xr.DataArray(
-        yr_array, dims=["x", "t"], coords={"x": np.arange(10), "t": cftime_dates}
-    ).chunk({"x": 4, "t": 5})
-    actual = da.chunk("auto").data
-    expected = da.data.rechunk({0: 10, 1: 120})
-    np.testing.assert_array_equal(actual, expected)
-    assert actual.chunks == expected.chunks
-
-
-@requires_cftime
-@pytest.mark.parametrize(
-    ("chunks", "expected"),
-    [({"x": 2, "y": 3}, ((2,), (3,))), ({"x": 2}, ((2,), (1, 1, 1)))],
-    ids=lambda x: f"{x}",
-)
-def test_rechunk_multi_dimensional_da_cftime(chunks, expected):
-    times = xr.date_range("2000", periods=6, use_cftime=True)
-    times = times.to_numpy().reshape((2, 3))
-    da = xr.DataArray(times, dims=["x", "y"])
-    da = da.chunk({"x": 1, "y": 1})
-    result = da.chunk(chunks).chunks
-    assert result == expected
 
 
 def test_map_blocks_error(map_da, map_ds):
@@ -1269,10 +1136,10 @@ def test_map_blocks_error(map_da, map_ds):
         xr.map_blocks(returns_numpy, map_da)
 
     with pytest.raises(TypeError, match=r"args must be"):
-        xr.map_blocks(operator.add, map_da, args=10)  # type: ignore[arg-type]
+        xr.map_blocks(operator.add, map_da, args=10)
 
     with pytest.raises(TypeError, match=r"kwargs must be"):
-        xr.map_blocks(operator.add, map_da, args=[10], kwargs=[20])  # type: ignore[arg-type]
+        xr.map_blocks(operator.add, map_da, args=[10], kwargs=[20])
 
     def really_bad_func(darray):
         raise ValueError("couldn't do anything.")
@@ -1389,14 +1256,11 @@ def test_map_blocks_dask_args():
 @pytest.mark.parametrize("obj", [make_da(), make_ds()])
 def test_map_blocks_add_attrs(obj):
     def add_attrs(obj):
-        assert obj.attrs["existing"] == "existing"
         obj = obj.copy(deep=True)
         obj.attrs["new"] = "new"
         obj.cxy.attrs["new2"] = "new2"
         return obj
 
-    obj = obj.copy(deep=True)
-    obj.attrs["existing"] = "existing"
     expected = add_attrs(obj)
     with raise_if_dask_computes():
         actual = xr.map_blocks(add_attrs, obj)
@@ -1422,8 +1286,6 @@ def test_map_blocks_change_name(map_da):
     assert_identical(actual, expected)
 
 
-# filling integer variables with NaN is intentional
-@pytest.mark.filterwarnings("ignore:invalid value encountered in cast")
 @pytest.mark.parametrize("obj", [make_da(), make_ds()])
 def test_map_blocks_kwargs(obj):
     expected = xr.full_like(obj, fill_value=np.nan)
@@ -1433,12 +1295,12 @@ def test_map_blocks_kwargs(obj):
     assert_identical(actual, expected)
 
 
-def test_map_blocks_to_dataarray(map_ds):
+def test_map_blocks_to_array(map_ds):
     with raise_if_dask_computes():
-        actual = xr.map_blocks(lambda x: x.to_dataarray(), map_ds)
+        actual = xr.map_blocks(lambda x: x.to_array(), map_ds)
 
-    # to_dataarray does not preserve name, so cannot use assert_identical
-    assert_equal(actual, map_ds.to_dataarray())
+    # to_array does not preserve name, so cannot use assert_identical
+    assert_equal(actual, map_ds.to_array())
 
 
 @pytest.mark.parametrize(
@@ -1451,12 +1313,7 @@ def test_map_blocks_to_dataarray(map_ds):
         lambda x: x.expand_dims(k=3),
         lambda x: x.assign_coords(new_coord=("y", x.y.data * 2)),
         lambda x: x.astype(np.int32),
-        pytest.param(
-            lambda x: x.x,
-            marks=pytest.mark.xfail_with_dask_array(
-                reason="dask-array map_blocks cannot yet drop multi-chunk dimensions"
-            ),
-        ),
+        lambda x: x.x,
     ],
 )
 def test_map_blocks_da_transformations(func, map_da):
@@ -1476,12 +1333,7 @@ def test_map_blocks_da_transformations(func, map_da):
         lambda x: x.expand_dims(k=[1, 2, 3]),
         lambda x: x.expand_dims(k=3),
         lambda x: x.rename({"a": "new1", "b": "new2"}),
-        pytest.param(
-            lambda x: x.x,
-            marks=pytest.mark.xfail_with_dask_array(
-                reason="dask-array map_blocks cannot yet drop multi-chunk dimensions"
-            ),
-        ),
+        lambda x: x.x,
     ],
 )
 def test_map_blocks_ds_transformations(func, map_ds):
@@ -1494,56 +1346,27 @@ def test_map_blocks_ds_transformations(func, map_ds):
 @pytest.mark.parametrize("obj", [make_da(), make_ds()])
 def test_map_blocks_da_ds_with_template(obj):
     func = lambda x: x.isel(x=[1])
-    # a simple .isel(x=[1, 5, 9]) puts all those in a single chunk.
-    template = xr.concat([obj.isel(x=[i]) for i in [1, 5, 9]], data_vars=None, dim="x")
+    template = obj.isel(x=[1, 5, 9])
     with raise_if_dask_computes():
         actual = xr.map_blocks(func, obj, template=template)
     assert_identical(actual, template)
-
-    if not has_dask_array_expr:
-        # Check that indexes are written into the graph directly
-        dsk = dict(actual.__dask_graph__())
-        assert {k for k in dsk if "x-coordinate" in k}
-        assert all(
-            isinstance(v, PandasIndex) for k, v in dsk.items() if "x-coordinate" in k
-        )
 
     with raise_if_dask_computes():
         actual = obj.map_blocks(func, template=template)
     assert_identical(actual, template)
 
 
-def test_map_blocks_roundtrip_string_index():
-    ds = xr.Dataset(
-        {"data": (["label"], [1, 2, 3])}, coords={"label": ["foo", "bar", "baz"]}
-    ).chunk(label=1)
-    assert ds.label.dtype == np.dtype("=U3")
-
-    mapped = ds.map_blocks(lambda x: x, template=ds)
-    assert mapped.label.dtype == ds.label.dtype
-
-    mapped = ds.map_blocks(lambda x: x, template=None)
-    assert mapped.label.dtype == ds.label.dtype
-
-    mapped = ds.data.map_blocks(lambda x: x, template=ds.data)
-    assert mapped.label.dtype == ds.label.dtype
-
-    mapped = ds.data.map_blocks(lambda x: x, template=None)
-    assert mapped.label.dtype == ds.label.dtype
-
-
 def test_map_blocks_template_convert_object():
     da = make_da()
-    ds = da.to_dataset()
-
     func = lambda x: x.to_dataset().isel(x=[1])
-    template = xr.concat([da.to_dataset().isel(x=[i]) for i in [1, 5, 9]], dim="x")
+    template = da.to_dataset().isel(x=[1, 5, 9])
     with raise_if_dask_computes():
         actual = xr.map_blocks(func, da, template=template)
     assert_identical(actual, template)
 
-    func = lambda x: x.to_dataarray().isel(x=[1])
-    template = xr.concat([ds.to_dataarray().isel(x=[i]) for i in [1, 5, 9]], dim="x")
+    ds = da.to_dataset()
+    func = lambda x: x.to_array().isel(x=[1])
+    template = ds.to_array().isel(x=[1, 5, 9])
     with raise_if_dask_computes():
         actual = xr.map_blocks(func, ds, template=template)
     assert_identical(actual, template)
@@ -1560,7 +1383,7 @@ def test_map_blocks_errors_bad_template(obj):
     with pytest.raises(ValueError, match=r"Received dimension 'x' of length 1"):
         xr.map_blocks(lambda x: x.isel(x=[1]), obj, template=obj).compute()
     with pytest.raises(TypeError, match=r"must be a DataArray"):
-        xr.map_blocks(lambda x: x.isel(x=[1]), obj, template=(obj,)).compute()  # type: ignore[arg-type]
+        xr.map_blocks(lambda x: x.isel(x=[1]), obj, template=(obj,)).compute()
     with pytest.raises(ValueError, match=r"map_blocks requires that one block"):
         xr.map_blocks(
             lambda x: x.isel(x=[1]).assign_coords(x=10), obj, template=obj.isel(x=[1])
@@ -1569,9 +1392,7 @@ def test_map_blocks_errors_bad_template(obj):
         xr.map_blocks(
             lambda a: a.isel(x=[1]).assign_coords(x=[120]),  # assign bad index values
             obj,
-            template=xr.concat(
-                [obj.isel(x=[i]) for i in [1, 5, 9]], data_vars=None, dim="x"
-            ),
+            template=obj.isel(x=[1, 5, 9]),
         ).compute()
 
 
@@ -1593,7 +1414,6 @@ def test_map_blocks_object_method(obj):
     assert_identical(expected, actual)
 
 
-@pytest.mark.skip_with_dask_array
 def test_map_blocks_hlg_layers():
     # regression test for #3599
     ds = xr.Dataset(
@@ -1715,34 +1535,9 @@ def test_token_identical(obj, transform):
     )
 
 
-@pytest.mark.parametrize(
-    "obj",
-    [
-        make_ds(),  # Dataset
-        make_ds().variables["c2"],  # Variable
-        make_ds().variables["x"],  # IndexVariable
-    ],
-)
-def test_tokenize_empty_attrs(obj):
-    """Test tokenizing objects with empty attrs (issues #6970 and #8788)."""
-    obj.attrs = {}
-    assert obj._attrs is None
-    a = dask.base.tokenize(obj)
-
-    assert obj.attrs == {}
-    assert obj._attrs == {}  # attrs getter changed None to dict
-    b = dask.base.tokenize(obj)
-    assert a == b
-
-    obj2 = obj.copy()
-    c = dask.base.tokenize(obj2)
-    assert a == c
-
-
 def test_recursive_token():
-    """Test that tokenization is invoked recursively.
-
-    Tokenization must not just rely on the output of str().
+    """Test that tokenization is invoked recursively, and doesn't just rely on the
+    output of str()
     """
     a = np.ones(10000)
     b = np.ones(10000)
@@ -1771,7 +1566,7 @@ def test_normalize_token_with_backend(map_ds):
     with create_tmp_file(allow_cleanup_failure=ON_WINDOWS) as tmp_file:
         map_ds.to_netcdf(tmp_file)
         read = xr.open_dataset(tmp_file)
-        assert dask.base.tokenize(map_ds) != dask.base.tokenize(read)
+        assert not dask.base.tokenize(map_ds) == dask.base.tokenize(read)
         read.close()
 
 
@@ -1829,10 +1624,16 @@ def test_lazy_array_equiv_merge(compat):
         lambda a: a.assign_attrs(new_attr="anew"),
         lambda a: a.assign_coords(cxy=a.cxy),
         lambda a: a.copy(),
+        lambda a: a.isel(x=np.arange(a.sizes["x"])),
         lambda a: a.isel(x=slice(None)),
         lambda a: a.loc[dict(x=slice(None))],
+        lambda a: a.loc[dict(x=np.arange(a.sizes["x"]))],
+        lambda a: a.loc[dict(x=a.x)],
+        lambda a: a.sel(x=a.x),
+        lambda a: a.sel(x=a.x.values),
         lambda a: a.transpose(...),
         lambda a: a.squeeze(),  # no dimensions to squeeze
+        lambda a: a.sortby("x"),  # "x" is already sorted
         lambda a: a.reindex(x=a.x),
         lambda a: a.reindex_like(a),
         lambda a: a.rename({"cxy": "cnew"}).rename({"cnew": "cxy"}),
@@ -1870,20 +1671,19 @@ def test_more_transforms_pass_lazy_array_equiv(map_da, map_ds):
         assert_equal(map_da.transpose("y", "x", transpose_coords=False).cxy, map_da.cxy)
 
 
-@pytest.mark.skip_with_dask_array
 def test_optimize():
     # https://github.com/pydata/xarray/issues/3698
-    a = da.ones((10, 4), chunks=(5, 2))
+    a = dask.array.ones((10, 4), chunks=(5, 2))
     arr = xr.DataArray(a).chunk(5)
     (arr2,) = dask.optimize(arr)
     arr2.compute()
 
 
-@pytest.mark.skip_with_dask_array
+# The graph_manipulation module is in dask since 2021.2 but it became usable with
+# xarray only since 2021.3
+@pytest.mark.skipif(dask_version <= Version("2021.02.0"), reason="new module")
 def test_graph_manipulation():
-    """Test compatibility with dask.graph_manipulation.
-
-    dask.graph_manipulation passes an optional parameter, "rename", to the rebuilder
+    """dask.graph_manipulation passes an optional parameter, "rename", to the rebuilder
     function returned by __dask_postperist__; also, the dsk passed to the rebuilder is
     a HighLevelGraph whereas with dask.persist() and dask.optimize() it's a plain dict.
     """
@@ -1902,79 +1702,13 @@ def test_graph_manipulation():
     for a, b in ((v, v2), (da, da2), (ds, ds2)):
         assert a.__dask_layers__() != b.__dask_layers__()
         assert len(a.__dask_layers__()) == len(b.__dask_layers__())
-        assert a.__dask_graph__().keys() != b.__dask_graph__().keys()  # type: ignore[union-attr]
-        assert len(a.__dask_graph__()) == len(b.__dask_graph__())  # type: ignore[arg-type]
-        assert a.__dask_graph__().layers.keys() != b.__dask_graph__().layers.keys()  # type: ignore[union-attr]
-        assert len(a.__dask_graph__().layers) == len(b.__dask_graph__().layers)  # type: ignore[union-attr]
+        assert a.__dask_graph__().keys() != b.__dask_graph__().keys()
+        assert len(a.__dask_graph__()) == len(b.__dask_graph__())
+        assert a.__dask_graph__().layers.keys() != b.__dask_graph__().layers.keys()
+        assert len(a.__dask_graph__().layers) == len(b.__dask_graph__().layers)
 
     # Above we performed a slice operation; adding the two slices back together creates
     # a diamond-shaped dependency graph, which in turn will trigger a collision in layer
     # names if we were to use HighLevelGraph.cull() instead of
     # HighLevelGraph.cull_layers() in Dataset.__dask_postpersist__().
     assert_equal(ds2.d1 + ds2.d2, ds.d1 + ds.d2)
-
-
-def test_new_index_var_computes_once():
-    # regression test for GH1533
-    data = da.from_array(np.array([100, 200]), chunks=(2,))
-    with raise_if_dask_computes(max_computes=1):
-        Dataset(coords={"z": ("z", data)})
-
-
-@pytest.mark.skip_with_dask_array
-def test_minimize_graph_size():
-    # regression test for https://github.com/pydata/xarray/issues/8409
-    ds = Dataset(
-        {
-            "foo": (
-                ("x", "y", "z"),
-                dask.array.ones((120, 120, 120), chunks=(20, 20, 1)),
-            )
-        },
-        coords={"x": np.arange(120), "y": np.arange(120), "z": np.arange(120)},
-    )
-
-    mapped = ds.map_blocks(lambda x: x)
-    graph = dict(mapped.__dask_graph__())
-
-    numchunks = {k: len(v) for k, v in ds.chunksizes.items()}
-    for var in "xyz":
-        actual = len([key for key in graph if var in key[0]])
-        # assert that we only include each chunk of an index variable
-        # is only included once, not the product of number of chunks of
-        # all the other dimensions.
-        # e.g. previously for 'x',  actual == numchunks['y'] * numchunks['z']
-        assert actual == numchunks[var], (actual, numchunks[var])
-
-
-def test_idxmin_chunking():
-    # GH9425
-    x, y, t = 100, 100, 10
-    rang = np.arange(t * x * y)
-    da = xr.DataArray(
-        rang.reshape(t, x, y), coords={"time": range(t), "x": range(x), "y": range(y)}
-    )
-    da = da.chunk(dict(time=-1, x=25, y=25))
-    actual = da.idxmin("time")
-    assert actual.chunksizes == {k: da.chunksizes[k] for k in ["x", "y"]}
-    assert_identical(actual, da.compute().idxmin("time"))
-
-
-def test_conjugate():
-    # Test for https://github.com/pydata/xarray/issues/10302
-    z = 1j * da.arange(100)
-
-    data = xr.DataArray(z, coords={"x": np.arange(100)})
-
-    conj_data = data.conjugate()
-    assert dask.is_dask_collection(conj_data)
-
-    assert_equal(conj_data, data.conj())
-
-
-def test_isel_0d_dask_indexer_with_outer_indexer() -> None:
-    # GH8820: 0d dask indexer combined with an outer indexer on numpy data
-    data = xr.DataArray(np.arange(24).reshape(4, 6), dims=["x", "y"])
-    actual = data.isel(x=da.from_array(np.array(2)), y=[0, 2])
-    expected = data.isel(x=2, y=[0, 2])
-    assert_identical(actual, expected)
