@@ -76,14 +76,26 @@ def safe_cast_to_index(array: Any) -> pd.Index:
     always return an index with dtype=object.
     """
     if isinstance(array, pd.Index):
-        index = array
+        if array.dtype.kind == 'U':
+            # For unicode dtypes, we need to preserve the original dtype
+            # We need to use np.array to preserve the dtype
+            values = np.array(array, dtype=array.dtype)
+            index = pd.Index(values, dtype=array.dtype)
+        else:
+            index = array
     elif hasattr(array, 'to_index'):
         index = array.to_index()
     else:
         kwargs = {}
-        if hasattr(array, 'dtype') and array.dtype.kind == 'O':
-            kwargs['dtype'] = object
-        index = pd.Index(np.asarray(array), **kwargs)
+        if hasattr(array, 'dtype'):
+            if array.dtype.kind == 'O':
+                kwargs['dtype'] = object
+            elif array.dtype.kind == 'U':
+                # For unicode dtypes, preserve the original dtype
+                kwargs['dtype'] = array.dtype
+        # We need to use np.array to preserve the dtype
+        values = np.array(array, dtype=kwargs.get('dtype', None))
+        index = pd.Index(values, **kwargs)
     return _maybe_cast_to_cftimeindex(index)
 
 
