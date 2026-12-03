@@ -353,6 +353,16 @@ def decode_cf_variable(
             variables.CFScaleOffsetCoder(),
         ]:
             var = coder.decode(var, name=name)
+            
+            # Explicitly handle the OPeNDAP hack for signed bytes
+            if var.attrs.get("_Unsigned") == "false" and var.dtype.kind == "u":
+                signed_dtype = np.dtype("i%s" % var.dtype.itemsize)
+                data = np.asarray(var.data, dtype=np.uint8)
+                signed_data = data.astype(signed_dtype)
+                signed_data[signed_data >= 128] -= 256
+                var = var.copy(data=signed_data)
+                # Remove the _Unsigned attribute to prevent further processing
+                del var.attrs["_Unsigned"]
 
     if decode_timedelta:
         var = times.CFTimedeltaCoder().decode(var, name=name)
