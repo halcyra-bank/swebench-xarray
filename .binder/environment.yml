@@ -2,10 +2,11 @@ name: xarray-examples
 channels:
   - conda-forge
 dependencies:
-  - python=3.12
+  - python=3.9
   - boto3
   - bottleneck
   - cartopy
+  - cdms2
   - cfgrib
   - cftime
   - coveralls
@@ -16,7 +17,7 @@ dependencies:
   - h5py
   - hdf5
   - iris
-  - lxml # Optional dep of pydap
+  - lxml    # Optional dep of pydap
   - matplotlib
   - nc-time-axis
   - netcdf4
@@ -24,10 +25,11 @@ dependencies:
   - numpy
   - packaging
   - pandas
-  - pint>=0.22
+  - pint
   - pip
   - pooch
   - pydap
+  - pynio
   - rasterio
   - scipy
   - seaborn
@@ -36,4 +38,5 @@ dependencies:
   - toolz
   - xarray
   - zarr
-  - numbagg
+  - pip:
+    - numbagg

@@ -5,108 +5,74 @@ import itertools
 import math
 import numbers
 import warnings
-from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
-from functools import partial
-from types import EllipsisType
+from datetime import timedelta
 from typing import (
     TYPE_CHECKING,
     Any,
-    Generic,
+    Callable,
+    Hashable,
+    Iterable,
     Literal,
-    Never,
+    Mapping,
     NoReturn,
-    cast,
-    overload,
-    override,
+    Sequence,
 )
 
 import numpy as np
 import pandas as pd
+from numpy.typing import ArrayLike
 from packaging.version import Version
 
 import xarray as xr  # only for Dataset and DataArray
-from xarray.compat.array_api_compat import to_like_array
-from xarray.compat.pdcompat import pandas_infers_string_dtype
-from xarray.computation import ops
-from xarray.computation.arithmetic import VariableArithmetic
-from xarray.core import common, dtypes, duck_array_ops, indexing, nputils, utils
-from xarray.core.common import AbstractArray
-from xarray.core.extension_array import PandasExtensionArray
-from xarray.core.indexes import is_full_ordered_product
-from xarray.core.indexing import (
+
+from . import common, dtypes, duck_array_ops, indexing, nputils, ops, utils
+from .arithmetic import VariableArithmetic
+from .common import AbstractArray
+from .indexing import (
     BasicIndexer,
-    CoordinateTransformIndexingAdapter,
     OuterIndexer,
     PandasIndexingAdapter,
     VectorizedIndexer,
     as_indexable,
 )
-from xarray.core.options import OPTIONS, _get_keep_attrs
-from xarray.core.utils import (
-    Default,
+from .options import OPTIONS, _get_keep_attrs
+from .pycompat import array_type, integer_types, is_duck_dask_array
+from .utils import (
+    Frozen,
+    NdimSizeLenMixin,
     OrderedSet,
     _default,
-    consolidate_dask_from_array_kwargs,
     decode_numpy_dict_values,
     drop_dims_from_indexers,
     either_dict_or_kwargs,
-    emit_user_level_warning,
     ensure_us_time_resolution,
     infix_dims,
-    is_allowed_extension_array,
-    is_dict_like,
     is_duck_array,
-    is_duck_dask_array,
     maybe_coerce_to_str,
 )
-from xarray.namedarray._typing import DimType_co, DType_co, ShapeType_co
-from xarray.namedarray.core import NamedArray, _raise_if_any_duplicate_dimensions
-from xarray.namedarray.parallelcompat import get_chunked_array_type
-from xarray.namedarray.pycompat import (
-    array_type,
-    async_to_duck_array,
-    integer_types,
-    is_chunked_array,
-    to_duck_array,
-)
-from xarray.namedarray.utils import module_available
-from xarray.util.deprecation_helpers import _deprecate_positional_args, deprecate_dims
 
 NON_NUMPY_SUPPORTED_ARRAY_TYPES = (
     indexing.ExplicitlyIndexed,
     pd.Index,
-    pd.api.extensions.ExtensionArray,
-    PandasExtensionArray,
 )
 # https://github.com/python/mypy/issues/224
 BASIC_INDEXING_TYPES = integer_types + (slice,)
-UNSUPPORTED_EXTENSION_ARRAY_TYPES = (
-    pd.arrays.DatetimeArray,
-    pd.arrays.TimedeltaArray,
-    pd.arrays.NumpyExtensionArray,  # type: ignore[attr-defined]
-)
 
 if TYPE_CHECKING:
-    from numpy.typing import DTypeLike
-
-    from xarray.core.types import (
+    from .types import (
+        Dims,
         ErrorOptionsWithWarn,
         PadModeOptions,
         PadReflectOptions,
         QuantileMethods,
-        Self,
-        T_Chunks,
-        T_DuckArray,
-        T_VarPadConstantValues,
+        T_Variable,
     )
-    from xarray.namedarray._typing import (
-        AttrsLike,
-        DimsLike,
-        NestedList,
-        Shape,
-        duckarray,
-    )
-    from xarray.namedarray.parallelcompat import ChunkManagerEntrypoint
+
+NON_NANOSECOND_WARNING = (
+    "Converting non-nanosecond precision {case} values to nanosecond precision. "
+    "This behavior can eventually be relaxed in xarray, as it is an artifact from "
+    "pandas which is now beginning to support non-nanosecond precision values."
+)
 
 
 class MissingDimensionsError(ValueError):
@@ -116,29 +82,7 @@ class MissingDimensionsError(ValueError):
     # TODO: move this to an xarray.exceptions module?
 
 
-@overload
-def as_variable[V: Variable[Any, Any, Any]](
-    obj: V, name: Hashable = None, auto_convert: bool = True
-) -> V: ...
-
-
-@overload
-def as_variable[DimType: Hashable](
-    obj: tuple[Iterable[DimType], Any]
-    | tuple[Iterable[DimType], Any, AttrsLike]
-    | tuple[Iterable[DimType], Any, AttrsLike, Mapping[Any, Any] | None],
-    name: Hashable = None,
-    auto_convert: bool = True,
-) -> Variable[Shape, Any, DimType]: ...
-
-
-@overload
-def as_variable(
-    obj: Any, name: Hashable = None, auto_convert: bool = True
-) -> Variable: ...
-
-
-def as_variable(obj: Any, name: Hashable = None, auto_convert: bool = True) -> Variable:
+def as_variable(obj, name=None) -> Variable | IndexVariable:
     """Convert an object into a Variable.
 
     Parameters
@@ -158,9 +102,6 @@ def as_variable(obj: Any, name: Hashable = None, auto_convert: bool = True) -> V
           along a dimension of this given name.
         - Variables with name matching one of their dimensions are converted
           into `IndexVariable` objects.
-    auto_convert : bool, optional
-        For internal use only! If True, convert a "dimension" variable into
-        an IndexVariable object (deprecated).
 
     Returns
     -------
@@ -168,8 +109,7 @@ def as_variable(obj: Any, name: Hashable = None, auto_convert: bool = True) -> V
         The newly created variable.
 
     """
-    from xarray.core.coordinates import Coordinates
-    from xarray.core.dataarray import DataArray
+    from .dataarray import DataArray
 
     # TODO: consider extending this method to automatically handle Iris and
     if isinstance(obj, DataArray):
@@ -179,38 +119,25 @@ def as_variable(obj: Any, name: Hashable = None, auto_convert: bool = True) -> V
     if isinstance(obj, Variable):
         obj = obj.copy(deep=False)
     elif isinstance(obj, tuple):
-        try:
-            dims_, data_, *attrs = obj
-        except ValueError as err:
-            raise ValueError(
-                f"Tuple {obj} is not in the form (dims, data[, attrs])"
-            ) from err
-
-        if isinstance(data_, DataArray):
+        if isinstance(obj[1], DataArray):
             raise TypeError(
-                f"Variable {name!r}: Using a DataArray object to construct a variable is"
+                "Using a DataArray object to construct a variable is"
                 " ambiguous, please extract the data using the .data property."
             )
         try:
-            obj = Variable(dims_, data_, *attrs)
+            obj = Variable(*obj)
         except (TypeError, ValueError) as error:
+            # use .format() instead of % because it handles tuples consistently
             raise error.__class__(
-                f"Variable {name!r}: Could not convert tuple of form "
-                f"(dims, data[, attrs, encoding]): {obj} to Variable."
-            ) from error
+                "Could not convert tuple of form "
+                "(dims, data[, attrs, encoding]): "
+                "{} to Variable.".format(obj)
+            )
     elif utils.is_scalar(obj):
         obj = Variable([], obj)
-    elif isinstance(obj, pd.Series) and obj.index.name is not None:
-        obj = Variable((obj.index.name,), obj)
-    elif isinstance(obj, pd.Index | IndexVariable) and obj.name is not None:
-        obj = Variable((obj.name,), obj)
-    elif isinstance(obj, Coordinates):
-        raise TypeError(
-            f"Variable {name!r}: Using a Coordinates object to construct a variable is "
-            "ambiguous, please pass the Coordinates object directly instead, e.g., "
-            "`obj.assign_coords(coords)` instead of `obj.assign_coords({name: coords})`."
-        )
-    elif isinstance(obj, set | dict):
+    elif isinstance(obj, (pd.Index, IndexVariable)) and obj.name is not None:
+        obj = Variable(obj.name, obj)
+    elif isinstance(obj, (set, dict)):
         raise TypeError(f"variable {name!r} has invalid type {type(obj)!r}")
     elif name is not None:
         data = as_compatible_data(obj)
@@ -220,210 +147,156 @@ def as_variable(obj: Any, name: Hashable = None, auto_convert: bool = True) -> V
                 "without explicit dimension names. Pass a tuple of "
                 "(dims, data) instead."
             )
-        obj = Variable((name,), data, fastpath=True)
+        obj = Variable(name, data, fastpath=True)
     else:
         raise TypeError(
-            f"Variable {name!r}: unable to convert object into a variable without an "
+            "unable to convert object into a variable without an "
             f"explicit list of dimensions: {obj!r}"
         )
 
-    if auto_convert and name is not None and name in obj.dims and obj.ndim == 1:
-        # automatically convert the Variable into an Index
-        emit_user_level_warning(
-            f"variable {name!r} with name matching its dimension will not be "
-            "automatically converted into an `IndexVariable` object in the future.",
-            FutureWarning,
-        )
+    if name is not None and name in obj.dims:
+        # convert the Variable into an Index
+        if obj.ndim != 1:
+            raise MissingDimensionsError(
+                f"{name!r} has more than 1-dimension and the same name as one of its "
+                f"dimensions {obj.dims!r}. xarray disallows such variables because they "
+                "conflict with the coordinates used to label dimensions."
+            )
         obj = obj.to_index_variable()
 
     return obj
 
 
 def _maybe_wrap_data(data):
-    """Put pandas.Index and numpy.ndarray arguments in adapter objects.
-
-    This ensures they can be indexed properly.
+    """
+    Put pandas.Index and numpy.ndarray arguments in adapter objects to ensure
+    they can be indexed properly.
 
     NumpyArrayAdapter, PandasIndexingAdapter and LazilyIndexedArray should
     all pass through unmodified.
     """
     if isinstance(data, pd.Index):
         return PandasIndexingAdapter(data)
-    if isinstance(data, UNSUPPORTED_EXTENSION_ARRAY_TYPES):
-        return data.to_numpy()
-    if isinstance(
-        data, pd.api.extensions.ExtensionArray
-    ) and is_allowed_extension_array(data):
-        return PandasExtensionArray(data)
     return data
 
 
+def _as_nanosecond_precision(data):
+    dtype = data.dtype
+    non_ns_datetime64 = (
+        dtype.kind == "M"
+        and isinstance(dtype, np.dtype)
+        and dtype != np.dtype("datetime64[ns]")
+    )
+    non_ns_datetime_tz_dtype = (
+        isinstance(dtype, pd.DatetimeTZDtype) and dtype.unit != "ns"
+    )
+    if non_ns_datetime64 or non_ns_datetime_tz_dtype:
+        warnings.warn(NON_NANOSECOND_WARNING.format(case="datetime"))
+        if isinstance(dtype, pd.DatetimeTZDtype):
+            nanosecond_precision_dtype = pd.DatetimeTZDtype("ns", dtype.tz)
+        else:
+            nanosecond_precision_dtype = "datetime64[ns]"
+        return data.astype(nanosecond_precision_dtype)
+    elif dtype.kind == "m" and dtype != np.dtype("timedelta64[ns]"):
+        warnings.warn(NON_NANOSECOND_WARNING.format(case="timedelta"))
+        return data.astype("timedelta64[ns]")
+    else:
+        return data
+
+
 def _possibly_convert_objects(values):
-    """Convert object arrays into datetime64 and timedelta64.
-
-    The conversion follows the pandas convention.  For backwards compat, as of
-    3.0.0 pandas, object dtype inputs are cast to strings by `pandas.Series`
-    but we output them as object dtype with the input metadata preserved as well.
-
-    * datetime.datetime
-    * datetime.timedelta
-    * pd.Timestamp
-    * pd.Timedelta
-
-    When pandas string inference is enabled, building that ``pd.Series`` is
-    expensive for string data (GH11470). So if ``pd.api.types.infer_dtype``
-    labels the values as a type the roundtrip never converts, they are returned
-    unchanged. Anything datetime-like, as well as "mixed" and "empty" (which may
-    hide datetime-likes), still goes through the roundtrip.
+    """Convert arrays of datetime.datetime and datetime.timedelta objects into
+    datetime64 and timedelta64, according to the pandas convention. For the time
+    being, convert any non-nanosecond precision DatetimeIndex or TimedeltaIndex
+    objects to nanosecond precision.  While pandas is relaxing this in version
+    2.0.0, in xarray we will need to make sure we are ready to handle
+    non-nanosecond precision datetimes or timedeltas in our code before allowing
+    such values to pass through unchanged.  Converting to nanosecond precision
+    through pandas.Series objects ensures that datetimes and timedeltas are
+    within the valid date range for ns precision, as pandas will raise an error
+    if they are not.
     """
-    not_converted_by_pandas = {
-        "string",
-        "bytes",
-        "integer",
-        "floating",
-        "mixed-integer",
-        "mixed-integer-float",
-        "decimal",
-        "complex",
-        "boolean",
-        "date",
-        "time",
-        "period",
-        "interval",
-    }
-    if (
-        pandas_infers_string_dtype()
-        and pd.api.types.infer_dtype(values.ravel(), skipna=True)
-        in not_converted_by_pandas
-    ):
-        return values
-
-    as_series = pd.Series(values.ravel(), copy=False)
-    result = np.asarray(as_series).reshape(values.shape)
-    if not result.flags.writeable:
-        # GH8843, pandas copy-on-write mode creates read-only arrays by default
-        try:
-            result.flags.writeable = True
-        except ValueError:
-            result = result.copy()
-    # For why we need this behavior: https://github.com/pandas-dev/pandas/issues/61938
-    # Object datatype inputs that are strings
-    # will be converted to strings by `pandas.Series`, and as of 3.0.0, lose
-    # `dtype.metadata`.  If the roundtrip back to numpy in this function yields an
-    # object array again, the dtype.metadata will be preserved.
-    if (
-        result.dtype.kind == "O"
-        and values.dtype.kind == "O"
-        and Version(pd.__version__) >= Version("3.0.0dev0")
-    ):
-        result = result.view(values.dtype)
-    return result
+    as_series = pd.Series(values.ravel())
+    if as_series.dtype.kind in "mM":
+        as_series = _as_nanosecond_precision(as_series)
+    return np.asarray(as_series).reshape(values.shape)
 
 
-def _pandas_compatible_time_dtype(dtype: np.dtype) -> np.dtype:
-    """Return the datetime64 or timedelta64 dtype that pandas converts ``dtype`` to.
-
-    pandas only supports the units s, ms, us and ns: coarser units become s and
-    finer units become ns.
-    """
-    unit, _ = np.datetime_data(dtype)
-    if unit in ("Y", "M", "W", "D", "h", "m"):
-        return np.dtype(f"{dtype.kind}8[s]")
-    if unit in ("ps", "fs", "as"):
-        return np.dtype(f"{dtype.kind}8[ns]")
-    return dtype
+def _possibly_convert_datetime_or_timedelta_index(data):
+    """For the time being, convert any non-nanosecond precision DatetimeIndex or
+    TimedeltaIndex objects to nanosecond precision.  While pandas is relaxing
+    this in version 2.0.0, in xarray we will need to make sure we are ready to
+    handle non-nanosecond precision datetimes or timedeltas in our code
+    before allowing such values to pass through unchanged."""
+    if isinstance(data, (pd.DatetimeIndex, pd.TimedeltaIndex)):
+        return _as_nanosecond_precision(data)
+    else:
+        return data
 
 
-def as_compatible_data(
-    data: T_DuckArray | np.typing.ArrayLike, fastpath: bool = False
-) -> T_DuckArray:
+def as_compatible_data(data, fastpath=False):
     """Prepare and wrap data to put in a Variable.
 
     - If data does not have the necessary attributes, convert it to ndarray.
-    - If it's a pandas.Timestamp, convert it to datetime64.
+    - If data has dtype=datetime64, ensure that it has ns precision. If it's a
+      pandas.Timestamp, convert it to datetime64.
     - If data is already a pandas or xarray object (other than an Index), just
       use the values.
 
     Finally, wrap it up with an adapter if necessary.
     """
-    if fastpath and getattr(data, "ndim", None) is not None:
-        return cast("T_DuckArray", data)
+    from .dataarray import DataArray
 
-    from xarray.core.dataarray import DataArray
+    if fastpath and getattr(data, "ndim", 0) > 0:
+        # can't use fastpath (yet) for scalars
+        return _maybe_wrap_data(data)
 
-    # TODO: do this uwrapping in the Variable/NamedArray constructor instead.
-    if isinstance(data, Variable):
-        return cast("T_DuckArray", data._data)
-
-    # TODO: do this uwrapping in the DataArray constructor instead.
-    if isinstance(data, DataArray):
-        return cast("T_DuckArray", data._variable._data)
-
-    def convert_non_numpy_type(data):
-        return cast("T_DuckArray", _maybe_wrap_data(data))
+    if isinstance(data, (Variable, DataArray)):
+        return data.data
 
     if isinstance(data, NON_NUMPY_SUPPORTED_ARRAY_TYPES):
-        return convert_non_numpy_type(data)
+        data = _possibly_convert_datetime_or_timedelta_index(data)
+        return _maybe_wrap_data(data)
 
     if isinstance(data, tuple):
         data = utils.to_0d_object_array(data)
 
+    if isinstance(data, pd.Timestamp):
+        # TODO: convert, handle datetime objects, too
+        data = np.datetime64(data.value, "ns")
+
+    if isinstance(data, timedelta):
+        data = np.timedelta64(getattr(data, "value", data), "ns")
+
     # we don't want nested self-described arrays
-    if isinstance(data, pd.Series | pd.DataFrame):
-        if (
-            isinstance(data, pd.Series)
-            and is_allowed_extension_array(data.array)
-            # Some datetime types are not allowed as well as backing Variable types
-            and not isinstance(data.array, UNSUPPORTED_EXTENSION_ARRAY_TYPES)
-        ):
-            pandas_data = data.array
-        elif isinstance(data, pd.Series) and isinstance(data.dtype, pd.DatetimeTZDtype):
-            # Series.values is deprecated for timezone-aware data; convert
-            # to UTC datetime64 explicitly instead
-            pandas_data = data.to_numpy(dtype=f"datetime64[{data.dtype.unit}]")  # type: ignore[assignment]
+    if isinstance(data, (pd.Series, pd.Index, pd.DataFrame)):
+        data = data.values
+
+    if isinstance(data, np.ma.MaskedArray):
+        mask = np.ma.getmaskarray(data)
+        if mask.any():
+            dtype, fill_value = dtypes.maybe_promote(data.dtype)
+            data = np.asarray(data, dtype=dtype)
+            data[mask] = fill_value
         else:
-            pandas_data = data.values  # type: ignore[assignment]
-        if isinstance(pandas_data, NON_NUMPY_SUPPORTED_ARRAY_TYPES):
-            return convert_non_numpy_type(pandas_data)
-        else:
-            data = pandas_data
+            data = np.asarray(data)
 
-    if isinstance(data, np.ma.MaskedArray) or (
-        isinstance(data, array_type("dask"))
-        and isinstance(getattr(data, "_meta", None), np.ma.MaskedArray)
-    ):
-        mask = duck_array_ops.getmaskarray(data)
-        data = duck_array_ops.where_method(data, ~mask)
-
-    if isinstance(data, np.matrix):
-        data = np.asarray(data)
-
-    # immediately return array-like types except `numpy.ndarray` and `numpy` scalars
-    # compare types with `is` instead of `isinstance` to allow `numpy.ndarray` subclasses
-    is_numpy = type(data) is np.ndarray or isinstance(data, np.generic)
-    if not is_numpy and (
+    if not isinstance(data, np.ndarray) and (
         hasattr(data, "__array_function__") or hasattr(data, "__array_namespace__")
     ):
-        duck_data = cast("duckarray[Any, Any]", data)
-        if isinstance(duck_data.dtype, np.dtype) and duck_data.dtype.kind in "mM":
-            # match the unit conversion of numpy data in _possibly_convert_objects
-            dtype = _pandas_compatible_time_dtype(duck_data.dtype)
-            if dtype != duck_data.dtype:
-                duck_data = duck_array_ops.astype(duck_data, dtype)
-        return cast("T_DuckArray", duck_data)
+        return data
 
-    # anything left will be converted to `numpy.ndarray`, including `numpy` scalars
+    # validate whether the data is valid data types.
     data = np.asarray(data)
 
-    if data.dtype.kind in "OMm":
+    if isinstance(data, np.ndarray) and data.dtype.kind in "OMm":
         data = _possibly_convert_objects(data)
     return _maybe_wrap_data(data)
 
 
 def _as_array_or_item(data):
-    """Return the given values as a numpy array, or as an individual item.
-
-    An individual item is returned if it's a 0d datetime64 or timedelta64 array.
+    """Return the given values as a numpy array, or as an individual item if
+    it's a 0d datetime64 or timedelta64 array.
 
     Importantly, this function does not copy data if it is already an ndarray -
     otherwise, it will not be possible to update Variable values in place.
@@ -437,35 +310,22 @@ def _as_array_or_item(data):
     """
     data = np.asarray(data)
     if data.ndim == 0:
-        kind = data.dtype.kind
-        if kind in "mM":
-            unit, _ = np.datetime_data(data.dtype)
-            if kind == "M":
-                data = np.datetime64(data, unit)
-            elif kind == "m":
-                data = np.timedelta64(data, unit)
+        if data.dtype.kind == "M":
+            data = np.datetime64(data, "ns")
+        elif data.dtype.kind == "m":
+            data = np.timedelta64(data, "ns")
     return data
 
 
-# PEP 695 type parameters are not used here, because their variance is inferred
-# and the setters would make Variable invariant. Hence the explicitly covariant
-# TypeVar with `Generic`.
-class Variable(
-    NamedArray[ShapeType_co, DType_co, DimType_co],
-    AbstractArray[DimType_co],
-    VariableArithmetic[ShapeType_co, DType_co, DimType_co],
-    Generic[ShapeType_co, DType_co, DimType_co],  # noqa: UP046
-):
-    """A netcdf-like variable consisting of dimensions, data and attributes.
-
-    The dimensions, data and attributes describe a single Array. A single
-    Variable object is not fully described outside the context of its parent
-    Dataset (if you want such a fully described object, use a DataArray
-    instead).
+class Variable(AbstractArray, NdimSizeLenMixin, VariableArithmetic):
+    """A netcdf-like variable consisting of dimensions, data and attributes
+    which describe a single Array. A single Variable object is not fully
+    described outside the context of its parent Dataset (if you want such a
+    fully described object, use a DataArray instead).
 
     The main functional difference between Variables and numpy arrays is that
     numerical operations on Variables implement array broadcasting by dimension
-    name. For example, adding a Variable with dimensions `('time',)` to
+    name. For example, adding an Variable with dimensions `('time',)` to
     another Variable with dimensions `('space',)` results in a new Variable
     with dimensions `('time', 'space')`. Furthermore, numpy reduce operations
     like ``mean`` or ``sum`` are overwritten to take a "dimension" argument
@@ -478,118 +338,10 @@ class Variable(
     they can use more complete metadata in context of coordinate labels.
     """
 
-    __slots__ = ("_attrs", "_data", "_dims", "_encoding")
+    __slots__ = ("_dims", "_data", "_attrs", "_encoding")
 
-    # The dtype is inferred from duck arrays, like for NamedArray, and from Python
-    # scalars and lists, as numpy converts them. Their shape type cannot be
-    # inferred, so it is Shape, numpy's type for unknown shapes. Any would make
-    # mypy lose all type arguments in overloaded functions with a fallback for
-    # Any, e.g. as_variable. as_compatible_data can change the dtype in rare
-    # cases, e.g. for masked arrays or object arrays of datetimes, which is not
-    # reflected here. The overloads for lists are tried in order, so e.g. a list
-    # literal of ints is not taken for a list of floats. Tuples are not
-    # included, as they become 0-d object arrays.
-    @overload
-    def __init__(
-        self: Variable[Shape, DType_co, DimType_co],
-        dims: Iterable[DimType_co],
-        data: duckarray[Any, DType_co],
-        attrs: AttrsLike = None,
-        encoding: Mapping[Any, Any] | None = None,
-        fastpath: bool = False,
-    ) -> None: ...
-
-    # the data of another Variable is used as is
-    @overload
-    def __init__(
-        self: Variable[Shape, DType_co, DimType_co],
-        dims: Iterable[DimType_co],
-        data: Variable[Any, DType_co, Any],
-        attrs: AttrsLike = None,
-        encoding: Mapping[Any, Any] | None = None,
-        fastpath: bool = False,
-    ) -> None: ...
-
-    @overload
-    def __init__(
-        self: Variable[Shape, np.dtype[np.float64], DimType_co],
-        dims: Iterable[DimType_co],
-        data: list[Never],
-        attrs: AttrsLike = None,
-        encoding: Mapping[Any, Any] | None = None,
-        fastpath: bool = False,
-    ) -> None: ...
-
-    @overload
-    def __init__(
-        self: Variable[Shape, np.dtype[np.bool_], DimType_co],
-        dims: Iterable[DimType_co],
-        data: bool | NestedList[bool],
-        attrs: AttrsLike = None,
-        encoding: Mapping[Any, Any] | None = None,
-        fastpath: bool = False,
-    ) -> None: ...
-
-    @overload
-    def __init__(
-        self: Variable[Shape, np.dtype[np.int_], DimType_co],
-        dims: Iterable[DimType_co],
-        data: int | NestedList[int],
-        attrs: AttrsLike = None,
-        encoding: Mapping[Any, Any] | None = None,
-        fastpath: bool = False,
-    ) -> None: ...
-
-    @overload
-    def __init__(
-        self: Variable[Shape, np.dtype[np.float64], DimType_co],
-        dims: Iterable[DimType_co],
-        data: float | NestedList[float],
-        attrs: AttrsLike = None,
-        encoding: Mapping[Any, Any] | None = None,
-        fastpath: bool = False,
-    ) -> None: ...
-
-    @overload
-    def __init__(
-        self: Variable[Shape, np.dtype[np.complex128], DimType_co],
-        dims: Iterable[DimType_co],
-        data: complex | NestedList[complex],
-        attrs: AttrsLike = None,
-        encoding: Mapping[Any, Any] | None = None,
-        fastpath: bool = False,
-    ) -> None: ...
-
-    @overload
-    def __init__(
-        self: Variable[Shape, np.dtype[np.str_], DimType_co],
-        dims: Iterable[DimType_co],
-        data: str | NestedList[str],
-        attrs: AttrsLike = None,
-        encoding: Mapping[Any, Any] | None = None,
-        fastpath: bool = False,
-    ) -> None: ...
-
-    @overload
-    def __init__(
-        self: Variable[Shape, Any, DimType_co],
-        dims: Iterable[DimType_co],
-        data: Any,
-        attrs: AttrsLike = None,
-        encoding: Mapping[Any, Any] | None = None,
-        fastpath: bool = False,
-    ) -> None: ...
-
-    def __init__(
-        self,
-        dims: Iterable[DimType_co],
-        data: T_DuckArray | np.typing.ArrayLike,
-        attrs: AttrsLike = None,
-        encoding: Mapping[Any, Any] | None = None,
-        fastpath: bool = False,
-    ) -> None:
-        """Initialize a Variable.
-
+    def __init__(self, dims, data, attrs=None, encoding=None, fastpath=False):
+        """
         Parameters
         ----------
         dims : str or sequence of str
@@ -601,7 +353,6 @@ class Variable(
         attrs : dict_like or None, optional
             Attributes to assign to the new variable. If None (default), an
             empty attribute dictionary is initialized.
-            (see FAQ, :ref:`approach-to-metadata`)
         encoding : dict_like or None, optional
             Dictionary specifying how to encode this array's data into a
             serialized format like netCDF4. Currently used keys (for netCDF)
@@ -609,107 +360,65 @@ class Variable(
             Well-behaved code to serialize a Variable should ignore
             unrecognized encoding items.
         """
-        super().__init__(
-            dims=dims, data=as_compatible_data(data, fastpath=fastpath), attrs=attrs
-        )
-
-        self._encoding: dict[Any, Any] | None = None
+        self._data = as_compatible_data(data, fastpath=fastpath)
+        self._dims = self._parse_dimensions(dims)
+        self._attrs = None
+        self._encoding = None
+        if attrs is not None:
+            self.attrs = attrs
         if encoding is not None:
             self.encoding = encoding
 
-    @overload
-    def _new(
-        self,
-        dims: Default = ...,
-        data: Default = ...,
-        attrs: AttrsLike | Default = ...,
-    ) -> Self: ...
+    @property
+    def dtype(self):
+        """
+        Data-type of the array’s elements.
 
-    @overload
-    def _new[DimType: Hashable](
-        self,
-        dims: Iterable[DimType] = ...,
-        data: Default = ...,
-        attrs: AttrsLike | Default = ...,
-    ) -> Variable[ShapeType_co, DType_co, DimType]: ...
-
-    # As for __init__, the shape type of new data cannot be inferred. It is Any
-    # instead of Shape, to stay compatible with NamedArray._new.
-    @overload
-    def _new[DType: np.dtype[Any]](
-        self,
-        dims: Default = ...,
-        data: duckarray[Any, DType] = ...,
-        attrs: AttrsLike | Default = ...,
-    ) -> Variable[Any, DType, DimType_co]: ...
-
-    @overload
-    def _new[DimType: Hashable, DType: np.dtype[Any]](
-        self,
-        dims: Iterable[DimType] = ...,
-        data: duckarray[Any, DType] = ...,
-        attrs: AttrsLike | Default = ...,
-    ) -> Variable[Any, DType, DimType]: ...
-
-    @override
-    def _new(
-        self,
-        dims: Iterable[Hashable] | Default = _default,
-        data: Any = _default,
-        attrs: AttrsLike | Default = _default,
-    ) -> Variable[Any, Any, Any]:
-        dims_ = copy.copy(self._dims) if dims is _default else dims
-
-        attrs_: AttrsLike
-        if attrs is _default:
-            attrs_ = None if self._attrs is None else self._attrs.copy()
-        else:
-            attrs_ = attrs
-
-        data_: Any = copy.copy(self._data) if data is _default else data
-
-        cls_: type[Variable[Any, Any, Any]] = type(self)
-        return cls_(dims_, data_, attrs_)
-
-    if TYPE_CHECKING:
-        # AbstractArray.__array__ cannot type the dtype, so that e.g.
-        # np.asarray(variable) keeps it
-        @overload
-        def __array__(
-            self, dtype: None = None, /, *, copy: bool | None = None
-        ) -> np.ndarray[Any, DType_co]: ...
-        @overload
-        def __array__[DType: np.dtype[Any]](
-            self, dtype: DType, /, *, copy: bool | None = None
-        ) -> np.ndarray[Any, DType]: ...
-        @overload
-        def __array__(
-            self, dtype: DTypeLike | None = None, /, *, copy: bool | None = None
-        ) -> np.ndarray[Any, np.dtype[Any]]: ...
-        def __array__(
-            self, dtype: DTypeLike | None = None, /, *, copy: bool | None = None
-        ) -> np.ndarray[Any, np.dtype[Any]]: ...
+        See Also
+        --------
+        ndarray.dtype
+        numpy.dtype
+        """
+        return self._data.dtype
 
     @property
-    def _in_memory(self) -> bool:
-        if isinstance(
-            self._data, PandasIndexingAdapter | CoordinateTransformIndexingAdapter
-        ):
-            return self._data._in_memory
+    def shape(self):
+        """
+        Tuple of array dimensions.
 
+        See Also
+        --------
+        numpy.ndarray.shape
+        """
+        return self._data.shape
+
+    @property
+    def nbytes(self) -> int:
+        """
+        Total bytes consumed by the elements of the data array.
+
+        If the underlying data array does not include ``nbytes``, estimates
+        the bytes consumed based on the ``size`` and ``dtype``.
+        """
+        if hasattr(self.data, "nbytes"):
+            return self.data.nbytes
+        else:
+            return self.size * self.dtype.itemsize
+
+    @property
+    def _in_memory(self):
         return isinstance(
-            self._data,
-            np.ndarray | np.number | PandasExtensionArray,
+            self._data, (np.ndarray, np.number, PandasIndexingAdapter)
         ) or (
             isinstance(self._data, indexing.MemoryCachedArray)
             and isinstance(self._data.array, indexing.NumpyIndexingAdapter)
         )
 
     @property
-    def data(self):
-        """The Variable's data as an array.
-
-        The underlying array type (e.g. dask, sparse, pint) is preserved.
+    def data(self) -> Any:
+        """
+        The Variable's data as an array. The underlying array type
+        (e.g. dask, sparse, pint) is preserved.
 
         See Also
         --------
@@ -717,29 +426,23 @@ class Variable(
         Variable.as_numpy
         Variable.values
         """
-        if isinstance(self._data, PandasExtensionArray):
-            duck_array = self._data.array
-        elif isinstance(self._data, indexing.ExplicitlyIndexed):
-            duck_array = self._data.get_duck_array()
-        elif is_duck_array(self._data):
-            duck_array = self._data
+        if is_duck_array(self._data):
+            return self._data
         else:
-            duck_array = self.values
-        if isinstance(duck_array, PandasExtensionArray):
-            # even though PandasExtensionArray is a duck array,
-            # we should not return the PandasExtensionArray wrapper,
-            # and instead return the underlying data.
-            return duck_array.array
-        return duck_array
+            return self.values
 
-    @data.setter  # type: ignore[override,unused-ignore]
-    def data(self, data: T_DuckArray | np.typing.ArrayLike) -> None:
+    @data.setter
+    def data(self, data):
         data = as_compatible_data(data)
-        self._check_shape(data)
+        if data.shape != self.shape:
+            raise ValueError(
+                f"replacement data must match the Variable's shape. "
+                f"replacement data has shape {data.shape}; Variable has shape {self.shape}"
+            )
         self._data = data
 
     def astype(
-        self,
+        self: T_Variable,
         dtype,
         *,
         order=None,
@@ -747,8 +450,9 @@ class Variable(
         subok=None,
         copy=None,
         keep_attrs=True,
-    ) -> Variable[ShapeType_co, Any, DimType_co]:
-        """Copy of the Variable object, with data cast to a specified type.
+    ) -> T_Variable:
+        """
+        Copy of the Variable object, with data cast to a specified type.
 
         Parameters
         ----------
@@ -784,12 +488,6 @@ class Variable(
         out : same as object
             New object with data cast to the specified type.
 
-        See Also
-        --------
-        numpy.ndarray.astype
-        dask.array.Array.astype
-        sparse.COO.astype
-
         Notes
         -----
         The ``order``, ``casting``, ``subok`` and ``copy`` arguments are only passed
@@ -797,8 +495,14 @@ class Variable(
         different than ``None`` is supplied.
         Make sure to only supply these arguments if the underlying array class
         supports them.
+
+        See Also
+        --------
+        numpy.ndarray.astype
+        dask.array.Array.astype
+        sparse.COO.astype
         """
-        from xarray.computation.apply_ufunc import apply_ufunc
+        from .computation import apply_ufunc
 
         kwargs = dict(order=order, casting=casting, subok=subok, copy=copy)
         kwargs = {k: v for k, v in kwargs.items() if v is not None}
@@ -812,56 +516,126 @@ class Variable(
             dask="allowed",
         )
 
-    @override
+    def load(self, **kwargs):
+        """Manually trigger loading of this variable's data from disk or a
+        remote source into memory and return this variable.
+
+        Normally, it should not be necessary to call this method in user code,
+        because all xarray functions should either work on deferred data or
+        load data automatically.
+
+        Parameters
+        ----------
+        **kwargs : dict
+            Additional keyword arguments passed on to ``dask.array.compute``.
+
+        See Also
+        --------
+        dask.array.compute
+        """
+        if is_duck_dask_array(self._data):
+            self._data = as_compatible_data(self._data.compute(**kwargs))
+        elif not is_duck_array(self._data):
+            self._data = np.asarray(self._data)
+        return self
+
+    def compute(self, **kwargs):
+        """Manually trigger loading of this variable's data from disk or a
+        remote source into memory and return a new variable. The original is
+        left unaltered.
+
+        Normally, it should not be necessary to call this method in user code,
+        because all xarray functions should either work on deferred data or
+        load data automatically.
+
+        Parameters
+        ----------
+        **kwargs : dict
+            Additional keyword arguments passed on to ``dask.array.compute``.
+
+        See Also
+        --------
+        dask.array.compute
+        """
+        new = self.copy(deep=False)
+        return new.load(**kwargs)
+
+    def __dask_tokenize__(self):
+        # Use v.data, instead of v._data, in order to cope with the wrappers
+        # around NetCDF and the like
+        from dask.base import normalize_token
+
+        return normalize_token((type(self), self._dims, self.data, self._attrs))
+
+    def __dask_graph__(self):
+        if is_duck_dask_array(self._data):
+            return self._data.__dask_graph__()
+        else:
+            return None
+
+    def __dask_keys__(self):
+        return self._data.__dask_keys__()
+
+    def __dask_layers__(self):
+        return self._data.__dask_layers__()
+
+    @property
+    def __dask_optimize__(self):
+        return self._data.__dask_optimize__
+
+    @property
+    def __dask_scheduler__(self):
+        return self._data.__dask_scheduler__
+
+    def __dask_postcompute__(self):
+        array_func, array_args = self._data.__dask_postcompute__()
+        return self._dask_finalize, (array_func,) + array_args
+
+    def __dask_postpersist__(self):
+        array_func, array_args = self._data.__dask_postpersist__()
+        return self._dask_finalize, (array_func,) + array_args
+
     def _dask_finalize(self, results, array_func, *args, **kwargs):
         data = array_func(results, *args, **kwargs)
         return Variable(self._dims, data, attrs=self._attrs, encoding=self._encoding)
 
     @property
-    def values(self) -> np.ndarray:
-        """The variable's data as a numpy.ndarray."""
+    def values(self):
+        """The variable's data as a numpy.ndarray"""
         return _as_array_or_item(self._data)
 
     @values.setter
     def values(self, values):
         self.data = values
 
-    def to_base_variable(self) -> Variable[ShapeType_co, DType_co, DimType_co]:
-        """Return this variable as a base xarray.Variable."""
+    def to_base_variable(self) -> Variable:
+        """Return this variable as a base xarray.Variable"""
         return Variable(
             self._dims, self._data, self._attrs, encoding=self._encoding, fastpath=True
         )
 
-    def to_index_variable(self) -> IndexVariable[ShapeType_co, DType_co, DimType_co]:
-        """Return this variable as an xarray.IndexVariable."""
+    to_variable = utils.alias(to_base_variable, "to_variable")
+
+    def to_index_variable(self) -> IndexVariable:
+        """Return this variable as an xarray.IndexVariable"""
         return IndexVariable(
             self._dims, self._data, self._attrs, encoding=self._encoding, fastpath=True
         )
+
+    to_coord = utils.alias(to_index_variable, "to_coord")
 
     def _to_index(self) -> pd.Index:
         return self.to_index_variable()._to_index()
 
     def to_index(self) -> pd.Index:
-        """Convert this variable to a pandas.Index."""
+        """Convert this variable to a pandas.Index"""
         return self.to_index_variable().to_index()
 
-    def to_dict(
-        self, data: bool | Literal["list", "array"] = "list", encoding: bool = False
-    ) -> dict[str, Any]:
-        """Return a dictionary representation of the variable."""
-        item: dict[str, Any] = {
-            "dims": self.dims,
-            "attrs": decode_numpy_dict_values(self.attrs),
-        }
-        if data is not False:
-            if data in [True, "list"]:
-                item["data"] = ensure_us_time_resolution(self.to_numpy()).tolist()
-            elif data == "array":
-                item["data"] = ensure_us_time_resolution(self.data)
-            else:
-                msg = 'data argument must be bool, "list", or "array"'
-                raise ValueError(msg)
-
+    def to_dict(self, data: bool = True, encoding: bool = False) -> dict:
+        """Dictionary representation of variable."""
+        item = {"dims": self.dims, "attrs": decode_numpy_dict_values(self.attrs)}
+        if data:
+            item["data"] = ensure_us_time_resolution(self.values).tolist()
         else:
             item.update({"dtype": str(self.dtype), "shape": self.shape})
 
@@ -870,8 +644,28 @@ class Variable(
 
         return item
 
+    @property
+    def dims(self) -> tuple[Hashable, ...]:
+        """Tuple of dimension names with which this variable is associated."""
+        return self._dims
+
+    @dims.setter
+    def dims(self, value: str | Iterable[Hashable]) -> None:
+        self._dims = self._parse_dimensions(value)
+
+    def _parse_dimensions(self, dims: str | Iterable[Hashable]) -> tuple[Hashable, ...]:
+        if isinstance(dims, str):
+            dims = (dims,)
+        dims = tuple(dims)
+        if len(dims) != self.ndim:
+            raise ValueError(
+                f"dimensions {dims} must have the same length as the "
+                f"number of data dimensions, ndim={self.ndim}"
+            )
+        return dims
+
     def _item_key_to_tuple(self, key):
-        if is_dict_like(key):
+        if utils.is_dict_like(key):
             return tuple(key.get(dim, slice(None)) for dim in self.dims)
         else:
             return key
@@ -898,34 +692,18 @@ class Variable(
             positions.
         """
         key = self._item_key_to_tuple(key)  # key is a tuple
-        # Fast path: key is already a tuple of the right length with only
-        # ints and slices (the common case from Variable.isel)
-        if (
-            isinstance(key, tuple)
-            and len(key) == self.ndim
-            and all(
-                not isinstance(k, bool) and isinstance(k, BASIC_INDEXING_TYPES)
-                for k in key
-            )
-        ):
-            return self._broadcast_indexes_basic(key)
-
         # key is a tuple of full size
         key = indexing.expanded_indexer(key, self.ndim)
-        # Convert a scalar Variable to a 0d-array
+        # Convert a scalar Variable to an integer
         key = tuple(
-            k.data if isinstance(k, Variable) and k.ndim == 0 else k for k in key
+            k.data.item() if isinstance(k, Variable) and k.ndim == 0 else k for k in key
         )
-        # Convert a 0d numpy arrays to an integer
-        # dask 0d arrays are passed through
+        # Convert a 0d-array to an integer
         key = tuple(
             k.item() if isinstance(k, np.ndarray) and k.ndim == 0 else k for k in key
         )
 
-        if all(
-            (isinstance(k, BASIC_INDEXING_TYPES) and not isinstance(k, bool))
-            for k in key
-        ):
+        if all(isinstance(k, BASIC_INDEXING_TYPES) for k in key):
             return self._broadcast_indexes_basic(key)
 
         self._validate_indexers(key)
@@ -938,7 +716,7 @@ class Variable(
         # If all key is 1-dimensional and there are no duplicate labels,
         # key can be mapped as an OuterIndexer.
         dims = []
-        for k, d in zip(key, self.dims, strict=True):
+        for k, d in zip(key, self.dims):
             if isinstance(k, Variable):
                 if len(k.dims) > 1:
                     return self._broadcast_indexes_vectorized(key)
@@ -952,54 +730,46 @@ class Variable(
 
     def _broadcast_indexes_basic(self, key):
         dims = tuple(
-            dim
-            for k, dim in zip(key, self.dims, strict=True)
-            if not isinstance(k, integer_types)
+            dim for k, dim in zip(key, self.dims) if not isinstance(k, integer_types)
         )
         return dims, BasicIndexer(key), None
 
     def _validate_indexers(self, key):
-        """Make sanity checks."""
-        for dim, k in zip(self.dims, key, strict=True):
+        """Make sanity checks"""
+        for dim, k in zip(self.dims, key):
             if not isinstance(k, BASIC_INDEXING_TYPES):
                 if not isinstance(k, Variable):
-                    if not is_duck_array(k):
-                        k = np.asarray(k)
+                    k = np.asarray(k)
                     if k.ndim > 1:
                         raise IndexError(
                             "Unlabeled multi-dimensional array cannot be "
-                            f"used for indexing: {k}"
+                            "used for indexing: {}".format(k)
                         )
                 if k.dtype.kind == "b":
-                    if self.shape[self._get_axis_num(dim)] != len(k):
+                    if self.shape[self.get_axis_num(dim)] != len(k):
                         raise IndexError(
-                            f"Boolean array size {len(k):d} is used to index array "
-                            f"with shape {self.shape}."
+                            "Boolean array size {:d} is used to index array "
+                            "with shape {:s}.".format(len(k), str(self.shape))
                         )
                     if k.ndim > 1:
                         raise IndexError(
-                            f"{k.ndim}-dimensional boolean indexing is not supported. "
-                        )
-                    if is_duck_dask_array(k.data):
-                        raise KeyError(
-                            "Indexing with a boolean dask array is not allowed. "
-                            "This will result in a dask array of unknown shape. "
-                            "Such arrays are unsupported by Xarray."
-                            "Please compute the indexer first using .compute()"
+                            "{}-dimensional boolean indexing is "
+                            "not supported. ".format(k.ndim)
                         )
                     if getattr(k, "dims", (dim,)) != (dim,):
                         raise IndexError(
                             "Boolean indexer should be unlabeled or on the "
                             "same dimension to the indexed array. Indexer is "
-                            f"on {k.dims} but the target dimension is {dim}."
+                            "on {:s} but the target dimension is {:s}.".format(
+                                str(k.dims), dim
+                            )
                         )
 
     def _broadcast_indexes_outer(self, key):
-        # drop dim if k is integer or if k is a 0d duck array (e.g. dask, cupy)
         dims = tuple(
             k.dims[0] if isinstance(k, Variable) else dim
-            for k, dim in zip(key, self.dims, strict=True)
-            if not (isinstance(k, integer_types) or (is_duck_array(k) and k.ndim == 0))
+            for k, dim in zip(key, self.dims)
+            if not isinstance(k, integer_types)
         )
 
         new_key = []
@@ -1007,8 +777,7 @@ class Variable(
             if isinstance(k, Variable):
                 k = k.data
             if not isinstance(k, BASIC_INDEXING_TYPES):
-                if not is_duck_array(k):
-                    k = np.asarray(k)
+                k = np.asarray(k)
                 if k.size == 0:
                     # Slice by empty list; numpy could not infer the dtype
                     k = k.astype(int)
@@ -1018,20 +787,25 @@ class Variable(
 
         return dims, OuterIndexer(tuple(new_key)), None
 
+    def _nonzero(self):
+        """Equivalent numpy's nonzero but returns a tuple of Variables."""
+        # TODO we should replace dask's native nonzero
+        # after https://github.com/dask/dask/issues/1076 is implemented.
+        nonzeros = np.nonzero(self.data)
+        return tuple(Variable((dim), nz) for nz, dim in zip(nonzeros, self.dims))
+
     def _broadcast_indexes_vectorized(self, key):
         variables = []
         out_dims_set = OrderedSet()
-        for dim, value in zip(self.dims, key, strict=True):
+        for dim, value in zip(self.dims, key):
             if isinstance(value, slice):
                 out_dims_set.add(dim)
             else:
                 variable = (
                     value
                     if isinstance(value, Variable)
-                    else as_variable(value, name=dim, auto_convert=False)
+                    else as_variable(value, name=dim)
                 )
-                if variable.dims == (dim,):
-                    variable = variable.to_index_variable()
                 if variable.dtype.kind == "b":  # boolean indexing case
                     (variable,) = variable._nonzero()
 
@@ -1043,12 +817,12 @@ class Variable(
             variable_dims.update(variable.dims)
 
         slices = []
-        for i, (dim, value) in enumerate(zip(self.dims, key, strict=True)):
+        for i, (dim, value) in enumerate(zip(self.dims, key)):
             if isinstance(value, slice):
                 if dim in variable_dims:
                     # We only convert slice objects to variables if they share
                     # a dimension with at least one other variable. Otherwise,
-                    # we can equivalently leave them as slices and transpose
+                    # we can equivalently leave them as slices aknd transpose
                     # the result. This is significantly faster/more efficient
                     # for most array backends.
                     values = np.arange(*value.indices(self.sizes[dim]))
@@ -1058,8 +832,8 @@ class Variable(
 
         try:
             variables = _broadcast_compat_variables(*variables)
-        except ValueError as err:
-            raise IndexError(f"Dimensions of indexers mismatch: {key}") from err
+        except ValueError:
+            raise IndexError(f"Dimensions of indexers mismatch: {key}")
 
         out_key = [variable.data for variable in variables]
         out_dims = tuple(out_dims_set)
@@ -1076,11 +850,9 @@ class Variable(
 
         return out_dims, VectorizedIndexer(tuple(out_key)), new_order
 
-    def __getitem__(self, key) -> Variable[Shape, DType_co, DimType_co]:
-        """Return a new Variable object indexed by the provided key.
-
-        The contents of the new Variable are consistent with getting the provided
-        key from the underlying data.
+    def __getitem__(self: T_Variable, key) -> T_Variable:
+        """Return a new Variable object whose contents are consistent with
+        getting the provided key from the underlying data.
 
         NB. __getitem__ and __setitem__ implement xarray-style indexing,
         where if keys are unlabeled arrays, we index the array orthogonally
@@ -1092,21 +864,13 @@ class Variable(
         array `x.values` directly.
         """
         dims, indexer, new_order = self._broadcast_indexes(key)
-        indexable = as_indexable(self._data)
-
-        data = indexing.apply_indexer(indexable, indexer)
-
+        data = as_indexable(self._data)[indexer]
         if new_order:
-            data = duck_array_ops.moveaxis(data, range(len(new_order)), new_order)
+            data = np.moveaxis(data, range(len(new_order)), new_order)
         return self._finalize_indexing_result(dims, data)
 
-    def _finalize_indexing_result(
-        self, dims, data
-    ) -> Variable[Shape, DType_co, DimType_co]:
-        """Create the Variable resulting from indexing.
-
-        Used by IndexVariable to return IndexVariable objects when possible.
-        """
+    def _finalize_indexing_result(self: T_Variable, dims, data) -> T_Variable:
+        """Used by IndexVariable to return IndexVariable objects when possible."""
         return self._replace(dims=dims, data=data)
 
     def _getitem_with_mask(self, key, fill_value=dtypes.NA):
@@ -1133,31 +897,24 @@ class Variable(
             else:
                 actual_indexer = indexer
 
-            indexable = as_indexable(self._data)
-            data = indexing.apply_indexer(indexable, actual_indexer)
-
+            data = as_indexable(self._data)[actual_indexer]
             mask = indexing.create_mask(indexer, self.shape, data)
             # we need to invert the mask in order to pass data first. This helps
             # pint to choose the correct unit
             # TODO: revert after https://github.com/hgrecco/pint/issues/1019 is fixed
-            mask = to_like_array(mask, data)
-            data = duck_array_ops.where(
-                duck_array_ops.logical_not(mask), data, fill_value
-            )
+            data = duck_array_ops.where(np.logical_not(mask), data, fill_value)
         else:
             # array cannot be indexed along dimensions of size 0, so just
             # build the mask directly instead.
             mask = indexing.create_mask(indexer, self.shape)
-            data = duck_array_ops.broadcast_to(fill_value, getattr(mask, "shape", ()))
+            data = np.broadcast_to(fill_value, getattr(mask, "shape", ()))
 
         if new_order:
             data = duck_array_ops.moveaxis(data, range(len(new_order)), new_order)
         return self._finalize_indexing_result(dims, data)
 
     def __setitem__(self, key, value):
-        """Set values of the underlying numpy array with orthogonal indexing.
-
-        __setitem__ is overloaded to access the underlying numpy values with
+        """__setitem__ is overloaded to access the underlying numpy values with
         orthogonal indexing.
 
         See __getitem__ for more details.
@@ -1177,51 +934,112 @@ class Variable(
                 value = Variable(dims[-value.ndim :], value)
         # broadcast to become assignable
         value = value.set_dims(dims).data
-        value = to_like_array(value, self._data)
 
         if new_order:
             value = duck_array_ops.asarray(value)
             value = value[(len(dims) - value.ndim) * (np.newaxis,) + (Ellipsis,)]
-            value = duck_array_ops.moveaxis(value, new_order, range(len(new_order)))
+            value = np.moveaxis(value, new_order, range(len(new_order)))
 
         indexable = as_indexable(self._data)
-        indexing.set_with_indexer(indexable, index_tuple, value)
+        indexable[index_tuple] = value
+
+    @property
+    def attrs(self) -> dict[Any, Any]:
+        """Dictionary of local attributes on this variable."""
+        if self._attrs is None:
+            self._attrs = {}
+        return self._attrs
+
+    @attrs.setter
+    def attrs(self, value: Mapping[Any, Any]) -> None:
+        self._attrs = dict(value)
 
     @property
     def encoding(self) -> dict[Any, Any]:
         """Dictionary of encodings on this variable."""
         if self._encoding is None:
-            encoding: dict[Any, Any] = {}
-            self._encoding = encoding
+            self._encoding = {}
         return self._encoding
 
     @encoding.setter
     def encoding(self, value):
         try:
             self._encoding = dict(value)
-        except ValueError as err:
-            raise ValueError("encoding must be castable to a dictionary") from err
+        except ValueError:
+            raise ValueError("encoding must be castable to a dictionary")
 
-    def drop_encoding(self) -> Self:
-        """Return a new Variable without encoding."""
-        return self._replace(encoding={})
+    def copy(
+        self: T_Variable, deep: bool = True, data: ArrayLike | None = None
+    ) -> T_Variable:
+        """Returns a copy of this object.
 
-    @override
+        If `deep=True`, the data array is loaded into memory and copied onto
+        the new object. Dimensions, attributes and encodings are always copied.
+
+        Use `data` to create a new object with the same structure as
+        original but entirely new data.
+
+        Parameters
+        ----------
+        deep : bool, default: True
+            Whether the data array is loaded into memory and copied onto
+            the new object. Default is True.
+        data : array_like, optional
+            Data to use in the new object. Must have same shape as original.
+            When `data` is used, `deep` is ignored.
+
+        Returns
+        -------
+        object : Variable
+            New object with dimensions, attributes, encodings, and optionally
+            data copied from original.
+
+        Examples
+        --------
+        Shallow copy versus deep copy
+
+        >>> var = xr.Variable(data=[1, 2, 3], dims="x")
+        >>> var.copy()
+        <xarray.Variable (x: 3)>
+        array([1, 2, 3])
+        >>> var_0 = var.copy(deep=False)
+        >>> var_0[0] = 7
+        >>> var_0
+        <xarray.Variable (x: 3)>
+        array([7, 2, 3])
+        >>> var
+        <xarray.Variable (x: 3)>
+        array([7, 2, 3])
+
+        Changing the data using the ``data`` argument maintains the
+        structure of the original object, but with the new data. Original
+        object is unaffected.
+
+        >>> var.copy(data=[0.1, 0.2, 0.3])
+        <xarray.Variable (x: 3)>
+        array([0.1, 0.2, 0.3])
+        >>> var
+        <xarray.Variable (x: 3)>
+        array([7, 2, 3])
+
+        See Also
+        --------
+        pandas.DataFrame.copy
+        """
+        return self._copy(deep=deep, data=data)
+
     def _copy(
-        self,
+        self: T_Variable,
         deep: bool = True,
-        data: T_DuckArray | np.typing.ArrayLike | None = None,
+        data: ArrayLike | None = None,
         memo: dict[int, Any] | None = None,
-    ) -> Self:
+    ) -> T_Variable:
         if data is None:
-            data_old = self._data
+            ndata = self._data
 
-            if not isinstance(data_old, indexing.MemoryCachedArray):
-                ndata = data_old
-            else:
+            if isinstance(ndata, indexing.MemoryCachedArray):
                 # don't share caching between copies
-                # TODO: MemoryCachedArray doesn't match the array api:
-                ndata = indexing.MemoryCachedArray(data_old.array)  # type: ignore[assignment]
+                ndata = indexing.MemoryCachedArray(ndata.array)
 
             if deep:
                 ndata = copy.deepcopy(ndata, memo)
@@ -1230,7 +1048,9 @@ class Variable(
             ndata = as_compatible_data(data)
             if self.shape != ndata.shape:
                 raise ValueError(
-                    f"Data shape {ndata.shape} must match shape of object {self.shape}"
+                    "Data shape {} must match shape of object {}".format(
+                        ndata.shape, self.shape
+                    )
                 )
 
         attrs = copy.deepcopy(self._attrs, memo) if deep else copy.copy(self._attrs)
@@ -1241,151 +1061,234 @@ class Variable(
         # note: dims is already an immutable tuple
         return self._replace(data=ndata, attrs=attrs, encoding=encoding)
 
-    @override
     def _replace(
-        self,
+        self: T_Variable,
         dims=_default,
         data=_default,
         attrs=_default,
         encoding=_default,
-    ) -> Self:
+    ) -> T_Variable:
         if dims is _default:
             dims = copy.copy(self._dims)
         if data is _default:
-            # Only copy data when it is actually being changed.
-            # Many callers (e.g. drop_encoding) only change encoding/attrs,
-            # and a full data copy is expensive for large arrays.
-            data = self._data
+            data = copy.copy(self.data)
         if attrs is _default:
             attrs = copy.copy(self._attrs)
         if encoding is _default:
             encoding = copy.copy(self._encoding)
         return type(self)(dims, data, attrs, encoding, fastpath=True)
 
-    def load(self, **kwargs) -> Self:
-        """Trigger loading data into memory and return this variable.
+    def __copy__(self: T_Variable) -> T_Variable:
+        return self._copy(deep=False)
 
-        Data will be computed and/or loaded from disk or a remote source.
+    def __deepcopy__(
+        self: T_Variable, memo: dict[int, Any] | None = None
+    ) -> T_Variable:
+        return self._copy(deep=True, memo=memo)
 
-        Unlike ``.compute``, the original variable is modified and returned.
+    # mutable objects should not be hashable
+    # https://github.com/python/mypy/issues/4266
+    __hash__ = None  # type: ignore[assignment]
 
-        Normally, it should not be necessary to call this method in user code,
-        because all xarray functions should either work on deferred data or
-        load data automatically.
-
-        Parameters
-        ----------
-        **kwargs : dict
-            Additional keyword arguments passed on to ``dask.array.compute``.
-
-        Returns
-        -------
-        object : Variable
-            Same object but with lazy data as an in-memory array.
+    @property
+    def chunks(self) -> tuple[tuple[int, ...], ...] | None:
+        """
+        Tuple of block lengths for this dataarray's data, in order of dimensions, or None if
+        the underlying data is not a dask array.
 
         See Also
         --------
-        dask.array.compute
-        Variable.compute
-        Variable.load_async
-        DataArray.load
-        Dataset.load
+        Variable.chunk
+        Variable.chunksizes
+        xarray.unify_chunks
         """
-        self._data = to_duck_array(self._data, **kwargs)
-        return self
+        return getattr(self._data, "chunks", None)
 
-    async def load_async(self, **kwargs) -> Self:
-        """Trigger and await asynchronous loading of data into memory and return this variable.
+    @property
+    def chunksizes(self) -> Mapping[Any, tuple[int, ...]]:
+        """
+        Mapping from dimension names to block lengths for this variable's data, or None if
+        the underlying data is not a dask array.
+        Cannot be modified directly, but can be modified by calling .chunk().
 
-        Data will be computed and/or loaded from disk or a remote source.
-
-        Unlike ``.compute``, the original variable is modified and returned.
-
-        Only works when opening data lazily from IO storage backends which support lazy asynchronous loading.
-        Otherwise will raise a NotImplementedError.
-
-        Note users are expected to limit concurrency themselves - xarray does not internally limit concurrency in any way.
-
-        Parameters
-        ----------
-        **kwargs : dict
-            Additional keyword arguments passed on to ``dask.array.compute``.
-
-        Returns
-        -------
-        object : Variable
-            Same object but with lazy data as an in-memory array.
+        Differs from variable.chunks because it returns a mapping of dimensions to chunk shapes
+        instead of a tuple of chunk shapes.
 
         See Also
         --------
-        dask.array.compute
-        Variable.load
-        Variable.compute
-        DataArray.load_async
-        Dataset.load_async
+        Variable.chunk
+        Variable.chunks
+        xarray.unify_chunks
         """
-        self._data = await async_to_duck_array(self._data, **kwargs)
-        return self
-
-    def compute(self, **kwargs) -> Self:
-        """Trigger loading data into memory and return a new variable.
-
-        Data will be computed and/or loaded from disk or a remote source.
-
-        The original variable is left unaltered.
-
-        Normally, it should not be necessary to call this method in user code,
-        because all xarray functions should either work on deferred data or
-        load data automatically.
-
-        Parameters
-        ----------
-        **kwargs : dict
-            Additional keyword arguments passed on to ``dask.array.compute``.
-
-        Returns
-        -------
-        object : Variable
-            New object with the data as an in-memory array.
-
-        See Also
-        --------
-        dask.array.compute
-        Variable.load
-        Variable.load_async
-        DataArray.compute
-        Dataset.compute
-        """
-        new = self.copy(deep=False)
-        return new.load(**kwargs)
-
-    def _shuffle(
-        self,
-        indices: list[list[int]],
-        dim: DimType_co,  # type: ignore[misc]
-        chunks: T_Chunks | None,
-    ) -> Variable[Shape, DType_co, DimType_co]:
-        # TODO (dcherian): consider making this public API
-        array = self._data
-        if is_chunked_array(array):
-            chunkmanager = get_chunked_array_type(array)
-            return self._replace(
-                data=chunkmanager.shuffle(
-                    array,
-                    indexer=indices,
-                    axis=self._get_axis_num(dim),
-                    chunks=chunks,
-                )
-            )
+        if hasattr(self._data, "chunks"):
+            return Frozen({dim: c for dim, c in zip(self.dims, self.data.chunks)})
         else:
-            return self.isel({dim: np.concatenate(indices)})
+            return {}
+
+    _array_counter = itertools.count()
+
+    def chunk(
+        self,
+        chunks: (
+            int
+            | Literal["auto"]
+            | tuple[int, ...]
+            | tuple[tuple[int, ...], ...]
+            | Mapping[Any, None | int | tuple[int, ...]]
+        ) = {},
+        name: str = None,
+        lock: bool = False,
+        inline_array: bool = False,
+        **chunks_kwargs: Any,
+    ) -> Variable:
+        """Coerce this array's data into a dask array with the given chunks.
+
+        If this variable is a non-dask array, it will be converted to dask
+        array. If it's a dask array, it will be rechunked to the given chunk
+        sizes.
+
+        If neither chunks is not provided for one or more dimensions, chunk
+        sizes along that dimension will not be updated; non-dask arrays will be
+        converted into dask arrays with a single block.
+
+        Parameters
+        ----------
+        chunks : int, tuple or dict, optional
+            Chunk sizes along each dimension, e.g., ``5``, ``(5, 5)`` or
+            ``{'x': 5, 'y': 5}``.
+        name : str, optional
+            Used to generate the name for this array in the internal dask
+            graph. Does not need not be unique.
+        lock : optional
+            Passed on to :py:func:`dask.array.from_array`, if the array is not
+            already as dask array.
+        inline_array: optional
+            Passed on to :py:func:`dask.array.from_array`, if the array is not
+            already as dask array.
+        **chunks_kwargs : {dim: chunks, ...}, optional
+            The keyword arguments form of ``chunks``.
+            One of chunks or chunks_kwargs must be provided.
+
+        Returns
+        -------
+        chunked : xarray.Variable
+
+        See Also
+        --------
+        Variable.chunks
+        Variable.chunksizes
+        xarray.unify_chunks
+        dask.array.from_array
+        """
+        import dask.array as da
+
+        if chunks is None:
+            warnings.warn(
+                "None value for 'chunks' is deprecated. "
+                "It will raise an error in the future. Use instead '{}'",
+                category=FutureWarning,
+            )
+            chunks = {}
+
+        if isinstance(chunks, (float, str, int, tuple, list)):
+            pass  # dask.array.from_array can handle these directly
+        else:
+            chunks = either_dict_or_kwargs(chunks, chunks_kwargs, "chunk")
+
+        if utils.is_dict_like(chunks):
+            chunks = {self.get_axis_num(dim): chunk for dim, chunk in chunks.items()}
+
+        data = self._data
+        if is_duck_dask_array(data):
+            data = data.rechunk(chunks)
+        else:
+            if isinstance(data, indexing.ExplicitlyIndexed):
+                # Unambiguously handle array storage backends (like NetCDF4 and h5py)
+                # that can't handle general array indexing. For example, in netCDF4 you
+                # can do "outer" indexing along two dimensions independent, which works
+                # differently from how NumPy handles it.
+                # da.from_array works by using lazy indexing with a tuple of slices.
+                # Using OuterIndexer is a pragmatic choice: dask does not yet handle
+                # different indexing types in an explicit way:
+                # https://github.com/dask/dask/issues/2883
+                data = indexing.ImplicitToExplicitIndexingAdapter(
+                    data, indexing.OuterIndexer
+                )
+
+                # All of our lazily loaded backend array classes should use NumPy
+                # array operations.
+                kwargs = {"meta": np.ndarray}
+            else:
+                kwargs = {}
+
+            if utils.is_dict_like(chunks):
+                chunks = tuple(chunks.get(n, s) for n, s in enumerate(self.shape))
+
+            data = da.from_array(
+                data, chunks, name=name, lock=lock, inline_array=inline_array, **kwargs
+            )
+
+        return self._replace(data=data)
+
+    def to_numpy(self) -> np.ndarray:
+        """Coerces wrapped data to numpy and returns a numpy.ndarray"""
+        # TODO an entrypoint so array libraries can choose coercion method?
+        data = self.data
+
+        # TODO first attempt to call .to_numpy() once some libraries implement it
+        if hasattr(data, "chunks"):
+            data = data.compute()
+        if isinstance(data, array_type("cupy")):
+            data = data.get()
+        # pint has to be imported dynamically as pint imports xarray
+        if isinstance(data, array_type("pint")):
+            data = data.magnitude
+        if isinstance(data, array_type("sparse")):
+            data = data.todense()
+        data = np.asarray(data)
+
+        return data
+
+    def as_numpy(self: T_Variable) -> T_Variable:
+        """Coerces wrapped data into a numpy array, returning a Variable."""
+        return self._replace(data=self.to_numpy())
+
+    def _as_sparse(self, sparse_format=_default, fill_value=dtypes.NA):
+        """
+        use sparse-array as backend.
+        """
+        import sparse
+
+        # TODO: what to do if dask-backended?
+        if fill_value is dtypes.NA:
+            dtype, fill_value = dtypes.maybe_promote(self.dtype)
+        else:
+            dtype = dtypes.result_type(self.dtype, fill_value)
+
+        if sparse_format is _default:
+            sparse_format = "coo"
+        try:
+            as_sparse = getattr(sparse, f"as_{sparse_format.lower()}")
+        except AttributeError:
+            raise ValueError(f"{sparse_format} is not a valid sparse format")
+
+        data = as_sparse(self.data.astype(dtype), fill_value=fill_value)
+        return self._replace(data=data)
+
+    def _to_dense(self):
+        """
+        Change backend from sparse to np.array
+        """
+        if hasattr(self._data, "todense"):
+            return self._replace(data=self._data.todense())
+        return self.copy(deep=False)
 
     def isel(
-        self,
-        indexers: Mapping[Any, Any] | None = None,
+        self: T_Variable,
+        indexers: Mapping[Any, Any] = None,
         missing_dims: ErrorOptionsWithWarn = "raise",
         **indexers_kwargs: Any,
-    ) -> Variable[Shape, DType_co, DimType_co]:
+    ) -> T_Variable:
         """Return a new array indexed along the specified dimension(s).
 
         Parameters
@@ -1436,10 +1339,10 @@ class Variable(
         numpy.squeeze
         """
         dims = common.get_squeeze_dims(self, dim)
-        return self.isel(dict.fromkeys(dims, 0))
+        return self.isel({d: 0 for d in dims})
 
     def _shift_one_dim(self, dim, count, fill_value=dtypes.NA):
-        axis = self._get_axis_num(dim)
+        axis = self.get_axis_num(dim)
 
         if count > 0:
             keep = slice(None, -count)
@@ -1459,8 +1362,8 @@ class Variable(
         dim_pad = (width, 0) if count >= 0 else (0, width)
         pads = [(0, 0) if d != dim else dim_pad for d in self.dims]
 
-        data = duck_array_ops.pad(
-            duck_array_ops.astype(trimmed_data, dtype),
+        data = np.pad(
+            trimmed_data.astype(dtype),
             pads,
             mode="constant",
             constant_values=fill_value,
@@ -1475,7 +1378,8 @@ class Variable(
         return self._replace(data=data)
 
     def shift(self, shifts=None, fill_value=dtypes.NA, **shifts_kwargs):
-        """Return a new Variable with shifted data.
+        """
+        Return a new Variable with shifted data.
 
         Parameters
         ----------
@@ -1502,35 +1406,34 @@ class Variable(
 
     def _pad_options_dim_to_index(
         self,
-        pad_option: Mapping[Any, int | float | tuple[int, int] | tuple[float, float]],
+        pad_option: Mapping[Any, int | tuple[int, int]],
         fill_with_shape=False,
     ):
-        # change number values to a tuple of two of those values
-        for k, v in pad_option.items():
-            if isinstance(v, numbers.Number):
-                pad_option[k] = (v, v)
-
         if fill_with_shape:
             return [
-                pad_option.get(d, (n, n))
-                for d, n in zip(self.dims, self.shape, strict=True)
+                (n, n) if d not in pad_option else pad_option[d]
+                for d, n in zip(self.dims, self.data.shape)
             ]
-        return [pad_option.get(d, (0, 0)) for d in self.dims]
+        return [(0, 0) if d not in pad_option else pad_option[d] for d in self.dims]
 
     def pad(
         self,
         pad_width: Mapping[Any, int | tuple[int, int]] | None = None,
         mode: PadModeOptions = "constant",
-        stat_length: (
-            int | tuple[int, int] | Mapping[Any, tuple[int, int]] | None
-        ) = None,
-        constant_values: T_VarPadConstantValues | None = None,
+        stat_length: int
+        | tuple[int, int]
+        | Mapping[Any, tuple[int, int]]
+        | None = None,
+        constant_values: float
+        | tuple[float, float]
+        | Mapping[Any, tuple[float, float]]
+        | None = None,
         end_values: int | tuple[int, int] | Mapping[Any, tuple[int, int]] | None = None,
         reflect_type: PadReflectOptions = None,
-        keep_attrs: bool | None = None,
         **pad_width_kwargs: Any,
     ):
-        """Return a new Variable with padded data.
+        """
+        Return a new Variable with padded data.
 
         Parameters
         ----------
@@ -1543,7 +1446,7 @@ class Variable(
         stat_length : int, tuple or mapping of hashable to tuple
             Used in 'maximum', 'mean', 'median', and 'minimum'.  Number of
             values at edge of each axis used to calculate the statistic value.
-        constant_values : scalar, tuple or mapping of hashable to scalar or tuple
+        constant_values : scalar, tuple or mapping of hashable to tuple
             Used in 'constant'.  The values to set the padded values for each
             axis.
         end_values : scalar, tuple or mapping of hashable to tuple
@@ -1554,10 +1457,6 @@ class Variable(
             default with an unaltered reflection around the edge value.  For
             the "odd" style, the extended part of the array is created by
             subtracting the reflected values from two times the edge value.
-        keep_attrs : bool, optional
-            If True, the variable's attributes (`attrs`) will be copied from
-            the original object to the new one.  If False (default), the new
-            object will be returned without attributes.
         **pad_width_kwargs
             One of pad_width or pad_width_kwargs must be provided.
 
@@ -1588,8 +1487,12 @@ class Variable(
 
         # workaround for bug in Dask's default value of stat_length https://github.com/dask/dask/issues/5303
         if stat_length is None and mode in ["maximum", "mean", "median", "minimum"]:
-            stat_length = [(n, n) for n in self.shape]  # type: ignore[assignment]
+            stat_length = [(n, n) for n in self.data.shape]  # type: ignore[assignment]
 
+        # change integer values to a tuple of two of those values and change pad_width to index
+        for k, v in pad_width.items():
+            if isinstance(v, numbers.Number):
+                pad_width[k] = (v, v)
         pad_width_by_index = self._pad_options_dim_to_index(pad_width)
 
         # create pad_options_kwargs, numpy/dask requires only relevant kwargs to be nonempty
@@ -1603,23 +1506,19 @@ class Variable(
         if reflect_type is not None:
             pad_option_kwargs["reflect_type"] = reflect_type
 
-        array = duck_array_ops.pad(
-            duck_array_ops.astype(self.data, dtype, copy=False),
+        array = np.pad(  # type: ignore[call-overload]
+            self.data.astype(dtype, copy=False),
             pad_width_by_index,
             mode=mode,
             **pad_option_kwargs,
         )
 
-        if keep_attrs is None:
-            keep_attrs = _get_keep_attrs(default=True)
-        attrs = self._attrs if keep_attrs else None
-
-        return type(self)(self.dims, array, attrs=attrs)
+        return type(self)(self.dims, array)
 
     def _roll_one_dim(self, dim, count):
-        axis = self._get_axis_num(dim)
+        axis = self.get_axis_num(dim)
 
-        count %= self.shape[axis] or 1
+        count %= self.shape[axis]
         if count != 0:
             indices = [slice(-count, None), slice(None, -count)]
         else:
@@ -1638,7 +1537,8 @@ class Variable(
         return self._replace(data=data)
 
     def roll(self, shifts=None, **shifts_kwargs):
-        """Return a new Variable with rolled data.
+        """
+        Return a new Variable with rolld data.
 
         Parameters
         ----------
@@ -1662,17 +1562,16 @@ class Variable(
             result = result._roll_one_dim(dim, count)
         return result
 
-    @deprecate_dims
     def transpose(
         self,
-        *dim: DimType_co | EllipsisType,
+        *dims: Hashable | ellipsis,
         missing_dims: ErrorOptionsWithWarn = "raise",
-    ) -> Variable[Shape, DType_co, DimType_co]:
+    ) -> Variable:
         """Return a new Variable object with transposed dimensions.
 
         Parameters
         ----------
-        *dim : Hashable, optional
+        *dims : Hashable, optional
             By default, reverse the dimensions. Otherwise, reorder the
             dimensions to this order.
         missing_dims : {"raise", "warn", "ignore"}, default: "raise"
@@ -1688,19 +1587,19 @@ class Variable(
             The returned object has transposed data and dimensions with the
             same attributes as the original.
 
-        See Also
-        --------
-        numpy.transpose
-
         Notes
         -----
         This operation returns a view of this variable's data. It is
         lazy for dask-backed Variables but not for numpy-backed Variables.
+
+        See Also
+        --------
+        numpy.transpose
         """
-        if len(dim) == 0:
+        if len(dims) == 0:
             dims = self.dims[::-1]
         else:
-            dims = tuple(infix_dims(dim, self.dims, missing_dims))
+            dims = tuple(infix_dims(dims, self.dims, missing_dims))
 
         if len(dims) < 2 or dims == self.dims:
             # no need to transpose if only one dimension
@@ -1711,22 +1610,19 @@ class Variable(
         data = as_indexable(self._data).transpose(axes)
         return self._replace(dims=dims, data=data)
 
-    @override
     @property
-    def T(self) -> Variable[Shape, DType_co, DimType_co]:
+    def T(self) -> Variable:
         return self.transpose()
 
-    @deprecate_dims
-    def set_dims(self, dim, shape=None):
+    def set_dims(self, dims, shape=None):
         """Return a new variable with given set of dimensions.
-
         This method might be used to attach new dimension(s) to variable.
 
         When possible, this operation does not copy this variable's data.
 
         Parameters
         ----------
-        dim : str or sequence of str or dict
+        dims : str or sequence of str or dict
             Dimensions to include on the new variable. If a dict, values are
             used to provide the sizes of new dimensions; otherwise, new
             dimensions are inserted with length 1.
@@ -1735,50 +1631,41 @@ class Variable(
         -------
         Variable
         """
-        if isinstance(dim, str):
-            dim = [dim]
+        if isinstance(dims, str):
+            dims = [dims]
 
-        if shape is None and is_dict_like(dim):
-            shape = tuple(dim.values())
+        if shape is None and utils.is_dict_like(dims):
+            shape = dims.values()
 
-        missing_dims = set(self.dims) - set(dim)
+        missing_dims = set(self.dims) - set(dims)
         if missing_dims:
             raise ValueError(
-                f"new dimensions {dim!r} must be a superset of "
+                f"new dimensions {dims!r} must be a superset of "
                 f"existing dimensions {self.dims!r}"
             )
 
         self_dims = set(self.dims)
-        expanded_dims = tuple(d for d in dim if d not in self_dims) + self.dims
+        expanded_dims = tuple(d for d in dims if d not in self_dims) + self.dims
 
         if self.dims == expanded_dims:
             # don't use broadcast_to unless necessary so the result remains
             # writeable if possible
-            expanded_data = self._data
-        elif shape is None or all(
-            s == 1 for s, e in zip(shape, dim, strict=True) if e not in self_dims
-        ):
-            # "Trivial" broadcasting, i.e. simply inserting a new dimension
-            # This is typically easier for duck arrays to implement
-            # than the full "broadcast_to" semantics
-            indexer = (None,) * (len(expanded_dims) - self.ndim) + (...,)
-            # TODO: switch this to ._data once we teach ExplicitlyIndexed arrays to handle indexers with None.
-            expanded_data = self.data[indexer]
-        else:  # elif shape is not None:
-            dims_map = dict(zip(dim, shape, strict=True))
+            expanded_data = self.data
+        elif shape is not None:
+            dims_map = dict(zip(dims, shape))
             tmp_shape = tuple(dims_map[d] for d in expanded_dims)
-            expanded_data = duck_array_ops.broadcast_to(self._data, tmp_shape)
+            expanded_data = duck_array_ops.broadcast_to(self.data, tmp_shape)
+        else:
+            expanded_data = self.data[(None,) * (len(expanded_dims) - self.ndim)]
 
         expanded_var = Variable(
             expanded_dims, expanded_data, self._attrs, self._encoding, fastpath=True
         )
-        return expanded_var.transpose(*dim)
+        return expanded_var.transpose(*dims)
 
-    def _stack_once[NewDimType: Hashable](
-        self, dim: list[DimType_co], new_dim: NewDimType
-    ) -> Variable[Shape, DType_co, DimType_co | NewDimType]:
-        if not set(dim) <= set(self.dims):
-            raise ValueError(f"invalid existing dimensions: {dim}")
+    def _stack_once(self, dims: list[Hashable], new_dim: Hashable):
+        if not set(dims) <= set(self.dims):
+            raise ValueError(f"invalid existing dimensions: {dims}")
 
         if new_dim in self.dims:
             raise ValueError(
@@ -1786,37 +1673,36 @@ class Variable(
                 "name as an existing dimension"
             )
 
-        if len(dim) == 0:
+        if len(dims) == 0:
             # don't stack
             return self.copy(deep=False)
 
-        other_dims = [d for d in self.dims if d not in dim]
-        dim_order = other_dims + list(dim)
+        other_dims = [d for d in self.dims if d not in dims]
+        dim_order = other_dims + list(dims)
         reordered = self.transpose(*dim_order)
 
         new_shape = reordered.shape[: len(other_dims)] + (-1,)
         new_data = duck_array_ops.reshape(reordered.data, new_shape)
         new_dims = reordered.dims[: len(other_dims)] + (new_dim,)
 
-        cls_: type[Variable[Shape, DType_co, DimType_co | NewDimType]] = type(self)
-        return cls_(new_dims, new_data, self._attrs, self._encoding, fastpath=True)
+        return Variable(new_dims, new_data, self._attrs, self._encoding, fastpath=True)
 
-    @partial(deprecate_dims, old_name="dimensions")
-    def stack(self, dim=None, **dim_kwargs):
-        """Stack any number of existing dim into a single new dimension.
+    def stack(self, dimensions=None, **dimensions_kwargs):
+        """
+        Stack any number of existing dimensions into a single new dimension.
 
-        New dim will be added at the end, and the order of the data
+        New dimensions will be added at the end, and the order of the data
         along each new dimension will be in contiguous (C) order.
 
         Parameters
         ----------
-        dim : mapping of hashable to tuple of hashable
+        dimensions : mapping of hashable to tuple of hashable
             Mapping of form new_name=(dim1, dim2, ...) describing the
-            names of new dim, and the existing dim that
+            names of new dimensions, and the existing dimensions that
             they replace.
-        **dim_kwargs
-            The keyword arguments form of ``dim``.
-            One of dim or dim_kwargs must be provided.
+        **dimensions_kwargs
+            The keyword arguments form of ``dimensions``.
+            One of dimensions or dimensions_kwargs must be provided.
 
         Returns
         -------
@@ -1827,22 +1713,23 @@ class Variable(
         --------
         Variable.unstack
         """
-        dim = either_dict_or_kwargs(dim, dim_kwargs, "stack")
+        dimensions = either_dict_or_kwargs(dimensions, dimensions_kwargs, "stack")
         result = self
-        for new_dim, dims in dim.items():
+        for new_dim, dims in dimensions.items():
             result = result._stack_once(dims, new_dim)
         return result
 
     def _unstack_once_full(
-        self, dim: Mapping[Any, int], old_dim: Hashable
-    ) -> Variable[Shape, DType_co, DimType_co]:
-        """Unstacks the variable without needing an index.
+        self, dims: Mapping[Any, int], old_dim: Hashable
+    ) -> Variable:
+        """
+        Unstacks the variable without needing an index.
 
         Unlike `_unstack_once`, this function requires the existing dimension to
         contain the full product of the new dimensions.
         """
-        new_dim_names = tuple(dim.keys())
-        new_dim_sizes = tuple(dim.values())
+        new_dim_names = tuple(dims.keys())
+        new_dim_sizes = tuple(dims.values())
 
         if old_dim not in self.dims:
             raise ValueError(f"invalid existing dimension: {old_dim}")
@@ -1864,28 +1751,23 @@ class Variable(
         reordered = self.transpose(*dim_order)
 
         new_shape = reordered.shape[: len(other_dims)] + new_dim_sizes
-        new_data = duck_array_ops.reshape(reordered.data, new_shape)
+        new_data = reordered.data.reshape(new_shape)
         new_dims = reordered.dims[: len(other_dims)] + new_dim_names
 
-        return type(self)(
-            new_dims, new_data, self._attrs, self._encoding, fastpath=True
-        )
+        return Variable(new_dims, new_data, self._attrs, self._encoding, fastpath=True)
 
     def _unstack_once(
         self,
         index: pd.MultiIndex,
-        dim: DimType_co,  # type: ignore[misc]
+        dim: Hashable,
         fill_value=dtypes.NA,
         sparse: bool = False,
-        full_product: bool | None = None,
     ) -> Variable:
-        """Unstack this variable given an index and the name of its dimension.
-
-        The dimension is the one to which the index to unstack refers.
-
-        ``full_product`` is the result of ``is_full_ordered_product(index)``,
-        which is computed if not given.
         """
+        Unstacks this variable given an index to unstack and the name of the
+        dimension to which the index refers.
+        """
+
         reordered = self.transpose(..., dim)
 
         new_dim_sizes = [lev.size for lev in index.levels]
@@ -1895,44 +1777,29 @@ class Variable(
         # Potentially we could replace `len(other_dims)` with just `-1`
         other_dims = [d for d in self.dims if d != dim]
         new_shape = tuple(list(reordered.shape[: len(other_dims)]) + new_dim_sizes)
-        new_dims = reordered.dims[: len(other_dims)] + tuple(new_dim_names)
+        new_dims = reordered.dims[: len(other_dims)] + new_dim_names
 
-        if full_product is None:
-            full_product = is_full_ordered_product(index)
-        if not sparse and full_product:
-            # every combination of labels is present in order: a reshape is
-            # enough and avoids allocating and filling a new array
-            data = duck_array_ops.reshape(reordered.data, new_shape)
-            return self.to_base_variable()._replace(dims=new_dims, data=data)
-
-        create_template: Callable
         if fill_value is dtypes.NA:
             is_missing_values = math.prod(new_shape) > math.prod(self.shape)
             if is_missing_values:
                 dtype, fill_value = dtypes.maybe_promote(self.dtype)
-
-                create_template = partial(
-                    duck_array_ops.full_like, fill_value=fill_value
-                )
             else:
                 dtype = self.dtype
                 fill_value = dtypes.get_fill_value(dtype)
-                create_template = duck_array_ops.empty_like
         else:
             dtype = self.dtype
-            create_template = partial(duck_array_ops.full_like, fill_value=fill_value)
 
         if sparse:
             # unstacking a dense multitindexed array to a sparse array
             from sparse import COO
 
-            codes = zip(*index.codes, strict=True)
+            codes = zip(*index.codes)
             if reordered.ndim == 1:
                 indexes = codes
             else:
                 sizes = itertools.product(*[range(s) for s in reordered.shape[:-1]])
                 tuple_indexes = itertools.product(sizes, codes)
-                indexes = (list(itertools.chain(*x)) for x in tuple_indexes)  # type: ignore[assignment]
+                indexes = map(lambda x: list(itertools.chain(*x)), tuple_indexes)  # type: ignore
 
             data = COO(
                 coords=np.array(list(indexes)).T,
@@ -1943,18 +1810,23 @@ class Variable(
             )
 
         else:
-            data = create_template(self.data, shape=new_shape, dtype=dtype)
+            data = np.full_like(
+                self.data,
+                fill_value=fill_value,
+                shape=new_shape,
+                dtype=dtype,
+            )
 
             # Indexer is a list of lists of locations. Each list is the locations
             # on the new dimension. This is robust to the data being sparse; in that
             # case the destinations will be NaN / zero.
             data[(..., *indexer)] = reordered
 
-        return self.to_base_variable()._replace(dims=new_dims, data=data)
+        return self._replace(dims=new_dims, data=data)
 
-    @partial(deprecate_dims, old_name="dimensions")
-    def unstack(self, dim=None, **dim_kwargs) -> Variable:
-        """Unstack an existing dimension into multiple new dimensions.
+    def unstack(self, dimensions=None, **dimensions_kwargs):
+        """
+        Unstack an existing dimension into multiple new dimensions.
 
         New dimensions will be added at the end, and the order of the data
         along each new dimension will be in contiguous (C) order.
@@ -1965,13 +1837,13 @@ class Variable(
 
         Parameters
         ----------
-        dim : mapping of hashable to mapping of hashable to int
+        dimensions : mapping of hashable to mapping of hashable to int
             Mapping of the form old_dim={dim1: size1, ...} describing the
             names of existing dimensions, and the new dimensions and sizes
             that they map to.
-        **dim_kwargs
-            The keyword arguments form of ``dim``.
-            One of dim or dim_kwargs must be provided.
+        **dimensions_kwargs
+            The keyword arguments form of ``dimensions``.
+            One of dimensions or dimensions_kwargs must be provided.
 
         Returns
         -------
@@ -1984,9 +1856,9 @@ class Variable(
         DataArray.unstack
         Dataset.unstack
         """
-        dim = either_dict_or_kwargs(dim, dim_kwargs, "unstack")
-        result: Variable[Shape, DType_co, DimType_co] = self
-        for old_dim, dims in dim.items():
+        dimensions = either_dict_or_kwargs(dimensions, dimensions_kwargs, "unstack")
+        result = self
+        for old_dim, dims in dimensions.items():
             result = result._unstack_once_full(dims, old_dim)
         return result
 
@@ -1997,8 +1869,8 @@ class Variable(
         return ops.where_method(self, cond, other)
 
     def clip(self, min=None, max=None):
-        """Return an array whose values are limited to ``[min, max]``.
-
+        """
+        Return an array whose values are limited to ``[min, max]``.
         At least one of max or min must be given.
 
         Refer to `numpy.clip` for full documentation.
@@ -2007,21 +1879,19 @@ class Variable(
         --------
         numpy.clip : equivalent function
         """
-        from xarray.computation.apply_ufunc import apply_ufunc
+        from .computation import apply_ufunc
 
-        xp = duck_array_ops.get_array_namespace(self.data)
-        return apply_ufunc(xp.clip, self, min, max, dask="allowed")
+        return apply_ufunc(np.clip, self, min, max, dask="allowed")
 
-    @override
-    def reduce(  # type: ignore[override]
+    def reduce(
         self,
         func: Callable[..., Any],
-        dim: DimsLike[DimType_co] = None,
+        dim: Dims | ellipsis = None,
         axis: int | Sequence[int] | None = None,
         keep_attrs: bool | None = None,
         keepdims: bool = False,
         **kwargs,
-    ) -> Variable[Shape, Any, DimType_co]:
+    ) -> Variable:
         """Reduce this array by applying `func` along some dimension(s).
 
         Parameters
@@ -2039,8 +1909,8 @@ class Variable(
             the reduction is calculated over the flattened array (by calling
             `func(x)` without an axis argument).
         keep_attrs : bool, optional
-            If True (default), the variable's attributes (`attrs`) will be copied from
-            the original object to the new one.  If False, the new
+            If True, the variable's attributes (`attrs`) will be copied from
+            the original object to the new one.  If False (default), the new
             object will be returned without attributes.
         keepdims : bool, default: False
             If True, the dimensions which are reduced are left in the result
@@ -2054,21 +1924,57 @@ class Variable(
             Array with summarized data and the indicated dimension(s)
             removed.
         """
-        keep_attrs_ = (
-            _get_keep_attrs(default=True) if keep_attrs is None else keep_attrs
-        )
+        if dim == ...:
+            dim = None
+        if dim is not None and axis is not None:
+            raise ValueError("cannot supply both 'axis' and 'dim' arguments")
 
-        # Note that the call order for Variable.mean is
-        #    Variable.mean -> NamedArray.mean -> Variable.reduce
-        #    -> NamedArray.reduce
-        result = super().reduce(
-            func=func, dim=dim, axis=axis, keepdims=keepdims, **kwargs
-        )
+        if dim is not None:
+            axis = self.get_axis_num(dim)
 
-        # return Variable always to support IndexVariable
-        return Variable(
-            result.dims, result._data, attrs=result._attrs if keep_attrs_ else None
-        )
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore", r"Mean of empty slice", category=RuntimeWarning
+            )
+            if axis is not None:
+                if isinstance(axis, tuple) and len(axis) == 1:
+                    # unpack axis for the benefit of functions
+                    # like np.argmin which can't handle tuple arguments
+                    axis = axis[0]
+                data = func(self.data, axis=axis, **kwargs)
+            else:
+                data = func(self.data, **kwargs)
+
+        if getattr(data, "shape", ()) == self.shape:
+            dims = self.dims
+        else:
+            removed_axes: Iterable[int]
+            if axis is None:
+                removed_axes = range(self.ndim)
+            else:
+                removed_axes = np.atleast_1d(axis) % self.ndim
+            if keepdims:
+                # Insert np.newaxis for removed dims
+                slices = tuple(
+                    np.newaxis if i in removed_axes else slice(None, None)
+                    for i in range(self.ndim)
+                )
+                if getattr(data, "shape", None) is None:
+                    # Reduce has produced a scalar value, not an array-like
+                    data = np.asanyarray(data)[slices]
+                else:
+                    data = data[slices]
+                dims = self.dims
+            else:
+                dims = tuple(
+                    adim for n, adim in enumerate(self.dims) if n not in removed_axes
+                )
+
+        if keep_attrs is None:
+            keep_attrs = _get_keep_attrs(default=False)
+        attrs = self._attrs if keep_attrs else None
+
+        return Variable(dims, data, attrs=attrs)
 
     @classmethod
     def concat(
@@ -2120,22 +2026,21 @@ class Variable(
             Concatenated Variable formed by stacking all the supplied variables
             along the given dimension.
         """
-        from xarray.structure.merge import merge_attrs
+        from .merge import merge_attrs
 
-        if isinstance(dim, xr.DataArray | Variable):
+        if not isinstance(dim, str):
             (dim,) = dim.dims
 
         # can't do this lazily: we need to loop through variables at least
         # twice
         variables = list(variables)
         first_var = variables[0]
-        first_var_dims = first_var.dims
 
-        arrays = [v._data for v in variables]
+        arrays = [v.data for v in variables]
 
-        if dim in first_var_dims:
-            axis = first_var._get_axis_num(dim)
-            dims = first_var_dims
+        if dim in first_var.dims:
+            axis = first_var.get_axis_num(dim)
+            dims = first_var.dims
             data = duck_array_ops.concatenate(arrays, axis=axis)
             if positions is not None:
                 # TODO: deprecate this option -- we don't need it for groupby
@@ -2144,7 +2049,7 @@ class Variable(
                 data = duck_array_ops.take(data, indices, axis=axis)
         else:
             axis = 0
-            dims = (dim,) + first_var_dims
+            dims = (dim,) + first_var.dims
             data = duck_array_ops.stack(arrays, axis=axis)
 
         attrs = merge_attrs(
@@ -2153,17 +2058,16 @@ class Variable(
         encoding = dict(first_var.encoding)
         if not shortcut:
             for var in variables:
-                if var.dims != first_var_dims:
+                if var.dims != first_var.dims:
                     raise ValueError(
-                        f"Variable has dimensions {tuple(var.dims)} but first Variable has dimensions {tuple(first_var_dims)}"
+                        f"Variable has dimensions {list(var.dims)} but first Variable has dimensions {list(first_var.dims)}"
                     )
 
-        return cls(dims, data, attrs, encoding, fastpath=True)
+        return cls(dims, data, attrs, encoding)
 
     def equals(self, other, equiv=duck_array_ops.array_equiv):
-        """Return True if two Variables have the same dimensions and values.
-
-        Otherwise return False.
+        """True if two Variables have the same dimensions and values;
+        otherwise False.
 
         Variables can still be equal (like pandas objects) if they have NaN
         values in the same locations.
@@ -2180,10 +2084,8 @@ class Variable(
             return False
 
     def broadcast_equals(self, other, equiv=duck_array_ops.array_equiv):
-        """Return True if two Variables have the same values after broadcasting.
-
-        The Variables are broadcast against each other before being compared.
-        If their values differ, return False.
+        """True if two Variables have the values after being broadcast against
+        each other; otherwise False.
 
         Variables can still be equal (like pandas objects) if they have NaN
         values in the same locations.
@@ -2204,9 +2106,8 @@ class Variable(
             return False
 
     def no_conflicts(self, other, equiv=duck_array_ops.array_notnull_equiv):
-        """Return True if the intersection of two Variable's non-null data is equal.
-
-        Otherwise return False.
+        """True if the intersection of two Variable's non-null data is
+        equal; otherwise false.
 
         Variables can thus still be equal if there are locations where either,
         or both, contain NaN values.
@@ -2215,12 +2116,13 @@ class Variable(
 
     def quantile(
         self,
-        q: np.typing.ArrayLike,
+        q: ArrayLike,
         dim: str | Sequence[Hashable] | None = None,
         method: QuantileMethods = "linear",
-        keep_attrs: bool | None = None,
-        skipna: bool | None = None,
-    ) -> Variable[Shape, Any, DimType_co]:
+        keep_attrs: bool = None,
+        skipna: bool = None,
+        interpolation: QuantileMethods = None,
+    ) -> Variable:
         """Compute the qth quantile of the data along the specified dimension.
 
         Returns the qth quantiles(s) of the array elements.
@@ -2237,15 +2139,15 @@ class Variable(
             desired quantile lies between two data points. The options sorted by their R
             type as summarized in the H&F paper [1]_ are:
 
-                1. "inverted_cdf"
-                2. "averaged_inverted_cdf"
-                3. "closest_observation"
-                4. "interpolated_inverted_cdf"
-                5. "hazen"
-                6. "weibull"
+                1. "inverted_cdf" (*)
+                2. "averaged_inverted_cdf" (*)
+                3. "closest_observation" (*)
+                4. "interpolated_inverted_cdf" (*)
+                5. "hazen" (*)
+                6. "weibull" (*)
                 7. "linear"  (default)
-                8. "median_unbiased"
-                9. "normal_unbiased"
+                8. "median_unbiased" (*)
+                9. "normal_unbiased" (*)
 
             The first three methods are discontiuous.  The following discontinuous
             variations of the default "linear" (7.) option are also available:
@@ -2258,6 +2160,8 @@ class Variable(
             See :py:func:`numpy.quantile` or [1]_ for details. The "method" argument
             was previously called "interpolation", renamed in accordance with numpy
             version 1.22.0.
+
+            (*) These methods require numpy version 1.22 or newer.
 
         keep_attrs : bool, optional
             If True, the variable's attributes (`attrs`) will be copied from
@@ -2289,15 +2193,27 @@ class Variable(
            "Sample quantiles in statistical packages,"
            The American Statistician, 50(4), pp. 361-365, 1996
         """
-        from xarray.computation.apply_ufunc import apply_ufunc
+
+        from .computation import apply_ufunc
+
+        if interpolation is not None:
+            warnings.warn(
+                "The `interpolation` argument to quantile was renamed to `method`.",
+                FutureWarning,
+            )
+
+            if method != "linear":
+                raise TypeError("Cannot pass interpolation and method keywords!")
+
+            method = interpolation
 
         if skipna or (skipna is None and self.dtype.kind in "cfO"):
-            _quantile_func = nputils.nanquantile
+            _quantile_func = np.nanquantile
         else:
-            _quantile_func = duck_array_ops.quantile
+            _quantile_func = np.quantile
 
         if keep_attrs is None:
-            keep_attrs = _get_keep_attrs(default=True)
+            keep_attrs = _get_keep_attrs(default=False)
 
         scalar = utils.is_scalar(q)
         q = np.atleast_1d(np.asarray(q, dtype=np.float64))
@@ -2308,20 +2224,20 @@ class Variable(
         if utils.is_scalar(dim):
             dim = [dim]
 
-        xp = duck_array_ops.get_array_namespace(self.data)
-
         def _wrapper(npa, **kwargs):
             # move quantile axis to end. required for apply_ufunc
-            with warnings.catch_warnings():
-                warnings.filterwarnings(
-                    "ignore", r"All-NaN (slice|axis) encountered", RuntimeWarning
+            return np.moveaxis(_quantile_func(npa, **kwargs), 0, -1)
+
+        axis = np.arange(-1, -1 * len(dim) - 1, -1)
+
+        if Version(np.__version__) >= Version("1.22.0"):
+            kwargs = {"q": q, "axis": axis, "method": method}
+        else:
+            if method not in ("linear", "lower", "higher", "midpoint", "nearest"):
+                raise ValueError(
+                    f"Interpolation method '{method}' requires numpy >= 1.22 or is not supported."
                 )
-                return xp.moveaxis(_quantile_func(npa, **kwargs), 0, -1)
-
-        # jax requires hashable
-        axis = tuple(range(-1, -1 * len(dim) - 1, -1))
-
-        kwargs = {"q": q, "axis": axis, "method": method}
+            kwargs = {"q": q, "axis": axis, "interpolation": method}
 
         result = apply_ufunc(
             _wrapper,
@@ -2331,7 +2247,7 @@ class Variable(
             output_core_dims=[["quantile"]],
             output_dtypes=[np.float64],
             dask_gufunc_kwargs=dict(output_sizes={"quantile": len(q)}),
-            dask="allowed" if module_available("dask", "2024.11.0") else "parallelized",
+            dask="parallelized",
             kwargs=kwargs,
         )
 
@@ -2369,39 +2285,38 @@ class Variable(
         --------
         Dataset.rank, DataArray.rank
         """
-        # This could / should arguably be implemented at the DataArray & Dataset level
-        if not module_available("bottleneck"):
-            raise ImportError("rank requires bottleneck to be installed.")
+        if not OPTIONS["use_bottleneck"]:
+            raise RuntimeError(
+                "rank requires bottleneck to be enabled."
+                " Call `xr.set_options(use_bottleneck=True)` to enable it."
+            )
 
         import bottleneck as bn
 
+        data = self.data
+
+        if is_duck_dask_array(data):
+            raise TypeError(
+                "rank does not work for arrays stored as dask "
+                "arrays. Load the data via .compute() or .load() "
+                "prior to calling this method."
+            )
+        elif not isinstance(data, np.ndarray):
+            raise TypeError(f"rank is not implemented for {type(data)} objects.")
+
+        axis = self.get_axis_num(dim)
         func = bn.nanrankdata if self.dtype.kind == "f" else bn.rankdata
-        ranked = xr.apply_ufunc(
-            func,
-            self,
-            input_core_dims=[[dim]],
-            output_core_dims=[[dim]],
-            dask="parallelized",
-            kwargs=dict(axis=-1),
-        ).transpose(*self.dims)
-
+        ranked = func(data, axis=axis)
         if pct:
-            count = self.notnull().sum(dim)
+            count = np.sum(~np.isnan(data), axis=axis, keepdims=True)
             ranked /= count
-        return ranked
+        return Variable(self.dims, ranked)
 
-    @_deprecate_positional_args("v2024.11.0")
     def rolling_window(
-        self,
-        dim,
-        window,
-        window_dim,
-        *,
-        center=False,
-        fill_value=dtypes.NA,
-        **kwargs,
+        self, dim, window, window_dim, center=False, fill_value=dtypes.NA
     ):
-        """Make a rolling_window along dim and add a new_dim to the last place.
+        """
+        Make a rolling_window along dim and add a new_dim to the last place.
 
         Parameters
         ----------
@@ -2419,27 +2334,19 @@ class Variable(
             of the axis.
         fill_value
             value to be filled.
-        **kwargs
-            Keyword arguments that should be passed to the underlying array type's
-            ``sliding_window_view`` function.
 
         Returns
         -------
-        Variable that is a view of the original array with an added dimension of
+        Variable that is a view of the original array with a added dimension of
         size w.
         The return dim: self.dims + (window_dim, )
         The return shape: self.shape + (window, )
-
-        See Also
-        --------
-        numpy.lib.stride_tricks.sliding_window_view
-        dask.array.lib.stride_tricks.sliding_window_view
 
         Examples
         --------
         >>> v = Variable(("a", "b"), np.arange(8).reshape((2, 4)))
         >>> v.rolling_window("b", 3, "window_dim")
-        <xarray.Variable (a: 2, b: 4, window_dim: 3)> Size: 192B
+        <xarray.Variable (a: 2, b: 4, window_dim: 3)>
         array([[[nan, nan,  0.],
                 [nan,  0.,  1.],
                 [ 0.,  1.,  2.],
@@ -2451,7 +2358,7 @@ class Variable(
                 [ 5.,  6.,  7.]]])
 
         >>> v.rolling_window("b", 3, "window_dim", center=True)
-        <xarray.Variable (a: 2, b: 4, window_dim: 3)> Size: 192B
+        <xarray.Variable (a: 2, b: 4, window_dim: 3)>
         array([[[nan,  0.,  1.],
                 [ 0.,  1.,  2.],
                 [ 1.,  2.,  3.],
@@ -2464,22 +2371,20 @@ class Variable(
         """
         if fill_value is dtypes.NA:  # np.nan is passed
             dtype, fill_value = dtypes.maybe_promote(self.dtype)
-            var = duck_array_ops.astype(self, dtype, copy=False)
+            var = self.astype(dtype, copy=False)
         else:
             dtype = self.dtype
             var = self
 
         if utils.is_scalar(dim):
             for name, arg in zip(
-                ["window", "window_dim", "center"],
-                [window, window_dim, center],
-                strict=True,
+                ["window", "window_dim", "center"], [window, window_dim, center]
             ):
                 if not utils.is_scalar(arg):
                     raise ValueError(
                         f"Expected {name}={arg!r} to be a scalar like 'dim'."
                     )
-            dim = (dim,)
+            dim = [dim]
 
         # dim is now a list
         nroll = len(dim)
@@ -2501,7 +2406,7 @@ class Variable(
             )
 
         pads = {}
-        for d, win, cent in zip(dim, window, center, strict=True):
+        for d, win, cent in zip(dim, window, center):
             if cent:
                 start = win // 2  # 10 -> 5,  9 -> 4
                 end = win - 1 - start
@@ -2510,19 +2415,21 @@ class Variable(
                 pads[d] = (win - 1, 0)
 
         padded = var.pad(pads, mode="constant", constant_values=fill_value)
-        axis = self.get_axis_num(dim)
+        axis = [self.get_axis_num(d) for d in dim]
         new_dims = self.dims + tuple(window_dim)
         return Variable(
             new_dims,
             duck_array_ops.sliding_window_view(
-                padded.data, window_shape=window, axis=axis, **kwargs
+                padded.data, window_shape=window, axis=axis
             ),
         )
 
     def coarsen(
         self, windows, func, boundary="exact", side="left", keep_attrs=None, **kwargs
     ):
-        """Apply reduction function."""
+        """
+        Apply reduction function.
+        """
         windows = {k: v for k, v in windows.items() if k in self.dims}
 
         if keep_attrs is None:
@@ -2546,12 +2453,14 @@ class Variable(
         return self._replace(data=func(reshaped, axis=axes, **kwargs), attrs=_attrs)
 
     def coarsen_reshape(self, windows, boundary, side):
-        """Construct a reshaped-array for coarsen."""
-        if not is_dict_like(boundary):
-            boundary = dict.fromkeys(windows.keys(), boundary)
+        """
+        Construct a reshaped-array for coarsen
+        """
+        if not utils.is_dict_like(boundary):
+            boundary = {d: boundary for d in windows.keys()}
 
-        if not is_dict_like(side):
-            side = dict.fromkeys(windows.keys(), side)
+        if not utils.is_dict_like(side):
+            side = {d: side for d in windows.keys()}
 
         # remove unrelated dimensions
         boundary = {k: v for k, v in boundary.items() if k in windows}
@@ -2564,7 +2473,6 @@ class Variable(
                 )
 
         variable = self
-        pad_widths = {}
         for d, window in windows.items():
             # trim or pad the object
             size = variable.shape[self._get_axis_num(d)]
@@ -2585,16 +2493,16 @@ class Variable(
                 pad = window * n - size
                 if pad < 0:
                     pad += window
-                elif pad == 0:
-                    continue
-                pad_widths[d] = (0, pad) if side[d] == "left" else (pad, 0)
+                if side[d] == "left":
+                    pad_width = {d: (0, pad)}
+                else:
+                    pad_width = {d: (pad, 0)}
+                variable = variable.pad(pad_width, mode="constant")
             else:
                 raise TypeError(
-                    f"{boundary[d]} is invalid for boundary. Valid option is 'exact', "
-                    "'trim' and 'pad'"
+                    "{} is invalid for boundary. Valid option is 'exact', "
+                    "'trim' and 'pad'".format(boundary[d])
                 )
-        if pad_widths:
-            variable = variable.pad(pad_widths, mode="constant")
 
         shape = []
         axes = []
@@ -2602,15 +2510,16 @@ class Variable(
         for i, d in enumerate(variable.dims):
             if d in windows:
                 size = variable.shape[i]
-                shape.extend((int(size / windows[d]), windows[d]))
+                shape.append(int(size / windows[d]))
+                shape.append(windows[d])
                 axis_count += 1
                 axes.append(i + axis_count)
             else:
                 shape.append(variable.shape[i])
 
-        return duck_array_ops.reshape(variable.data, shape), tuple(axes)
+        return variable.data.reshape(shape), tuple(axes)
 
-    def isnull(self, keep_attrs: bool | None = None):
+    def isnull(self, keep_attrs: bool = None):
         """Test each value in the array for whether it is a missing value.
 
         Returns
@@ -2626,16 +2535,16 @@ class Variable(
         --------
         >>> var = xr.Variable("x", [1, np.nan, 3])
         >>> var
-        <xarray.Variable (x: 3)> Size: 24B
+        <xarray.Variable (x: 3)>
         array([ 1., nan,  3.])
         >>> var.isnull()
-        <xarray.Variable (x: 3)> Size: 3B
+        <xarray.Variable (x: 3)>
         array([False,  True, False])
         """
-        from xarray.computation.apply_ufunc import apply_ufunc
+        from .computation import apply_ufunc
 
         if keep_attrs is None:
-            keep_attrs = _get_keep_attrs(default=True)
+            keep_attrs = _get_keep_attrs(default=False)
 
         return apply_ufunc(
             duck_array_ops.isnull,
@@ -2644,7 +2553,7 @@ class Variable(
             keep_attrs=keep_attrs,
         )
 
-    def notnull(self, keep_attrs: bool | None = None):
+    def notnull(self, keep_attrs: bool = None):
         """Test each value in the array for whether it is not a missing value.
 
         Returns
@@ -2660,16 +2569,16 @@ class Variable(
         --------
         >>> var = xr.Variable("x", [1, np.nan, 3])
         >>> var
-        <xarray.Variable (x: 3)> Size: 24B
+        <xarray.Variable (x: 3)>
         array([ 1., nan,  3.])
         >>> var.notnull()
-        <xarray.Variable (x: 3)> Size: 3B
+        <xarray.Variable (x: 3)>
         array([ True, False,  True])
         """
-        from xarray.computation.apply_ufunc import apply_ufunc
+        from .computation import apply_ufunc
 
         if keep_attrs is None:
-            keep_attrs = _get_keep_attrs(default=True)
+            keep_attrs = _get_keep_attrs(default=False)
 
         return apply_ufunc(
             duck_array_ops.notnull,
@@ -2678,32 +2587,31 @@ class Variable(
             keep_attrs=keep_attrs,
         )
 
-    @override
     @property
-    def imag(self) -> Variable[ShapeType_co, Any, DimType_co]:
-        """The imaginary part of the variable.
-
-        See Also
-        --------
-        numpy.ndarray.imag
+    def real(self):
         """
-        return self._new(data=self.data.imag)
-
-    @override
-    @property
-    def real(self) -> Variable[ShapeType_co, Any, DimType_co]:
-        """The real part of the variable.
+        The real part of the variable.
 
         See Also
         --------
         numpy.ndarray.real
         """
-        return self._new(data=self.data.real)
+        return self._replace(data=self.data.real)
 
-    def __array_wrap__(self, obj, context=None, return_scalar=False):
+    @property
+    def imag(self):
+        """
+        The imaginary part of the variable.
+
+        See Also
+        --------
+        numpy.ndarray.imag
+        """
+        return self._replace(data=self.data.imag)
+
+    def __array_wrap__(self, obj, context=None):
         return Variable(self.dims, obj)
 
-    @override
     def _unary_op(self, f, *args, **kwargs):
         keep_attrs = kwargs.pop("keep_attrs", None)
         if keep_attrs is None:
@@ -2714,30 +2622,15 @@ class Variable(
                 result.attrs = self.attrs
             return result
 
-    @override
-    def _binary_op(
-        self, other: Any, f: Callable, reflexive: bool = False
-    ) -> Variable[Shape, Any, DimType_co]:
-        if isinstance(other, xr.DataTree | xr.DataArray | xr.Dataset):
+    def _binary_op(self, other, f, reflexive=False):
+        if isinstance(other, (xr.DataArray, xr.Dataset)):
             return NotImplemented
-        if isinstance(other, np.ma.MaskedArray):
-            # replace masked values by NaN, like the Variable constructor (GH1792)
-            other = as_compatible_data(other)
         if reflexive and issubclass(type(self), type(other)):
             other_data, self_data, dims = _broadcast_compat_data(other, self)
         else:
             self_data, other_data, dims = _broadcast_compat_data(self, other)
-        keep_attrs = _get_keep_attrs(default=True)
-        if keep_attrs:
-            # Combine attributes from both operands, dropping conflicts
-            from xarray.structure.merge import merge_attrs
-
-            # Access attrs property to normalize None to {} due to property side effect
-            self_attrs = self.attrs
-            other_attrs = getattr(other, "attrs", {})
-            attrs = merge_attrs([self_attrs, other_attrs], "drop_conflicts")
-        else:
-            attrs = None
+        keep_attrs = _get_keep_attrs(default=False)
+        attrs = self._attrs if keep_attrs else None
         with np.errstate(all="ignore"):
             new_data = (
                 f(self_data, other_data) if not reflexive else f(other_data, self_data)
@@ -2745,7 +2638,6 @@ class Variable(
         result = Variable(dims, new_data, attrs=attrs)
         return result
 
-    @override
     def _inplace_binary_op(self, other, f):
         if isinstance(other, xr.Dataset):
             raise TypeError("cannot add a Dataset to a Variable in-place")
@@ -2757,9 +2649,8 @@ class Variable(
         return self
 
     def _to_numeric(self, offset=None, datetime_unit=None, dtype=float):
-        """Convert datetime array to numeric dtype (private method).
-
-        See duck_array_ops.datetime_to_numeric.
+        """A (private) method to convert datetime array to numeric dtype
+        See duck_array_ops.datetime_to_numeric
         """
         numeric_array = duck_array_ops.datetime_to_numeric(
             self.data, offset, datetime_unit, dtype
@@ -2769,23 +2660,22 @@ class Variable(
     def _unravel_argminmax(
         self,
         argminmax: str,
-        dim: DimsLike[DimType_co],
+        dim: Dims | ellipsis,
         axis: int | None,
         keep_attrs: bool | None,
         skipna: bool | None,
     ) -> Variable | dict[Hashable, Variable]:
-        """Apply argmin or argmax over one or more dimensions.
-
-        Returns the result as a dict of DataArray that can be passed directly to
-        isel.
+        """Apply argmin or argmax over one or more dimensions, returning the result as a
+        dict of DataArray that can be passed directly to isel.
         """
         if dim is None and axis is None:
-            emit_user_level_warning(
+            warnings.warn(
                 "Behaviour of argmin/argmax with neither dim nor axis argument will "
                 "change to return a dict of indices of each dimension. To get a "
                 "single, flat index, please use np.argmin(da.data) or "
                 "np.argmax(da.data) instead of da.argmin() or da.argmax().",
-                FutureWarning,
+                DeprecationWarning,
+                stacklevel=3,
             )
 
         argminmax_func = getattr(duck_array_ops, argminmax)
@@ -2826,11 +2716,11 @@ class Variable(
 
         result = {
             d: Variable(dims=result_dims, data=i)
-            for d, i in zip(dim, result_unravelled_indices, strict=True)
+            for d, i in zip(dim, result_unravelled_indices)
         }
 
         if keep_attrs is None:
-            keep_attrs = _get_keep_attrs(default=True)
+            keep_attrs = _get_keep_attrs(default=False)
         if keep_attrs:
             for v in result.values():
                 v.attrs = self.attrs
@@ -2839,13 +2729,12 @@ class Variable(
 
     def argmin(
         self,
-        dim: DimsLike[DimType_co] = None,
-        axis: int | None = None,
-        keep_attrs: bool | None = None,
-        skipna: bool | None = None,
+        dim: Dims | ellipsis = None,
+        axis: int = None,
+        keep_attrs: bool = None,
+        skipna: bool = None,
     ) -> Variable | dict[Hashable, Variable]:
         """Index or indices of the minimum of the Variable over one or more dimensions.
-
         If a sequence is passed to 'dim', then result returned as dict of Variables,
         which can be passed directly to isel(). If a single str is passed to 'dim' then
         returns a Variable with dtype int.
@@ -2885,13 +2774,12 @@ class Variable(
 
     def argmax(
         self,
-        dim: DimsLike[DimType_co] = None,
-        axis: int | None = None,
-        keep_attrs: bool | None = None,
-        skipna: bool | None = None,
+        dim: Dims | ellipsis = None,
+        axis: int = None,
+        keep_attrs: bool = None,
+        skipna: bool = None,
     ) -> Variable | dict[Hashable, Variable]:
         """Index or indices of the maximum of the Variable over one or more dimensions.
-
         If a sequence is passed to 'dim', then result returned as dict of Variables,
         which can be passed directly to isel(). If a single str is passed to 'dim' then
         returns a Variable with dtype int.
@@ -2929,97 +2817,8 @@ class Variable(
         """
         return self._unravel_argminmax("argmax", dim, axis, keep_attrs, skipna)
 
-    @override
-    def _as_sparse(self, sparse_format=_default, fill_value=_default) -> Self:
-        """Use sparse-array as backend."""
-        out = super()._as_sparse(sparse_format, fill_value)
-        return cast("Self", out)
 
-    @override
-    def _to_dense(self) -> Self:
-        """Change backend from sparse to np.array."""
-        out = super()._to_dense()
-        return cast("Self", out)
-
-    @override
-    def chunk(  # type: ignore[override]
-        self,
-        chunks: T_Chunks = {},  # noqa: B006  # even though it's technically unsafe, it is being used intentionally here (#4667)
-        name: str | None = None,
-        lock: bool | None = None,
-        inline_array: bool | None = None,
-        chunked_array_type: str | ChunkManagerEntrypoint[Any] | None = None,
-        from_array_kwargs: Any = None,
-        **chunks_kwargs: Any,
-    ) -> Self:
-        """Coerce this array's data into a dask array with the given chunks.
-
-        If this variable is a non-dask array, it will be converted to dask
-        array. If it's a dask array, it will be rechunked to the given chunk
-        sizes.
-
-        If neither chunks is not provided for one or more dimensions, chunk
-        sizes along that dimension will not be updated; non-dask arrays will be
-        converted into dask arrays with a single block.
-
-        Parameters
-        ----------
-        chunks : int, tuple or dict, optional
-            Chunk sizes along each dimension, e.g., ``5``, ``(5, 5)`` or
-            ``{'x': 5, 'y': 5}``.
-        name : str, optional
-            Used to generate the name for this array in the internal dask
-            graph. Does not need not be unique.
-        lock : bool, default: False
-            Passed on to :py:func:`dask.array.from_array`, if the array is not
-            already as dask array.
-        inline_array : bool, default: False
-            Passed on to :py:func:`dask.array.from_array`, if the array is not
-            already as dask array.
-        chunked_array_type: str, optional
-            Which chunked array type to coerce this datasets' arrays to.
-            Defaults to 'dask' if installed, else whatever is registered via the `ChunkManagerEntrypoint` system.
-            Experimental API that should not be relied upon.
-        from_array_kwargs: dict, optional
-            Additional keyword arguments passed on to the `ChunkManagerEntrypoint.from_array` method used to create
-            chunked arrays, via whichever chunk manager is specified through the `chunked_array_type` kwarg.
-            For example, with dask as the default chunked array type, this method would pass additional kwargs
-            to :py:func:`dask.array.from_array`. Experimental API that should not be relied upon.
-        **chunks_kwargs : {dim: chunks, ...}, optional
-            The keyword arguments form of ``chunks``.
-            One of chunks or chunks_kwargs must be provided.
-
-        Returns
-        -------
-        chunked : xarray.Variable
-
-        See Also
-        --------
-        Variable.chunks
-        Variable.chunksizes
-        xarray.unify_chunks
-        dask.array.from_array
-        """
-        if from_array_kwargs is None:
-            from_array_kwargs = {}
-
-        # TODO deprecate passing these dask-specific arguments explicitly. In future just pass everything via from_array_kwargs
-        _from_array_kwargs = consolidate_dask_from_array_kwargs(
-            from_array_kwargs,
-            name=name,
-            lock=lock,
-            inline_array=inline_array,
-        )
-
-        return super().chunk(
-            chunks=chunks,
-            chunked_array_type=chunked_array_type,
-            from_array_kwargs=_from_array_kwargs,
-            **chunks_kwargs,
-        )
-
-
-class IndexVariable(Variable[ShapeType_co, DType_co, DimType_co]):
+class IndexVariable(Variable):
     """Wrapper for accommodating a pandas.Index in an xarray.Variable.
 
     IndexVariable preserve loaded values in the form of a pandas.Index instead
@@ -3032,109 +2831,7 @@ class IndexVariable(Variable[ShapeType_co, DType_co, DimType_co]):
 
     __slots__ = ()
 
-    # TODO: PandasIndexingAdapter doesn't match the array api:
-    _data: PandasIndexingAdapter  # type: ignore[assignment]
-
-    # see Variable.__init__
-    @overload
-    def __init__(
-        self: IndexVariable[Shape, DType_co, DimType_co],
-        dims: Iterable[DimType_co],
-        data: duckarray[Any, DType_co],
-        attrs: AttrsLike = None,
-        encoding: Mapping[Any, Any] | None = None,
-        fastpath: bool = False,
-    ) -> None: ...
-
-    # the data of another Variable is used as is
-    @overload
-    def __init__(
-        self: IndexVariable[Shape, DType_co, DimType_co],
-        dims: Iterable[DimType_co],
-        data: Variable[Any, DType_co, Any],
-        attrs: AttrsLike = None,
-        encoding: Mapping[Any, Any] | None = None,
-        fastpath: bool = False,
-    ) -> None: ...
-
-    @overload
-    def __init__(
-        self: IndexVariable[Shape, np.dtype[np.float64], DimType_co],
-        dims: Iterable[DimType_co],
-        data: list[Never],
-        attrs: AttrsLike = None,
-        encoding: Mapping[Any, Any] | None = None,
-        fastpath: bool = False,
-    ) -> None: ...
-
-    @overload
-    def __init__(
-        self: IndexVariable[Shape, np.dtype[np.bool_], DimType_co],
-        dims: Iterable[DimType_co],
-        data: bool | NestedList[bool],
-        attrs: AttrsLike = None,
-        encoding: Mapping[Any, Any] | None = None,
-        fastpath: bool = False,
-    ) -> None: ...
-
-    @overload
-    def __init__(
-        self: IndexVariable[Shape, np.dtype[np.int_], DimType_co],
-        dims: Iterable[DimType_co],
-        data: int | NestedList[int],
-        attrs: AttrsLike = None,
-        encoding: Mapping[Any, Any] | None = None,
-        fastpath: bool = False,
-    ) -> None: ...
-
-    @overload
-    def __init__(
-        self: IndexVariable[Shape, np.dtype[np.float64], DimType_co],
-        dims: Iterable[DimType_co],
-        data: float | NestedList[float],
-        attrs: AttrsLike = None,
-        encoding: Mapping[Any, Any] | None = None,
-        fastpath: bool = False,
-    ) -> None: ...
-
-    @overload
-    def __init__(
-        self: IndexVariable[Shape, np.dtype[np.complex128], DimType_co],
-        dims: Iterable[DimType_co],
-        data: complex | NestedList[complex],
-        attrs: AttrsLike = None,
-        encoding: Mapping[Any, Any] | None = None,
-        fastpath: bool = False,
-    ) -> None: ...
-
-    @overload
-    def __init__(
-        self: IndexVariable[Shape, np.dtype[np.str_], DimType_co],
-        dims: Iterable[DimType_co],
-        data: str | NestedList[str],
-        attrs: AttrsLike = None,
-        encoding: Mapping[Any, Any] | None = None,
-        fastpath: bool = False,
-    ) -> None: ...
-
-    @overload
-    def __init__(
-        self: IndexVariable[Shape, Any, DimType_co],
-        dims: Iterable[DimType_co],
-        data: Any,
-        attrs: AttrsLike = None,
-        encoding: Mapping[Any, Any] | None = None,
-        fastpath: bool = False,
-    ) -> None: ...
-
-    def __init__(
-        self,
-        dims: Iterable[DimType_co],
-        data: T_DuckArray | np.typing.ArrayLike,
-        attrs: AttrsLike = None,
-        encoding: Mapping[Any, Any] | None = None,
-        fastpath: bool = False,
-    ) -> None:
+    def __init__(self, dims, data, attrs=None, encoding=None, fastpath=False):
         super().__init__(dims, data, attrs, encoding, fastpath)
         if self.ndim != 1:
             raise ValueError(f"{type(self).__name__} objects must be 1-dimensional")
@@ -3143,28 +2840,18 @@ class IndexVariable(Variable[ShapeType_co, DType_co, DimType_co]):
         if not isinstance(self._data, PandasIndexingAdapter):
             self._data = PandasIndexingAdapter(self._data)
 
-    @override
-    def __dask_tokenize__(self) -> object:
+    def __dask_tokenize__(self):
         from dask.base import normalize_token
 
         # Don't waste time converting pd.Index to np.ndarray
-        return normalize_token(
-            (type(self), self._dims, self._data.array, self._attrs or None)
-        )
+        return normalize_token((type(self), self._dims, self._data.array, self._attrs))
 
-    @override
     def load(self):
-        # data is already loaded into memory for IndexVariable
-        return self
-
-    @override
-    async def load_async(self):
         # data is already loaded into memory for IndexVariable
         return self
 
     # https://github.com/python/mypy/issues/1465
     @Variable.data.setter  # type: ignore[attr-defined]
-    @override
     def data(self, data):
         raise ValueError(
             f"Cannot assign to the .data attribute of dimension coordinate a.k.a IndexVariable {self.name!r}. "
@@ -3172,37 +2859,24 @@ class IndexVariable(Variable[ShapeType_co, DType_co, DimType_co]):
         )
 
     @Variable.values.setter  # type: ignore[attr-defined]
-    @override
     def values(self, values):
         raise ValueError(
             f"Cannot assign to the .values attribute of dimension coordinate a.k.a IndexVariable {self.name!r}. "
             f"Please use DataArray.assign_coords, Dataset.assign_coords or Dataset.assign as appropriate."
         )
 
-    @override
-    def chunk(
-        self,
-        chunks={},  # noqa: B006  # even though it's unsafe, it is being used intentionally here (#4667)
-        name=None,
-        lock=False,
-        inline_array=False,
-        chunked_array_type=None,
-        from_array_kwargs=None,
-    ):
+    def chunk(self, chunks={}, name=None, lock=False, inline_array=False):
         # Dummy - do not chunk. This method is invoked e.g. by Dataset.chunk()
         return self.copy(deep=False)
 
-    @override
     def _as_sparse(self, sparse_format=_default, fill_value=_default):
         # Dummy
         return self.copy(deep=False)
 
-    @override
     def _to_dense(self):
         # Dummy
         return self.copy(deep=False)
 
-    @override
     def _finalize_indexing_result(self, dims, data):
         if getattr(data, "ndim", 0) != 1:
             # returns Variable rather than IndexVariable if multi-dimensional
@@ -3210,12 +2884,10 @@ class IndexVariable(Variable[ShapeType_co, DType_co, DimType_co]):
         else:
             return self._replace(dims=dims, data=data)
 
-    @override
     def __setitem__(self, key, value):
         raise TypeError(f"{type(self).__name__} values cannot be modified")
 
     @classmethod
-    @override
     def concat(
         cls,
         variables,
@@ -3229,9 +2901,9 @@ class IndexVariable(Variable[ShapeType_co, DType_co, DimType_co]):
         This exists because we want to avoid converting Index objects to NumPy
         arrays, if possible.
         """
-        from xarray.structure.merge import merge_attrs
+        from .merge import merge_attrs
 
-        if isinstance(dim, xr.DataArray | Variable):
+        if not isinstance(dim, str):
             (dim,) = dim.dims
 
         variables = list(variables)
@@ -3267,11 +2939,8 @@ class IndexVariable(Variable[ShapeType_co, DType_co, DimType_co]):
 
         return cls(first_var.dims, data, attrs)
 
-    @override
-    def copy(
-        self, deep: bool = True, data: T_DuckArray | np.typing.ArrayLike | None = None
-    ):
-        """Return a copy of this object.
+    def copy(self, deep: bool = True, data: ArrayLike | None = None):
+        """Returns a copy of this object.
 
         `deep` is ignored since data is stored in the form of
         pandas.Index, which is already immutable. Dimensions, attributes
@@ -3295,16 +2964,14 @@ class IndexVariable(Variable[ShapeType_co, DType_co, DimType_co]):
             data copied from original.
         """
         if data is None:
-            ndata = self._data
-
-            if deep:
-                ndata = copy.deepcopy(ndata, None)
-
+            ndata = self._data.copy(deep=deep)
         else:
             ndata = as_compatible_data(data)
             if self.shape != ndata.shape:
                 raise ValueError(
-                    f"Data shape {ndata.shape} must match shape of object {self.shape}"
+                    "Data shape {} must match shape of object {}".format(
+                        ndata.shape, self.shape
+                    )
                 )
 
         attrs = copy.deepcopy(self._attrs) if deep else copy.copy(self._attrs)
@@ -3312,7 +2979,6 @@ class IndexVariable(Variable[ShapeType_co, DType_co, DimType_co]):
 
         return self._replace(data=ndata, attrs=attrs, encoding=encoding)
 
-    @override
     def equals(self, other, equiv=None):
         # if equiv is specified, super up
         if equiv is not None:
@@ -3328,12 +2994,12 @@ class IndexVariable(Variable[ShapeType_co, DType_co, DimType_co]):
     def _data_equals(self, other):
         return self._to_index().equals(other._to_index())
 
-    @override
-    def to_index_variable(self) -> IndexVariable[ShapeType_co, DType_co, DimType_co]:
-        """Return this variable as an xarray.IndexVariable."""
-        return self.copy(deep=False)
+    def to_index_variable(self) -> IndexVariable:
+        """Return this variable as an xarray.IndexVariable"""
+        return self.copy()
 
-    @override
+    to_coord = utils.alias(to_index_variable, "to_coord")
+
     def _to_index(self) -> pd.Index:
         # n.b. creating a new pandas.Index from an old pandas.Index is
         # basically free as pandas.Index objects are immutable.
@@ -3350,13 +3016,11 @@ class IndexVariable(Variable[ShapeType_co, DType_co, DimType_co]):
             ]
             index = index.set_names(valid_level_names)
         else:
-            # a list, because pandas would interpret a tuple name as several names
-            index = index.set_names([self.name])
+            index = index.set_names(self.name)
         return index
 
-    @override
     def to_index(self) -> pd.Index:
-        """Convert this variable to a pandas.Index."""
+        """Convert this variable to a pandas.Index"""
         index = self._to_index()
         level = getattr(self._data, "level", None)
         if level is not None:
@@ -3366,11 +3030,13 @@ class IndexVariable(Variable[ShapeType_co, DType_co, DimType_co]):
             return index
 
     @property
-    def level_names(self) -> list[Hashable | None] | None:
-        """MultiIndex level names, or None if this IndexVariable has no MultiIndex."""
+    def level_names(self) -> list[str] | None:
+        """Return MultiIndex level names or None if this IndexVariable has no
+        MultiIndex.
+        """
         index = self.to_index()
         if isinstance(index, pd.MultiIndex):
-            return list(index.names)
+            return index.names
         else:
             return None
 
@@ -3382,18 +3048,21 @@ class IndexVariable(Variable[ShapeType_co, DType_co, DimType_co]):
         return type(self)(self.dims, index.get_level_values(level))
 
     @property
-    def name(self) -> DimType_co:
+    def name(self) -> Hashable:
         return self.dims[0]
 
     @name.setter
     def name(self, value) -> NoReturn:
         raise AttributeError("cannot modify name of IndexVariable in-place")
 
-    @override
     def _inplace_binary_op(self, other, f):
         raise TypeError(
             "Values of an IndexVariable are immutable and can not be modified inplace"
         )
+
+
+# for backwards compatibility
+Coordinate = utils.alias(IndexVariable, "Coordinate")
 
 
 def _unified_dims(variables):
@@ -3401,9 +3070,12 @@ def _unified_dims(variables):
     all_dims = {}
     for var in variables:
         var_dims = var.dims
-        _raise_if_any_duplicate_dimensions(var_dims, err_context="Broadcasting")
-
-        for d, s in zip(var_dims, var.shape, strict=True):
+        if len(set(var_dims)) < len(var_dims):
+            raise ValueError(
+                "broadcasting cannot handle duplicate "
+                f"dimensions: {list(var_dims)!r}"
+            )
+        for d, s in zip(var_dims, var.shape):
             if d not in all_dims:
                 all_dims[d] = s
             elif all_dims[d] != s:
@@ -3424,24 +3096,9 @@ def _broadcast_compat_variables(*variables):
     return tuple(var.set_dims(dims) if var.dims != dims else var for var in variables)
 
 
-def _as_shared_dtype(variables: Sequence[Variable]) -> tuple[Variable, ...]:
-    """Cast variables to a shared dtype, preserving their attrs and encoding."""
-    # Casting after broadcasting can materialize the full expanded array before
-    # it is split into chunks for concatenation or stacking.
-    arrays = [var._data for var in variables]
-    arrays = duck_array_ops.as_shared_dtype(
-        arrays, xp=duck_array_ops.get_array_namespace(*arrays)
-    )
-    return tuple(
-        var._replace(data=data) for var, data in zip(variables, arrays, strict=True)
-    )
-
-
 def broadcast_variables(*variables: Variable) -> tuple[Variable, ...]:
-    """Broadcast any number of variables against each other.
-
-    Given any number of variables, return variables with matching dimensions and
-    broadcast data.
+    """Given any number of variables, return variables with matching dimensions
+    and broadcast data.
 
     The data on the returned variables will be a view of the data on the
     corresponding original arrays, but dimensions will be reordered and
@@ -3457,16 +3114,6 @@ def broadcast_variables(*variables: Variable) -> tuple[Variable, ...]:
 
 
 def _broadcast_compat_data(self, other):
-    if not OPTIONS["arithmetic_broadcast"] and (
-        (isinstance(other, Variable) and self.dims != other.dims)
-        or (is_duck_array(other) and self.ndim != other.ndim)
-    ):
-        raise ValueError(
-            "Broadcasting is necessary but automatic broadcasting is disabled via "
-            "global option `'arithmetic_broadcast'`. "
-            "Use `xr.set_options(arithmetic_broadcast=True)` to enable automatic broadcasting."
-        )
-
     if all(hasattr(other, attr) for attr in ["dims", "data", "shape", "encoding"]):
         # `other` satisfies the necessary Variable API for broadcast_variables
         new_self, new_other = _broadcast_compat_variables(self, other)
@@ -3546,7 +3193,7 @@ def calculate_dimensions(variables: Mapping[Any, Variable]) -> dict[Hashable, in
     last_used = {}
     scalar_vars = {k for k, v in variables.items() if not v.dims}
     for k, var in variables.items():
-        for dim, size in zip(var.dims, var.shape, strict=True):
+        for dim, size in zip(var.dims, var.shape):
             if dim in scalar_vars:
                 raise ValueError(
                     f"dimension {dim!r} already exists as a scalar variable"

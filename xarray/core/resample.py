@@ -1,29 +1,24 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Hashable, Iterable, Sequence
-from typing import TYPE_CHECKING, Any, Literal, override
+import warnings
+from typing import TYPE_CHECKING, Any, Callable, Hashable, Iterable, Sequence
 
-from xarray.core._aggregations import (
-    DataArrayResampleAggregations,
-    DatasetResampleAggregations,
-)
-from xarray.core.groupby import DataArrayGroupByBase, DatasetGroupByBase, GroupBy
-from xarray.core.types import Dims, InterpOptions, T_Xarray
-from xarray.core.utils import emit_user_level_warning
+import numpy as np
+
+from ._aggregations import DataArrayResampleAggregations, DatasetResampleAggregations
+from .groupby import DataArrayGroupByBase, DatasetGroupByBase, GroupBy
+from .types import Dims, InterpOptions, T_Xarray
 
 if TYPE_CHECKING:
-    from xarray.core.dataarray import DataArray
-    from xarray.core.dataset import Dataset
-    from xarray.core.types import T_Chunks
+    from .dataarray import DataArray
+    from .dataset import Dataset
 
-from xarray.groupers import RESAMPLE_DIM
+RESAMPLE_DIM = "__resample_dim__"
 
 
 class Resample(GroupBy[T_Xarray]):
-    """A `GroupBy` object with additional logic for re-sampling operations.
-
-    It extends the `GroupBy` object with additional logic for handling
-    specialized re-sampling operations.
+    """An object that extends the `GroupBy` object with additional logic
+    for handling specialized re-sampling operations.
 
     You should create a `Resample` object by using the `DataArray.resample` or
     `Dataset.resample` methods. The dimension along re-sampling
@@ -42,6 +37,7 @@ class Resample(GroupBy[T_Xarray]):
         resample_dim: Hashable | None = None,
         **kwargs,
     ) -> None:
+
         if dim == resample_dim:
             raise ValueError(
                 f"Proxy resampling dimension ('{resample_dim}') "
@@ -51,79 +47,35 @@ class Resample(GroupBy[T_Xarray]):
 
         super().__init__(*args, **kwargs)
 
-    @override
     def _flox_reduce(
         self,
-        dim: Dims,
+        dim: Dims | ellipsis,
         keep_attrs: bool | None = None,
         **kwargs,
     ) -> T_Xarray:
-        result: T_Xarray = (
-            super()
-            ._flox_reduce(dim=dim, keep_attrs=keep_attrs, **kwargs)
-            .rename({RESAMPLE_DIM: self._group_dim})  # type: ignore[assignment]
+
+        from .dataarray import DataArray
+
+        kwargs.setdefault("method", "cohorts")
+
+        # now create a label DataArray since resample doesn't do that somehow
+        repeats = []
+        for slicer in self._group_indices:
+            assert isinstance(slicer, slice)
+            stop = (
+                slicer.stop
+                if slicer.stop is not None
+                else self._obj.sizes[self._group_dim]
+            )
+            repeats.append(stop - slicer.start)
+        labels = np.repeat(self._unique_coord.data, repeats)
+        group = DataArray(labels, dims=(self._group_dim,), name=self._unique_coord.name)
+
+        result = super()._flox_reduce(
+            dim=dim, group=group, keep_attrs=keep_attrs, **kwargs
         )
-        return result
-
-    @override
-    def shuffle_to_chunks(self, chunks: T_Chunks | None = None):
-        """Sort or "shuffle" the underlying object.
-
-        "Shuffle" means the object is sorted so that all group members occur sequentially,
-        in the same chunk. Multiple groups may occur in the same chunk.
-        This method is particularly useful for chunked arrays (e.g. dask, cubed).
-        particularly when you need to map a function that requires all members of a group
-        to be present in a single chunk. For chunked array types, the order of appearance
-        is not guaranteed, but will depend on the input chunking.
-
-        Parameters
-        ----------
-        chunks : int, tuple of int, "auto" or mapping of hashable to int or tuple of int, optional
-            How to adjust chunks along dimensions not present in the array being grouped by.
-
-        Returns
-        -------
-        DataArrayGroupBy or DatasetGroupBy
-
-        See Also
-        --------
-        dask.dataframe.DataFrame.shuffle
-        dask.array.shuffle
-
-        Examples
-        --------
-        >>> import dask.array
-        >>> da = xr.DataArray(
-        ...     dims="time",
-        ...     data=dask.array.arange(10, chunks=1),
-        ...     coords={"time": xr.date_range("2001-01-01", freq="12h", periods=10)},
-        ...     name="a",
-        ... )
-        >>> shuffled = da.resample(time="2D").shuffle_to_chunks()
-        >>> shuffled
-        <xarray.DataArray 'a' (time: 10)> Size: 80B
-        dask.array<shuffle, shape=(10,), dtype=int64, chunksize=(4,), chunktype=numpy.ndarray>
-        Coordinates:
-          * time     (time) datetime64[ns] 80B 2001-01-01 ... 2001-01-05T12:00:00
-        """
-        (_grouper,) = self.groupers
-        obj, _ = self._shuffle_obj(chunks)
-        return obj.drop_vars(RESAMPLE_DIM)
-
-    @override
-    def _first_or_last(
-        self, op: Literal["first", "last"], skipna: bool | None, keep_attrs: bool | None
-    ) -> T_Xarray:
-        from xarray.core.dataset import Dataset
-
-        result = super()._first_or_last(op=op, skipna=skipna, keep_attrs=keep_attrs)
-        if isinstance(result, Dataset):
-            # Can't do this in the base class because group_dim is RESAMPLE_DIM
-            # which is not present in the original object
-            for var in result.data_vars:
-                result._variables[var] = result._variables[var].transpose(
-                    *self._obj._variables[var].dims
-                )
+        result = self._maybe_restore_empty_groups(result)
+        result = result.rename({RESAMPLE_DIM: self._group_dim})
         return result
 
     def _drop_coords(self) -> T_Xarray:
@@ -131,15 +83,15 @@ class Resample(GroupBy[T_Xarray]):
         obj = self._obj
         for k, v in obj.coords.items():
             if k != self._dim and self._dim in v.dims:
-                obj = obj.drop_vars([k])
+                obj = obj.drop_vars(k)
         return obj
 
-    def pad(self, tolerance: float | Iterable[float] | str | None = None) -> T_Xarray:
+    def pad(self, tolerance: float | Iterable[float] | None = None) -> T_Xarray:
         """Forward fill new values at up-sampled frequency.
 
         Parameters
         ----------
-        tolerance : float | Iterable[float] | str | None, default: None
+        tolerance : float | Iterable[float] | None, default: None
             Maximum distance between original and new labels to limit
             the up-sampling method.
             Up-sampled data with indices that satisfy the equation
@@ -152,21 +104,18 @@ class Resample(GroupBy[T_Xarray]):
         padded : DataArray or Dataset
         """
         obj = self._drop_coords()
-        (grouper,) = self.groupers
         return obj.reindex(
-            {self._dim: grouper.full_index}, method="pad", tolerance=tolerance
+            {self._dim: self._full_index}, method="pad", tolerance=tolerance
         )
 
     ffill = pad
 
-    def backfill(
-        self, tolerance: float | Iterable[float] | str | None = None
-    ) -> T_Xarray:
+    def backfill(self, tolerance: float | Iterable[float] | None = None) -> T_Xarray:
         """Backward fill new values at up-sampled frequency.
 
         Parameters
         ----------
-        tolerance : float | Iterable[float] | str | None, default: None
+        tolerance : float | Iterable[float] | None, default: None
             Maximum distance between original and new labels to limit
             the up-sampling method.
             Up-sampled data with indices that satisfy the equation
@@ -179,23 +128,19 @@ class Resample(GroupBy[T_Xarray]):
         backfilled : DataArray or Dataset
         """
         obj = self._drop_coords()
-        (grouper,) = self.groupers
         return obj.reindex(
-            {self._dim: grouper.full_index}, method="backfill", tolerance=tolerance
+            {self._dim: self._full_index}, method="backfill", tolerance=tolerance
         )
 
     bfill = backfill
 
-    def nearest(
-        self, tolerance: float | Iterable[float] | str | None = None
-    ) -> T_Xarray:
-        """Take new values from nearest original coordinate to up-sampled coordinates.
-
-        The up-sampled coordinates are at the new frequency.
+    def nearest(self, tolerance: float | Iterable[float] | None = None) -> T_Xarray:
+        """Take new values from nearest original coordinate to up-sampled
+        frequency coordinates.
 
         Parameters
         ----------
-        tolerance : float | Iterable[float] | str | None, default: None
+        tolerance : float | Iterable[float] | None, default: None
             Maximum distance between original and new labels to limit
             the up-sampling method.
             Up-sampled data with indices that satisfy the equation
@@ -208,12 +153,11 @@ class Resample(GroupBy[T_Xarray]):
         upsampled : DataArray or Dataset
         """
         obj = self._drop_coords()
-        (grouper,) = self.groupers
         return obj.reindex(
-            {self._dim: grouper.full_index}, method="nearest", tolerance=tolerance
+            {self._dim: self._full_index}, method="nearest", tolerance=tolerance
         )
 
-    def interpolate(self, kind: InterpOptions = "linear", **kwargs) -> T_Xarray:
+    def interpolate(self, kind: InterpOptions = "linear") -> T_Xarray:
         """Interpolate up-sampled data using the original data as knots.
 
         Parameters
@@ -241,75 +185,25 @@ class Resample(GroupBy[T_Xarray]):
         scipy.interpolate.interp1d
 
         """
-        return self._interpolate(kind=kind, **kwargs)
+        return self._interpolate(kind=kind)
 
-    def _interpolate(self, kind="linear", **kwargs) -> T_Xarray:
+    def _interpolate(self, kind="linear") -> T_Xarray:
         """Apply scipy.interpolate.interp1d along resampling dimension."""
         obj = self._drop_coords()
-        (grouper,) = self.groupers
-        kwargs.setdefault("bounds_error", False)
         return obj.interp(
-            coords={self._dim: grouper.full_index},
+            coords={self._dim: self._full_index},
             assume_sorted=True,
             method=kind,
-            kwargs=kwargs,
+            kwargs={"bounds_error": False},
         )
 
 
-class DataArrayResample(
-    Resample["DataArray"], DataArrayGroupByBase, DataArrayResampleAggregations
-):
-    """DataArrayGroupBy object specialized to time resampling operations.
-
-    The resampling is done over a specified dimension.
+# https://github.com/python/mypy/issues/9031
+class DataArrayResample(Resample["DataArray"], DataArrayGroupByBase, DataArrayResampleAggregations):  # type: ignore[misc]
+    """DataArrayGroupBy object specialized to time resampling operations over a
+    specified dimension
     """
 
-    @override
-    def reduce(
-        self,
-        func: Callable[..., Any],
-        dim: Dims = None,
-        *,
-        axis: int | Sequence[int] | None = None,
-        keep_attrs: bool | None = None,
-        shortcut: bool = True,
-        **kwargs: Any,
-    ) -> DataArray:
-        """Reduce the items in this group by applying `func` along the resampling dim.
-
-        The resampling dimension is pre-defined.
-
-        Parameters
-        ----------
-        func : callable
-            Function which can be called in the form
-            `func(x, axis=axis, **kwargs)` to return the result of collapsing
-            an np.ndarray over an integer valued axis.
-        dim : "...", str, Iterable of Hashable or None, optional
-            Dimension(s) over which to apply `func`.
-        keep_attrs : bool, optional
-            If True, the datasets's attributes (`attrs`) will be copied from
-            the original object to the new one.  If False (default), the new
-            object will be returned without attributes.
-        **kwargs : dict
-            Additional keyword arguments passed on to `func`.
-
-        Returns
-        -------
-        reduced : DataArray
-            Array with summarized data and the indicated dimension(s)
-            removed.
-        """
-        return super().reduce(
-            func=func,
-            dim=dim,
-            axis=axis,
-            keep_attrs=keep_attrs,
-            shortcut=shortcut,
-            **kwargs,
-        )
-
-    @override
     def map(
         self,
         func: Callable[..., Any],
@@ -317,9 +211,8 @@ class DataArrayResample(
         shortcut: bool | None = False,
         **kwargs: Any,
     ) -> DataArray:
-        """Apply a function to each array in the group and concatenate the results.
-
-        The results are concatenated together into a new array.
+        """Apply a function to each array in the group and concatenate them
+        together into a new array.
 
         `func` is called like `func(ar, *args, **kwargs)` for each array `ar`
         in this group.
@@ -367,31 +260,31 @@ class DataArrayResample(
         # dimension, then we need to do so before we can rename the proxy
         # dimension we used.
         if self._dim in combined.coords:
-            combined = combined.drop_vars([self._dim])
+            combined = combined.drop_vars(self._dim)
 
         if RESAMPLE_DIM in combined.dims:
             combined = combined.rename({RESAMPLE_DIM: self._dim})
 
         return combined
 
-    @override
     def apply(self, func, args=(), shortcut=None, **kwargs):
-        """Backward compatible implementation of ``map``.
+        """
+        Backward compatible implementation of ``map``
 
         See Also
         --------
         DataArrayResample.map
         """
-        emit_user_level_warning(
-            "Resample.apply is deprecated, use Resample.map instead.",
-            FutureWarning,
+        warnings.warn(
+            "Resample.apply may be deprecated in the future. Using Resample.map is encouraged",
+            PendingDeprecationWarning,
+            stacklevel=2,
         )
         return self.map(func=func, shortcut=shortcut, args=args, **kwargs)
 
     def asfreq(self) -> DataArray:
-        """Return values of original object at the new up-sampling frequency.
-
-        This is essentially a re-index with new times set to NaN.
+        """Return values of original object at the new up-sampling frequency;
+        essentially a re-index with new times set to NaN.
 
         Returns
         -------
@@ -401,12 +294,10 @@ class DataArrayResample(
         return self.mean(None if self._dim is None else [self._dim])
 
 
-class DatasetResample(
-    Resample["Dataset"], DatasetGroupByBase, DatasetResampleAggregations
-):
-    """DatasetGroupBy object specialized to resampling a specified dimension."""
+# https://github.com/python/mypy/issues/9031
+class DatasetResample(Resample["Dataset"], DatasetGroupByBase, DatasetResampleAggregations):  # type: ignore[misc]
+    """DatasetGroupBy object specialized to resampling a specified dimension"""
 
-    @override
     def map(
         self,
         func: Callable[..., Any],
@@ -414,10 +305,8 @@ class DatasetResample(
         shortcut: bool | None = None,
         **kwargs: Any,
     ) -> Dataset:
-        """Apply a function over each Dataset in the groups and concatenate them.
-
-        The groups are generated for resampling and the results are concatenated
-        together into a new Dataset.
+        """Apply a function over each Dataset in the groups generated for
+        resampling and concatenate them together into a new Dataset.
 
         `func` is called like `func(ds, *args, **kwargs)` for each dataset `ds`
         in this group.
@@ -460,34 +349,35 @@ class DatasetResample(
 
         return combined
 
-    @override
     def apply(self, func, args=(), shortcut=None, **kwargs):
-        """Backward compatible implementation of ``map``.
+        """
+        Backward compatible implementation of ``map``
 
         See Also
         --------
         DataSetResample.map
         """
-        emit_user_level_warning(
-            "Resample.apply is deprecated, use Resample.map instead.",
-            FutureWarning,
+
+        warnings.warn(
+            "Resample.apply may be deprecated in the future. Using Resample.map is encouraged",
+            PendingDeprecationWarning,
+            stacklevel=2,
         )
         return self.map(func=func, shortcut=shortcut, args=args, **kwargs)
 
-    @override
     def reduce(
         self,
         func: Callable[..., Any],
-        dim: Dims = None,
+        dim: Dims | ellipsis = None,
         *,
         axis: int | Sequence[int] | None = None,
         keep_attrs: bool | None = None,
+        keepdims: bool = False,
         shortcut: bool = True,
         **kwargs: Any,
     ) -> Dataset:
-        """Reduce the items in this group by applying `func` along the resampling dim.
-
-        The resampling dimension is pre-defined.
+        """Reduce the items in this group by applying `func` along the
+        pre-defined resampling dimension.
 
         Parameters
         ----------
@@ -515,14 +405,14 @@ class DatasetResample(
             dim=dim,
             axis=axis,
             keep_attrs=keep_attrs,
+            keepdims=keepdims,
             shortcut=shortcut,
             **kwargs,
         )
 
     def asfreq(self) -> Dataset:
-        """Return values of original object at the new up-sampling frequency.
-
-        This is essentially a re-index with new times set to NaN.
+        """Return values of original object at the new up-sampling frequency;
+        essentially a re-index with new times set to NaN.
 
         Returns
         -------

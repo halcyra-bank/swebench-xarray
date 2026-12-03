@@ -1,5 +1,4 @@
-"""Time offset classes for use with cftime.datetime objects."""
-
+"""Time offset classes for use with cftime.datetime objects"""
 # The offset classes and mechanisms for generating time ranges defined in
 # this module were copied/adapted from those defined in pandas.  See in
 # particular the objects and methods defined in pandas.tseries.offsets
@@ -43,112 +42,92 @@
 from __future__ import annotations
 
 import re
-import warnings
-from collections.abc import Mapping
 from datetime import datetime, timedelta
 from functools import partial
-from typing import TYPE_CHECKING, ClassVar, Literal, get_args, override
+from typing import ClassVar
 
 import numpy as np
 import pandas as pd
 
-from xarray.coding.cftimeindex import CFTimeIndex
-from xarray.coding.times import (
+from ..core.common import _contains_datetime_like_objects, is_np_datetime_like
+from ..core.pdcompat import count_not_none
+from .cftimeindex import CFTimeIndex, _parse_iso8601_with_reso
+from .times import (
     _is_standard_calendar,
-    _parse_iso8601,
     _should_cftime_be_used,
     convert_time_or_go_back,
     format_cftime_datetime,
 )
-from xarray.compat.pdcompat import (
-    count_not_none,
-    default_precision_timestamp,
-)
-from xarray.core.common import _contains_datetime_like_objects, is_np_datetime_like
-from xarray.core.types import InclusiveOptions
-from xarray.core.utils import attempt_import, emit_user_level_warning
 
-if TYPE_CHECKING:
-    from xarray.core.types import (
-        PDDatetimeUnitOptions,
-        Self,
-        TypeAlias,
-    )
-
-
-DayOption: TypeAlias = Literal["start", "end"]
+try:
+    import cftime
+except ImportError:
+    cftime = None
 
 
 def get_date_type(calendar, use_cftime=True):
     """Return the cftime date type for a given calendar name."""
-    if TYPE_CHECKING:
-        import cftime
+    if cftime is None:
+        raise ImportError("cftime is required for dates with non-standard calendars")
     else:
-        cftime = attempt_import("cftime")
+        if _is_standard_calendar(calendar) and not use_cftime:
+            return pd.Timestamp
 
-    if _is_standard_calendar(calendar) and not use_cftime:
-        return default_precision_timestamp
-
-    calendars = {
-        "noleap": cftime.DatetimeNoLeap,
-        "360_day": cftime.Datetime360Day,
-        "365_day": cftime.DatetimeNoLeap,
-        "366_day": cftime.DatetimeAllLeap,
-        "gregorian": cftime.DatetimeGregorian,
-        "proleptic_gregorian": cftime.DatetimeProlepticGregorian,
-        "julian": cftime.DatetimeJulian,
-        "all_leap": cftime.DatetimeAllLeap,
-        "standard": cftime.DatetimeGregorian,
-    }
-    return calendars[calendar]
+        calendars = {
+            "noleap": cftime.DatetimeNoLeap,
+            "360_day": cftime.Datetime360Day,
+            "365_day": cftime.DatetimeNoLeap,
+            "366_day": cftime.DatetimeAllLeap,
+            "gregorian": cftime.DatetimeGregorian,
+            "proleptic_gregorian": cftime.DatetimeProlepticGregorian,
+            "julian": cftime.DatetimeJulian,
+            "all_leap": cftime.DatetimeAllLeap,
+            "standard": cftime.DatetimeGregorian,
+        }
+        return calendars[calendar]
 
 
 class BaseCFTimeOffset:
     _freq: ClassVar[str | None] = None
-    _day_option: ClassVar[DayOption | None] = None
-    n: int
+    _day_option: ClassVar[str | None] = None
 
-    def __init__(self, n: int = 1) -> None:
+    def __init__(self, n: int = 1):
         if not isinstance(n, int):
             raise TypeError(
                 "The provided multiple 'n' must be an integer. "
-                f"Instead a value of type {type(n)!r} was provided."
+                "Instead a value of type {!r} was provided.".format(type(n))
             )
         self.n = n
 
-    def rule_code(self) -> str | None:
+    def rule_code(self):
         return self._freq
 
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, BaseCFTimeOffset):
-            return NotImplemented
+    def __eq__(self, other):
         return self.n == other.n and self.rule_code() == other.rule_code()
 
-    def __ne__(self, other: object) -> bool:
+    def __ne__(self, other):
         return not self == other
 
     def __add__(self, other):
         return self.__apply__(other)
 
     def __sub__(self, other):
-        if TYPE_CHECKING:
-            import cftime
-        else:
-            cftime = attempt_import("cftime")
+        if cftime is None:
+            raise ModuleNotFoundError("No module named 'cftime'")
 
         if isinstance(other, cftime.datetime):
             raise TypeError("Cannot subtract a cftime.datetime from a time offset.")
-        elif type(other) is type(self):
+        elif type(other) == type(self):
             return type(self)(self.n - other.n)
         else:
             return NotImplemented
 
-    def __mul__(self, other: int) -> Self:
+    def __mul__(self, other):
         if not isinstance(other, int):
             return NotImplemented
         return type(self)(n=other * self.n)
 
-    def __neg__(self) -> Self:
+    def __neg__(self):
         return self * -1
 
     def __rmul__(self, other):
@@ -158,19 +137,16 @@ class BaseCFTimeOffset:
         return self.__add__(other)
 
     def __rsub__(self, other):
-        if isinstance(other, BaseCFTimeOffset) and type(self) is not type(other):
+        if isinstance(other, BaseCFTimeOffset) and type(self) != type(other):
             raise TypeError("Cannot subtract cftime offsets of differing types")
         return -self + other
 
-    def __apply__(self, other):
+    def __apply__(self):
         return NotImplemented
 
-    def onOffset(self, date) -> bool:
-        """Check if the given date is in the set of possible dates of this offset.
-
-        The possible dates are those created using a length-one version of this
-        offset class.
-        """
+    def onOffset(self, date):
+        """Check if the given date is in the set of possible dates created
+        using a length-one version of this offset class."""
         test_date = (self + date) - self
         return date == test_date
 
@@ -201,23 +177,23 @@ class BaseCFTimeOffset:
 class Tick(BaseCFTimeOffset):
     # analogous https://github.com/pandas-dev/pandas/blob/ccb25ab1d24c4fb9691270706a59c8d319750870/pandas/_libs/tslibs/offsets.pyx#L806
 
-    def _next_higher_resolution(self) -> Tick:
+    def _next_higher_resolution(self):
         self_type = type(self)
-        if self_type is Day:
+        if self_type not in [Day, Hour, Minute, Second, Millisecond]:
+            raise ValueError("Could not convert to integer offset at any resolution")
+        if type(self) is Day:
             return Hour(self.n * 24)
-        if self_type is Hour:
+        if type(self) is Hour:
             return Minute(self.n * 60)
-        if self_type is Minute:
+        if type(self) is Minute:
             return Second(self.n * 60)
-        if self_type is Second:
+        if type(self) is Second:
             return Millisecond(self.n * 1000)
-        if self_type is Millisecond:
+        if type(self) is Millisecond:
             return Microsecond(self.n * 1000)
-        raise ValueError("Could not convert to integer offset at any resolution")
 
-    @override
-    def __mul__(self, other: int | float) -> Tick:
-        if not isinstance(other, int | float):
+    def __mul__(self, other):
+        if not isinstance(other, (int, float)):
             return NotImplemented
         if isinstance(other, float):
             n = other * self.n
@@ -231,16 +207,10 @@ class Tick(BaseCFTimeOffset):
             return new_self * other
         return type(self)(n=other * self.n)
 
-    def as_timedelta(self) -> timedelta:
-        """All Tick subclasses must implement an as_timedelta method."""
-        raise NotImplementedError
 
-
-def _get_day_of_month(other, day_option: DayOption) -> int:
-    """Find the day in `other`'s month that satisfies the onOffset policy.
-
-    The onOffset policy of a BaseCFTimeOffset is described by the `day_option`
-    argument.
+def _get_day_of_month(other, day_option):
+    """Find the day in `other`'s month that satisfies a BaseCFTimeOffset's
+    onOffset policy, as described by the `day_option` argument.
 
     Parameters
     ----------
@@ -254,22 +224,31 @@ def _get_day_of_month(other, day_option: DayOption) -> int:
     day_of_month : int
 
     """
+
     if day_option == "start":
         return 1
     elif day_option == "end":
-        return other.daysinmonth
+        return _days_in_month(other)
     elif day_option is None:
         # Note: unlike `_shift_month`, _get_day_of_month does not
         # allow day_option = None
         raise NotImplementedError()
-    raise ValueError(day_option)
+    else:
+        raise ValueError(day_option)
+
+
+def _days_in_month(date):
+    """The number of days in the month of the given date"""
+    if date.month == 12:
+        reference = type(date)(date.year + 1, 1, 1)
+    else:
+        reference = type(date)(date.year, date.month + 1, 1)
+    return (reference - timedelta(days=1)).day
 
 
 def _adjust_n_months(other_day, n, reference_day):
-    """Adjust the number of times a monthly offset is applied.
-
-    The adjustment is based on the day of a given date, and the reference day
-    provided.
+    """Adjust the number of times a monthly offset is applied based
+    on the day of a given date, and the reference day provided.
     """
     if n > 0 and other_day < reference_day:
         n = n - 1
@@ -279,56 +258,43 @@ def _adjust_n_months(other_day, n, reference_day):
 
 
 def _adjust_n_years(other, n, month, reference_day):
-    """Adjust the number of times an annual offset is applied.
-
-    The adjustment is based on another date, and the reference day provided.
-    """
+    """Adjust the number of times an annual offset is applied based on
+    another date, and the reference day provided"""
     if n > 0:
         if other.month < month or (other.month == month and other.day < reference_day):
             n -= 1
-    elif other.month > month or (other.month == month and other.day > reference_day):
-        n += 1
+    else:
+        if other.month > month or (other.month == month and other.day > reference_day):
+            n += 1
     return n
 
 
-def _shift_month(date, months, day_option: DayOption = "start"):
+def _shift_month(date, months, day_option="start"):
     """Shift the date to a month start or end a given number of months away."""
-    _ = attempt_import("cftime")
+    if cftime is None:
+        raise ModuleNotFoundError("No module named 'cftime'")
 
-    has_year_zero = date.has_year_zero
-    year = date.year + (date.month + months) // 12
+    delta_year = (date.month + months) // 12
     month = (date.month + months) % 12
 
     if month == 0:
         month = 12
-        year -= 1
+        delta_year = delta_year - 1
+    year = date.year + delta_year
 
-    if not has_year_zero:
-        if date.year < 0 <= year:
-            year += 1
-        elif year <= 0 < date.year:
-            year -= 1
-
-    # Silence warnings associated with generating dates with years < 1.
-    with warnings.catch_warnings():
-        warnings.filterwarnings("ignore", message="this date/calendar/year zero")
-
-        if day_option == "start":
-            day = 1
-        elif day_option == "end":
-            reference = type(date)(year, month, 1, has_year_zero=has_year_zero)
-            day = reference.daysinmonth
-        else:
-            raise ValueError(day_option)
-        return date.replace(year=year, month=month, day=day)
+    if day_option == "start":
+        day = 1
+    elif day_option == "end":
+        reference = type(date)(year, month, 1)
+        day = _days_in_month(reference)
+    else:
+        raise ValueError(day_option)
+    return date.replace(year=year, month=month, day=day)
 
 
-def roll_qtrday(
-    other, n: int, month: int, day_option: DayOption, modby: int = 3
-) -> int:
-    """Possibly increment or decrement the number of periods to shift.
-
-    The adjustment is based on rollforward/rollbackward conventions.
+def roll_qtrday(other, n, month, day_option, modby=3):
+    """Possibly increment or decrement the number of periods to shift
+    based on rollforward/rollbackward conventions.
 
     Parameters
     ----------
@@ -348,6 +314,7 @@ def roll_qtrday(
     --------
     _get_day_of_month : Find the day in a month provided an offset.
     """
+
     months_since = other.month % modby - month % modby
 
     if n > 0:
@@ -357,27 +324,28 @@ def roll_qtrday(
             # pretend to roll back if on same month but
             # before compare_day
             n -= 1
-    elif months_since > 0 or (
-        months_since == 0 and other.day > _get_day_of_month(other, day_option)
-    ):
-        # make sure to roll forward, so negate
-        n += 1
+    else:
+        if months_since > 0 or (
+            months_since == 0 and other.day > _get_day_of_month(other, day_option)
+        ):
+            # make sure to roll forward, so negate
+            n += 1
     return n
 
 
-def _validate_month(month: int | None, default_month: int) -> int:
+def _validate_month(month, default_month):
     result_month = default_month if month is None else month
     if not isinstance(result_month, int):
         raise TypeError(
             "'self.month' must be an integer value between 1 "
             "and 12.  Instead, it was set to a value of "
-            f"{result_month!r}"
+            "{!r}".format(result_month)
         )
     elif not (1 <= result_month <= 12):
         raise ValueError(
             "'self.month' must be an integer value between 1 "
             "and 12.  Instead, it was set to a value of "
-            f"{result_month!r}"
+            "{!r}".format(result_month)
         )
     return result_month
 
@@ -385,37 +353,27 @@ def _validate_month(month: int | None, default_month: int) -> int:
 class MonthBegin(BaseCFTimeOffset):
     _freq = "MS"
 
-    @override
     def __apply__(self, other):
         n = _adjust_n_months(other.day, self.n, 1)
         return _shift_month(other, n, "start")
 
-    @override
-    def onOffset(self, date) -> bool:
-        """Check if the given date is in the set of possible dates of this offset.
-
-        The possible dates are those created using a length-one version of this
-        offset class.
-        """
+    def onOffset(self, date):
+        """Check if the given date is in the set of possible dates created
+        using a length-one version of this offset class."""
         return date.day == 1
 
 
 class MonthEnd(BaseCFTimeOffset):
-    _freq = "ME"
+    _freq = "M"
 
-    @override
     def __apply__(self, other):
-        n = _adjust_n_months(other.day, self.n, other.daysinmonth)
+        n = _adjust_n_months(other.day, self.n, _days_in_month(other))
         return _shift_month(other, n, "end")
 
-    @override
-    def onOffset(self, date) -> bool:
-        """Check if the given date is in the set of possible dates of this offset.
-
-        The possible dates are those created using a length-one version of this
-        offset class.
-        """
-        return date.day == date.daysinmonth
+    def onOffset(self, date):
+        """Check if the given date is in the set of possible dates created
+        using a length-one version of this offset class."""
+        return date.day == _days_in_month(date)
 
 
 _MONTH_ABBREVIATIONS = {
@@ -435,16 +393,15 @@ _MONTH_ABBREVIATIONS = {
 
 
 class QuarterOffset(BaseCFTimeOffset):
-    """Quarter representation copied off of pandas/tseries/offsets.py."""
+    """Quarter representation copied off of pandas/tseries/offsets.py"""
 
+    _freq: ClassVar[str]
     _default_month: ClassVar[int]
-    month: int
 
-    def __init__(self, n: int = 1, month: int | None = None) -> None:
+    def __init__(self, n=1, month=None):
         BaseCFTimeOffset.__init__(self, n)
         self.month = _validate_month(month, self._default_month)
 
-    @override
     def __apply__(self, other):
         # months_since: find the calendar quarter containing other.month,
         # e.g. if other.month == 8, the calendar quarter is [Jul, Aug, Sep].
@@ -458,40 +415,31 @@ class QuarterOffset(BaseCFTimeOffset):
         months = qtrs * 3 - months_since
         return _shift_month(other, months, self._day_option)
 
-    @override
-    def onOffset(self, date) -> bool:
-        """Check if the given date is in the set of possible dates of this offset.
-
-        The possible dates are those created using a length-one version of this
-        offset class.
-        """
+    def onOffset(self, date):
+        """Check if the given date is in the set of possible dates created
+        using a length-one version of this offset class."""
         mod_month = (date.month - self.month) % 3
         return mod_month == 0 and date.day == self._get_offset_day(date)
 
-    @override
-    def __sub__(self, other: Self) -> Self:
-        if TYPE_CHECKING:
-            import cftime
-        else:
-            cftime = attempt_import("cftime")
+    def __sub__(self, other):
+        if cftime is None:
+            raise ModuleNotFoundError("No module named 'cftime'")
 
         if isinstance(other, cftime.datetime):
             raise TypeError("Cannot subtract cftime.datetime from offset.")
-        if type(other) is type(self) and other.month == self.month:
+        elif type(other) == type(self) and other.month == self.month:
             return type(self)(self.n - other.n, month=self.month)
-        return NotImplemented
+        else:
+            return NotImplemented
 
-    @override
     def __mul__(self, other):
         if isinstance(other, float):
             return NotImplemented
         return type(self)(n=other * self.n, month=self.month)
 
-    @override
-    def rule_code(self) -> str:
+    def rule_code(self):
         return f"{self._freq}-{_MONTH_ABBREVIATIONS[self.month]}"
 
-    @override
     def __str__(self):
         return f"<{type(self).__name__}: n={self.n}, month={self.month}>"
 
@@ -506,17 +454,15 @@ class QuarterBegin(QuarterOffset):
     _freq = "QS"
     _day_option = "start"
 
-    @override
     def rollforward(self, date):
-        """Roll date forward to nearest start of quarter."""
+        """Roll date forward to nearest start of quarter"""
         if self.onOffset(date):
             return date
         else:
             return date + QuarterBegin(month=self.month)
 
-    @override
     def rollback(self, date):
-        """Roll date backward to nearest start of quarter."""
+        """Roll date backward to nearest start of quarter"""
         if self.onOffset(date):
             return date
         else:
@@ -530,20 +476,18 @@ class QuarterEnd(QuarterOffset):
     # from the constructor, however, the default month is March.
     # We follow that behavior here.
     _default_month = 3
-    _freq = "QE"
+    _freq = "Q"
     _day_option = "end"
 
-    @override
     def rollforward(self, date):
-        """Roll date forward to nearest end of quarter."""
+        """Roll date forward to nearest end of quarter"""
         if self.onOffset(date):
             return date
         else:
             return date + QuarterEnd(month=self.month)
 
-    @override
     def rollback(self, date):
-        """Roll date backward to nearest end of quarter."""
+        """Roll date backward to nearest end of quarter"""
         if self.onOffset(date):
             return date
         else:
@@ -551,74 +495,62 @@ class QuarterEnd(QuarterOffset):
 
 
 class YearOffset(BaseCFTimeOffset):
+    _freq: ClassVar[str]
+    _day_option: ClassVar[str]
     _default_month: ClassVar[int]
-    month: int
 
-    def __init__(self, n: int = 1, month: int | None = None) -> None:
+    def __init__(self, n=1, month=None):
         BaseCFTimeOffset.__init__(self, n)
         self.month = _validate_month(month, self._default_month)
 
-    @override
     def __apply__(self, other):
         reference_day = _get_day_of_month(other, self._day_option)
         years = _adjust_n_years(other, self.n, self.month, reference_day)
         months = years * 12 + (self.month - other.month)
         return _shift_month(other, months, self._day_option)
 
-    @override
     def __sub__(self, other):
-        if TYPE_CHECKING:
-            import cftime
-        else:
-            cftime = attempt_import("cftime")
+        if cftime is None:
+            raise ModuleNotFoundError("No module named 'cftime'")
 
         if isinstance(other, cftime.datetime):
             raise TypeError("Cannot subtract cftime.datetime from offset.")
-        elif type(other) is type(self) and other.month == self.month:
+        elif type(other) == type(self) and other.month == self.month:
             return type(self)(self.n - other.n, month=self.month)
         else:
             return NotImplemented
 
-    @override
     def __mul__(self, other):
         if isinstance(other, float):
             return NotImplemented
         return type(self)(n=other * self.n, month=self.month)
 
-    @override
-    def rule_code(self) -> str:
+    def rule_code(self):
         return f"{self._freq}-{_MONTH_ABBREVIATIONS[self.month]}"
 
-    @override
-    def __str__(self) -> str:
+    def __str__(self):
         return f"<{type(self).__name__}: n={self.n}, month={self.month}>"
 
 
 class YearBegin(YearOffset):
-    _freq = "YS"
+    _freq = "AS"
     _day_option = "start"
     _default_month = 1
 
-    @override
-    def onOffset(self, date) -> bool:
-        """Check if the given date is in the set of possible dates of this offset.
-
-        The possible dates are those created using a length-one version of this
-        offset class.
-        """
+    def onOffset(self, date):
+        """Check if the given date is in the set of possible dates created
+        using a length-one version of this offset class."""
         return date.day == 1 and date.month == self.month
 
-    @override
     def rollforward(self, date):
-        """Roll date forward to nearest start of year."""
+        """Roll date forward to nearest start of year"""
         if self.onOffset(date):
             return date
         else:
             return date + YearBegin(month=self.month)
 
-    @override
     def rollback(self, date):
-        """Roll date backward to nearest start of year."""
+        """Roll date backward to nearest start of year"""
         if self.onOffset(date):
             return date
         else:
@@ -626,267 +558,188 @@ class YearBegin(YearOffset):
 
 
 class YearEnd(YearOffset):
-    _freq = "YE"
+    _freq = "A"
     _day_option = "end"
     _default_month = 12
 
-    @override
-    def onOffset(self, date) -> bool:
-        """Check if the given date is in the set of possible dates of this offset.
+    def onOffset(self, date):
+        """Check if the given date is in the set of possible dates created
+        using a length-one version of this offset class."""
+        return date.day == _days_in_month(date) and date.month == self.month
 
-        The possible dates are those created using a length-one version of this
-        offset class.
-        """
-        return date.day == date.daysinmonth and date.month == self.month
-
-    @override
     def rollforward(self, date):
-        """Roll date forward to nearest end of year."""
+        """Roll date forward to nearest end of year"""
         if self.onOffset(date):
             return date
         else:
             return date + YearEnd(month=self.month)
 
-    @override
     def rollback(self, date):
-        """Roll date backward to nearest end of year."""
+        """Roll date backward to nearest end of year"""
         if self.onOffset(date):
             return date
         else:
             return date - YearEnd(month=self.month)
 
 
-class Day(BaseCFTimeOffset):
-    """Day offset following definition in pandas/_libs/tslibs/offsets.pyx."""
-
+class Day(Tick):
     _freq = "D"
 
-    @override
-    def __apply__(self, other):
-        if isinstance(other, Day):
-            return Day(self.n + other.n)
-        else:
-            return other + timedelta(days=self.n)
+    def as_timedelta(self):
+        return timedelta(days=self.n)
 
-    @override
-    def onOffset(self, date) -> bool:
-        return True
+    def __apply__(self, other):
+        return other + self.as_timedelta()
 
 
 class Hour(Tick):
-    _freq = "h"
+    _freq = "H"
 
-    @override
-    def as_timedelta(self) -> timedelta:
+    def as_timedelta(self):
         return timedelta(hours=self.n)
 
-    @override
     def __apply__(self, other):
         return other + self.as_timedelta()
 
 
 class Minute(Tick):
-    _freq = "min"
+    _freq = "T"
 
-    @override
-    def as_timedelta(self) -> timedelta:
+    def as_timedelta(self):
         return timedelta(minutes=self.n)
 
-    @override
     def __apply__(self, other):
         return other + self.as_timedelta()
 
 
 class Second(Tick):
-    _freq = "s"
+    _freq = "S"
 
-    @override
-    def as_timedelta(self) -> timedelta:
+    def as_timedelta(self):
         return timedelta(seconds=self.n)
 
-    @override
     def __apply__(self, other):
         return other + self.as_timedelta()
 
 
 class Millisecond(Tick):
-    _freq = "ms"
+    _freq = "L"
 
-    @override
-    def as_timedelta(self) -> timedelta:
+    def as_timedelta(self):
         return timedelta(milliseconds=self.n)
 
-    @override
     def __apply__(self, other):
         return other + self.as_timedelta()
 
 
 class Microsecond(Tick):
-    _freq = "us"
+    _freq = "U"
 
-    @override
-    def as_timedelta(self) -> timedelta:
+    def as_timedelta(self):
         return timedelta(microseconds=self.n)
 
-    @override
     def __apply__(self, other):
         return other + self.as_timedelta()
 
 
-def _generate_anchored_offsets(
-    base_freq: str, offset: type[YearOffset | QuarterOffset]
-) -> dict[str, type[BaseCFTimeOffset]]:
-    offsets: dict[str, type[BaseCFTimeOffset]] = {}
-    for month, abbreviation in _MONTH_ABBREVIATIONS.items():
-        anchored_freq = f"{base_freq}-{abbreviation}"
-        offsets[anchored_freq] = partial(offset, month=month)  # type: ignore[assignment]
-    return offsets
-
-
-_FREQUENCIES: Mapping[str, type[BaseCFTimeOffset]] = {
+_FREQUENCIES = {
     "A": YearEnd,
     "AS": YearBegin,
     "Y": YearEnd,
-    "YE": YearEnd,
     "YS": YearBegin,
-    "Q": partial(QuarterEnd, month=12),  # type: ignore[dict-item]
-    "QE": partial(QuarterEnd, month=12),  # type: ignore[dict-item]
-    "QS": partial(QuarterBegin, month=1),  # type: ignore[dict-item]
+    "Q": partial(QuarterEnd, month=12),
+    "QS": partial(QuarterBegin, month=1),
     "M": MonthEnd,
-    "ME": MonthEnd,
     "MS": MonthBegin,
     "D": Day,
     "H": Hour,
-    "h": Hour,
     "T": Minute,
     "min": Minute,
     "S": Second,
-    "s": Second,
     "L": Millisecond,
     "ms": Millisecond,
     "U": Microsecond,
     "us": Microsecond,
-    **_generate_anchored_offsets("AS", YearBegin),
-    **_generate_anchored_offsets("A", YearEnd),
-    **_generate_anchored_offsets("YS", YearBegin),
-    **_generate_anchored_offsets("Y", YearEnd),
-    **_generate_anchored_offsets("YE", YearEnd),
-    **_generate_anchored_offsets("QS", QuarterBegin),
-    **_generate_anchored_offsets("Q", QuarterEnd),
-    **_generate_anchored_offsets("QE", QuarterEnd),
+    "AS-JAN": partial(YearBegin, month=1),
+    "AS-FEB": partial(YearBegin, month=2),
+    "AS-MAR": partial(YearBegin, month=3),
+    "AS-APR": partial(YearBegin, month=4),
+    "AS-MAY": partial(YearBegin, month=5),
+    "AS-JUN": partial(YearBegin, month=6),
+    "AS-JUL": partial(YearBegin, month=7),
+    "AS-AUG": partial(YearBegin, month=8),
+    "AS-SEP": partial(YearBegin, month=9),
+    "AS-OCT": partial(YearBegin, month=10),
+    "AS-NOV": partial(YearBegin, month=11),
+    "AS-DEC": partial(YearBegin, month=12),
+    "A-JAN": partial(YearEnd, month=1),
+    "A-FEB": partial(YearEnd, month=2),
+    "A-MAR": partial(YearEnd, month=3),
+    "A-APR": partial(YearEnd, month=4),
+    "A-MAY": partial(YearEnd, month=5),
+    "A-JUN": partial(YearEnd, month=6),
+    "A-JUL": partial(YearEnd, month=7),
+    "A-AUG": partial(YearEnd, month=8),
+    "A-SEP": partial(YearEnd, month=9),
+    "A-OCT": partial(YearEnd, month=10),
+    "A-NOV": partial(YearEnd, month=11),
+    "A-DEC": partial(YearEnd, month=12),
+    "QS-JAN": partial(QuarterBegin, month=1),
+    "QS-FEB": partial(QuarterBegin, month=2),
+    "QS-MAR": partial(QuarterBegin, month=3),
+    "QS-APR": partial(QuarterBegin, month=4),
+    "QS-MAY": partial(QuarterBegin, month=5),
+    "QS-JUN": partial(QuarterBegin, month=6),
+    "QS-JUL": partial(QuarterBegin, month=7),
+    "QS-AUG": partial(QuarterBegin, month=8),
+    "QS-SEP": partial(QuarterBegin, month=9),
+    "QS-OCT": partial(QuarterBegin, month=10),
+    "QS-NOV": partial(QuarterBegin, month=11),
+    "QS-DEC": partial(QuarterBegin, month=12),
+    "Q-JAN": partial(QuarterEnd, month=1),
+    "Q-FEB": partial(QuarterEnd, month=2),
+    "Q-MAR": partial(QuarterEnd, month=3),
+    "Q-APR": partial(QuarterEnd, month=4),
+    "Q-MAY": partial(QuarterEnd, month=5),
+    "Q-JUN": partial(QuarterEnd, month=6),
+    "Q-JUL": partial(QuarterEnd, month=7),
+    "Q-AUG": partial(QuarterEnd, month=8),
+    "Q-SEP": partial(QuarterEnd, month=9),
+    "Q-OCT": partial(QuarterEnd, month=10),
+    "Q-NOV": partial(QuarterEnd, month=11),
+    "Q-DEC": partial(QuarterEnd, month=12),
 }
 
 
 _FREQUENCY_CONDITION = "|".join(_FREQUENCIES.keys())
-_PATTERN = rf"^((?P<multiple>[+-]?\d+)|())(?P<freq>({_FREQUENCY_CONDITION}))$"
+_PATTERN = rf"^((?P<multiple>\d+)|())(?P<freq>({_FREQUENCY_CONDITION}))$"
 
 
 # pandas defines these offsets as "Tick" objects, which for instance have
-# distinct behavior from daily or longer frequencies in resample.
-CFTIME_TICKS = (Hour, Minute, Second)
+# distinct behavior from monthly or longer frequencies in resample.
+CFTIME_TICKS = (Day, Hour, Minute, Second)
 
 
-def _generate_anchored_deprecated_frequencies(
-    deprecated: str, recommended: str
-) -> dict[str, str]:
-    pairs = {}
-    for abbreviation in _MONTH_ABBREVIATIONS.values():
-        anchored_deprecated = f"{deprecated}-{abbreviation}"
-        anchored_recommended = f"{recommended}-{abbreviation}"
-        pairs[anchored_deprecated] = anchored_recommended
-    return pairs
-
-
-_DEPRECATED_FREQUENCIES: dict[str, str] = {
-    "A": "YE",
-    "Y": "YE",
-    "AS": "YS",
-    "Q": "QE",
-    "M": "ME",
-    "H": "h",
-    "T": "min",
-    "S": "s",
-    "L": "ms",
-    "U": "us",
-    **_generate_anchored_deprecated_frequencies("A", "YE"),
-    **_generate_anchored_deprecated_frequencies("Y", "YE"),
-    **_generate_anchored_deprecated_frequencies("AS", "YS"),
-    **_generate_anchored_deprecated_frequencies("Q", "QE"),
-}
-
-
-_DEPRECATION_MESSAGE = (
-    "{deprecated_freq!r} is deprecated and will be removed in a future "
-    "version. Please use {recommended_freq!r} instead of "
-    "{deprecated_freq!r}."
-)
-
-
-def _emit_freq_deprecation_warning(deprecated_freq):
-    recommended_freq = _DEPRECATED_FREQUENCIES[deprecated_freq]
-    message = _DEPRECATION_MESSAGE.format(
-        deprecated_freq=deprecated_freq, recommended_freq=recommended_freq
-    )
-    emit_user_level_warning(message, FutureWarning)
-
-
-def to_offset(
-    freq: BaseCFTimeOffset | str | timedelta | pd.Timedelta | pd.offsets.BaseOffset,
-    warn: bool = True,
-) -> BaseCFTimeOffset:
-    """Convert a frequency string to the appropriate subclass of BaseCFTimeOffset."""
+def to_offset(freq):
+    """Convert a frequency string to the appropriate subclass of
+    BaseCFTimeOffset."""
     if isinstance(freq, BaseCFTimeOffset):
         return freq
-    if isinstance(freq, timedelta | pd.Timedelta):
-        return delta_to_tick(freq)
-    if isinstance(freq, pd.offsets.BaseOffset):
-        freq = freq.freqstr
-
-    match = re.match(_PATTERN, freq)
-    if match is None:
-        raise ValueError("Invalid frequency string provided")
-    freq_data = match.groupdict()
+    else:
+        try:
+            freq_data = re.match(_PATTERN, freq).groupdict()
+        except AttributeError:
+            raise ValueError("Invalid frequency string provided")
 
     freq = freq_data["freq"]
-    if warn and freq in _DEPRECATED_FREQUENCIES:
-        _emit_freq_deprecation_warning(freq)
     multiples = freq_data["multiple"]
     multiples = 1 if multiples is None else int(multiples)
     return _FREQUENCIES[freq](n=multiples)
 
 
-def delta_to_tick(delta: timedelta | pd.Timedelta) -> Tick:
-    """Convert a timedelta to a Tick object.
-
-    Adapted from pandas.tslib.delta_to_tick.
-    """
-    if isinstance(delta, pd.Timedelta) and delta.nanoseconds != 0:
-        # pandas.Timedelta has nanoseconds, but these are not supported
-        raise ValueError(
-            "Unable to convert 'pandas.Timedelta' object with non-zero "
-            "nanoseconds to 'CFTimeOffset' object"
-        )
-    if delta.microseconds == 0:
-        seconds = delta.days * 86400 + delta.seconds
-        if seconds % 3600 == 0:
-            return Hour(n=seconds // 3600)
-        elif seconds % 60 == 0:
-            return Minute(n=seconds // 60)
-        else:
-            return Second(n=seconds)
-    # Regardless of the days and seconds this will always be a Millisecond
-    # or Microsecond object
-    elif delta.microseconds % 1_000 == 0:
-        return Millisecond(n=delta.microseconds // 1_000)
-    else:
-        return Microsecond(n=delta.microseconds)
-
-
 def to_cftime_datetime(date_str_or_date, calendar=None):
-    if TYPE_CHECKING:
-        import cftime
-    else:
-        cftime = attempt_import("cftime")
+    if cftime is None:
+        raise ModuleNotFoundError("No module named 'cftime'")
 
     if isinstance(date_str_or_date, str):
         if calendar is None:
@@ -894,17 +747,17 @@ def to_cftime_datetime(date_str_or_date, calendar=None):
                 "If converting a string to a cftime.datetime object, "
                 "a calendar type must be provided"
             )
-        date, _ = _parse_iso8601(get_date_type(calendar), date_str_or_date)
+        date, _ = _parse_iso8601_with_reso(get_date_type(calendar), date_str_or_date)
         return date
     elif isinstance(date_str_or_date, cftime.datetime):
         return date_str_or_date
-    elif isinstance(date_str_or_date, datetime | pd.Timestamp):
+    elif isinstance(date_str_or_date, (datetime, pd.Timestamp)):
         return cftime.DatetimeProlepticGregorian(*date_str_or_date.timetuple())
     else:
         raise TypeError(
             "date_str_or_date must be a string or a "
             "subclass of cftime.datetime. Instead got "
-            f"{date_str_or_date!r}."
+            "{!r}.".format(date_str_or_date)
         )
 
 
@@ -913,26 +766,19 @@ def normalize_date(date):
     return date.replace(hour=0, minute=0, second=0, microsecond=0)
 
 
-def _get_normalized_cfdate(date, calendar, normalize):
-    """Convert to cf datetime and round down to midnight if normalize."""
-    if date is None:
+def _maybe_normalize_date(date, normalize):
+    """Round datetime down to midnight if normalize is True."""
+    if normalize:
+        return normalize_date(date)
+    else:
         return date
 
-    cf_date = to_cftime_datetime(date, calendar)
 
-    return normalize_date(cf_date) if normalize else cf_date
-
-
-def _generate_linear_date_range(start, end, periods):
-    """Generate an equally-spaced sequence of cftime.datetime objects.
-
-    The sequence lies between and includes two dates, and its length equals the
-    number of periods.
-    """
-    if TYPE_CHECKING:
-        import cftime
-    else:
-        cftime = attempt_import("cftime")
+def _generate_linear_range(start, end, periods):
+    """Generate an equally-spaced sequence of cftime.datetime objects between
+    and including two dates (whose length equals the number of periods)."""
+    if cftime is None:
+        raise ModuleNotFoundError("No module named 'cftime'")
 
     total_seconds = (end - start).total_seconds()
     values = np.linspace(0.0, total_seconds, periods, endpoint=True)
@@ -943,11 +789,11 @@ def _generate_linear_date_range(start, end, periods):
     )
 
 
-def _generate_linear_date_range_with_freq(start, end, periods, freq):
-    """Generate a regular range of cftime.datetime objects with a given frequency.
+def _generate_range(start, end, periods, offset):
+    """Generate a regular range of cftime.datetime objects with a
+    given time offset.
 
-    Adapted from pandas.tseries.offsets.generate_range (now at
-    pandas.core.arrays.datetimes._generate_range).
+    Adapted from pandas.tseries.offsets.generate_range.
 
     Parameters
     ----------
@@ -957,25 +803,20 @@ def _generate_linear_date_range_with_freq(start, end, periods, freq):
         End of range
     periods : int, or None
         Number of elements in the sequence
-    freq : str
-        Step size between cftime.datetime objects. Not None.
+    offset : BaseCFTimeOffset
+        An offset class designed for working with cftime.datetime objects
 
-    Yields
-    ------
-    cftime.datetime
-        The dates of the range.
+    Returns
+    -------
+    A generator object
     """
-    offset = to_offset(freq)
-
     if start:
-        # From pandas GH 56147 / 56832 to account for negative direction and
-        # range bounds
-        if offset.n >= 0:
-            start = offset.rollforward(start)
-        else:
-            start = offset.rollback(start)
+        start = offset.rollforward(start)
 
-    if periods is None and end < start and offset.n >= 0:
+    if end:
+        end = offset.rollback(end)
+
+    if periods is None and end < start:
         end = None
         periods = 0
 
@@ -1008,16 +849,13 @@ def cftime_range(
     start=None,
     end=None,
     periods=None,
-    freq=None,
+    freq="D",
     normalize=False,
     name=None,
-    inclusive: InclusiveOptions = "both",
+    closed=None,
     calendar="standard",
-) -> CFTimeIndex:
+):
     """Return a fixed frequency CFTimeIndex.
-
-    .. deprecated:: 2025.03.0
-        Use :py:func:`~xarray.date_range` with ``use_cftime=True`` instead.
 
     Parameters
     ----------
@@ -1028,25 +866,20 @@ def cftime_range(
     periods : int, optional
         Number of periods to generate.
     freq : str or None, default: "D"
-        Frequency strings can have multiples, e.g. "5h" and negative values, e.g. "-1D".
+        Frequency strings can have multiples, e.g. "5H".
     normalize : bool, default: False
         Normalize start/end dates to midnight before generating date range.
     name : str, default: None
         Name of the resulting index
-    inclusive : {"both", "neither", "left", "right"}, default "both"
-        Include boundaries; whether to set each bound as closed or open.
-
-        .. versionadded:: 2023.02.0
+    closed : {"left", "right"} or None, default: None
+        Make the interval closed with respect to the given frequency to the
+        "left", "right", or both sides (None).
     calendar : str, default: "standard"
         Calendar type for the datetimes.
 
     Returns
     -------
     CFTimeIndex
-
-    See Also
-    --------
-    pandas.date_range
 
     Notes
     -----
@@ -1072,84 +905,84 @@ def cftime_range(
     +--------+--------------------------+
     | Alias  | Description              |
     +========+==========================+
-    | YE     | Year-end frequency       |
+    | A, Y   | Year-end frequency       |
     +--------+--------------------------+
-    | YS     | Year-start frequency     |
+    | AS, YS | Year-start frequency     |
     +--------+--------------------------+
-    | QE     | Quarter-end frequency    |
+    | Q      | Quarter-end frequency    |
     +--------+--------------------------+
     | QS     | Quarter-start frequency  |
     +--------+--------------------------+
-    | ME     | Month-end frequency      |
+    | M      | Month-end frequency      |
     +--------+--------------------------+
     | MS     | Month-start frequency    |
     +--------+--------------------------+
     | D      | Day frequency            |
     +--------+--------------------------+
-    | h      | Hour frequency           |
+    | H      | Hour frequency           |
     +--------+--------------------------+
-    | min    | Minute frequency         |
+    | T, min | Minute frequency         |
     +--------+--------------------------+
-    | s      | Second frequency         |
+    | S      | Second frequency         |
     +--------+--------------------------+
-    | ms     | Millisecond frequency    |
+    | L, ms  | Millisecond frequency    |
     +--------+--------------------------+
-    | us     | Microsecond frequency    |
+    | U, us  | Microsecond frequency    |
     +--------+--------------------------+
 
     Any multiples of the following anchored offsets are also supported.
 
-    +------------+--------------------------------------------------------------------+
-    | Alias      | Description                                                        |
-    +============+====================================================================+
-    | Y(E,S)-JAN | Annual frequency, anchored at the (end, beginning) of January      |
-    +------------+--------------------------------------------------------------------+
-    | Y(E,S)-FEB | Annual frequency, anchored at the (end, beginning) of February     |
-    +------------+--------------------------------------------------------------------+
-    | Y(E,S)-MAR | Annual frequency, anchored at the (end, beginning) of March        |
-    +------------+--------------------------------------------------------------------+
-    | Y(E,S)-APR | Annual frequency, anchored at the (end, beginning) of April        |
-    +------------+--------------------------------------------------------------------+
-    | Y(E,S)-MAY | Annual frequency, anchored at the (end, beginning) of May          |
-    +------------+--------------------------------------------------------------------+
-    | Y(E,S)-JUN | Annual frequency, anchored at the (end, beginning) of June         |
-    +------------+--------------------------------------------------------------------+
-    | Y(E,S)-JUL | Annual frequency, anchored at the (end, beginning) of July         |
-    +------------+--------------------------------------------------------------------+
-    | Y(E,S)-AUG | Annual frequency, anchored at the (end, beginning) of August       |
-    +------------+--------------------------------------------------------------------+
-    | Y(E,S)-SEP | Annual frequency, anchored at the (end, beginning) of September    |
-    +------------+--------------------------------------------------------------------+
-    | Y(E,S)-OCT | Annual frequency, anchored at the (end, beginning) of October      |
-    +------------+--------------------------------------------------------------------+
-    | Y(E,S)-NOV | Annual frequency, anchored at the (end, beginning) of November     |
-    +------------+--------------------------------------------------------------------+
-    | Y(E,S)-DEC | Annual frequency, anchored at the (end, beginning) of December     |
-    +------------+--------------------------------------------------------------------+
-    | Q(E,S)-JAN | Quarter frequency, anchored at the (end, beginning) of January     |
-    +------------+--------------------------------------------------------------------+
-    | Q(E,S)-FEB | Quarter frequency, anchored at the (end, beginning) of February    |
-    +------------+--------------------------------------------------------------------+
-    | Q(E,S)-MAR | Quarter frequency, anchored at the (end, beginning) of March       |
-    +------------+--------------------------------------------------------------------+
-    | Q(E,S)-APR | Quarter frequency, anchored at the (end, beginning) of April       |
-    +------------+--------------------------------------------------------------------+
-    | Q(E,S)-MAY | Quarter frequency, anchored at the (end, beginning) of May         |
-    +------------+--------------------------------------------------------------------+
-    | Q(E,S)-JUN | Quarter frequency, anchored at the (end, beginning) of June        |
-    +------------+--------------------------------------------------------------------+
-    | Q(E,S)-JUL | Quarter frequency, anchored at the (end, beginning) of July        |
-    +------------+--------------------------------------------------------------------+
-    | Q(E,S)-AUG | Quarter frequency, anchored at the (end, beginning) of August      |
-    +------------+--------------------------------------------------------------------+
-    | Q(E,S)-SEP | Quarter frequency, anchored at the (end, beginning) of September   |
-    +------------+--------------------------------------------------------------------+
-    | Q(E,S)-OCT | Quarter frequency, anchored at the (end, beginning) of October     |
-    +------------+--------------------------------------------------------------------+
-    | Q(E,S)-NOV | Quarter frequency, anchored at the (end, beginning) of November    |
-    +------------+--------------------------------------------------------------------+
-    | Q(E,S)-DEC | Quarter frequency, anchored at the (end, beginning) of December    |
-    +------------+--------------------------------------------------------------------+
+    +----------+--------------------------------------------------------------------+
+    | Alias    | Description                                                        |
+    +==========+====================================================================+
+    | A(S)-JAN | Annual frequency, anchored at the end (or beginning) of January    |
+    +----------+--------------------------------------------------------------------+
+    | A(S)-FEB | Annual frequency, anchored at the end (or beginning) of February   |
+    +----------+--------------------------------------------------------------------+
+    | A(S)-MAR | Annual frequency, anchored at the end (or beginning) of March      |
+    +----------+--------------------------------------------------------------------+
+    | A(S)-APR | Annual frequency, anchored at the end (or beginning) of April      |
+    +----------+--------------------------------------------------------------------+
+    | A(S)-MAY | Annual frequency, anchored at the end (or beginning) of May        |
+    +----------+--------------------------------------------------------------------+
+    | A(S)-JUN | Annual frequency, anchored at the end (or beginning) of June       |
+    +----------+--------------------------------------------------------------------+
+    | A(S)-JUL | Annual frequency, anchored at the end (or beginning) of July       |
+    +----------+--------------------------------------------------------------------+
+    | A(S)-AUG | Annual frequency, anchored at the end (or beginning) of August     |
+    +----------+--------------------------------------------------------------------+
+    | A(S)-SEP | Annual frequency, anchored at the end (or beginning) of September  |
+    +----------+--------------------------------------------------------------------+
+    | A(S)-OCT | Annual frequency, anchored at the end (or beginning) of October    |
+    +----------+--------------------------------------------------------------------+
+    | A(S)-NOV | Annual frequency, anchored at the end (or beginning) of November   |
+    +----------+--------------------------------------------------------------------+
+    | A(S)-DEC | Annual frequency, anchored at the end (or beginning) of December   |
+    +----------+--------------------------------------------------------------------+
+    | Q(S)-JAN | Quarter frequency, anchored at the end (or beginning) of January   |
+    +----------+--------------------------------------------------------------------+
+    | Q(S)-FEB | Quarter frequency, anchored at the end (or beginning) of February  |
+    +----------+--------------------------------------------------------------------+
+    | Q(S)-MAR | Quarter frequency, anchored at the end (or beginning) of March     |
+    +----------+--------------------------------------------------------------------+
+    | Q(S)-APR | Quarter frequency, anchored at the end (or beginning) of April     |
+    +----------+--------------------------------------------------------------------+
+    | Q(S)-MAY | Quarter frequency, anchored at the end (or beginning) of May       |
+    +----------+--------------------------------------------------------------------+
+    | Q(S)-JUN | Quarter frequency, anchored at the end (or beginning) of June      |
+    +----------+--------------------------------------------------------------------+
+    | Q(S)-JUL | Quarter frequency, anchored at the end (or beginning) of July      |
+    +----------+--------------------------------------------------------------------+
+    | Q(S)-AUG | Quarter frequency, anchored at the end (or beginning) of August    |
+    +----------+--------------------------------------------------------------------+
+    | Q(S)-SEP | Quarter frequency, anchored at the end (or beginning) of September |
+    +----------+--------------------------------------------------------------------+
+    | Q(S)-OCT | Quarter frequency, anchored at the end (or beginning) of October   |
+    +----------+--------------------------------------------------------------------+
+    | Q(S)-NOV | Quarter frequency, anchored at the end (or beginning) of November  |
+    +----------+--------------------------------------------------------------------+
+    | Q(S)-DEC | Quarter frequency, anchored at the end (or beginning) of December  |
+    +----------+--------------------------------------------------------------------+
 
     Finally, the following calendar aliases are supported.
 
@@ -1174,9 +1007,7 @@ def cftime_range(
     This function returns a ``CFTimeIndex``, populated with ``cftime.datetime``
     objects associated with the specified calendar type, e.g.
 
-    >>> xr.date_range(
-    ...     start="2000", periods=6, freq="2MS", calendar="noleap", use_cftime=True
-    ... )
+    >>> xr.cftime_range(start="2000", periods=6, freq="2MS", calendar="noleap")
     CFTimeIndex([2000-01-01 00:00:00, 2000-03-01 00:00:00, 2000-05-01 00:00:00,
                  2000-07-01 00:00:00, 2000-09-01 00:00:00, 2000-11-01 00:00:00],
                 dtype='object', length=6, calendar='noleap', freq='2MS')
@@ -1187,97 +1018,48 @@ def cftime_range(
     <https://pandas.pydata.org/pandas-docs/stable/reference/api/pandas.date_range.html>`_
     for more examples of the behavior of ``date_range`` with each of the
     parameters.
+
+    See Also
+    --------
+    pandas.date_range
     """
-    emit_user_level_warning(
-        "cftime_range() is deprecated, please use xarray.date_range(..., use_cftime=True) instead.",
-        FutureWarning,
-    )
-
-    return date_range(
-        start=start,
-        end=end,
-        periods=periods,
-        freq=freq,
-        normalize=normalize,
-        name=name,
-        inclusive=inclusive,
-        calendar=calendar,
-        use_cftime=True,
-    )
-
-
-def _cftime_range(
-    start=None,
-    end=None,
-    periods=None,
-    freq=None,
-    normalize=False,
-    name=None,
-    inclusive: InclusiveOptions = "both",
-    calendar="standard",
-) -> CFTimeIndex:
-    """Return a fixed frequency CFTimeIndex.
-
-    Parameters
-    ----------
-    start : str or cftime.datetime, optional
-        Left bound for generating dates.
-    end : str or cftime.datetime, optional
-        Right bound for generating dates.
-    periods : int, optional
-        Number of periods to generate.
-    freq : str or None, default: "D"
-        Frequency strings can have multiples, e.g. "5h" and negative values, e.g. "-1D".
-    normalize : bool, default: False
-        Normalize start/end dates to midnight before generating date range.
-    name : str, default: None
-        Name of the resulting index
-    inclusive : {"both", "neither", "left", "right"}, default "both"
-        Include boundaries; whether to set each bound as closed or open.
-    calendar : str, default: "standard"
-        Calendar type for the datetimes.
-
-    Returns
-    -------
-    CFTimeIndex
-
-    Notes
-    -----
-    see cftime_range
-    """
-    if freq is None and any(arg is None for arg in [periods, start, end]):
-        freq = "D"
-
     # Adapted from pandas.core.indexes.datetimes._generate_range.
     if count_not_none(start, end, periods, freq) != 3:
         raise ValueError(
-            "Exactly three of 'start', 'end', 'periods', or 'freq' must be "
-            "specified to generate a date range. Note that 'freq' defaults to "
-            "'D' in the event that any of 'start', 'end', or 'periods' are "
-            "None."
+            "Of the arguments 'start', 'end', 'periods', and 'freq', three "
+            "must be specified at a time."
         )
 
-    start = _get_normalized_cfdate(start, calendar, normalize)
-    end = _get_normalized_cfdate(end, calendar, normalize)
+    if start is not None:
+        start = to_cftime_datetime(start, calendar)
+        start = _maybe_normalize_date(start, normalize)
+    if end is not None:
+        end = to_cftime_datetime(end, calendar)
+        end = _maybe_normalize_date(end, normalize)
 
     if freq is None:
-        dates = _generate_linear_date_range(start, end, periods)
+        dates = _generate_linear_range(start, end, periods)
     else:
-        dates = np.array(
-            list(_generate_linear_date_range_with_freq(start, end, periods, freq))
-        )
+        offset = to_offset(freq)
+        dates = np.array(list(_generate_range(start, end, periods, offset)))
 
-    if not TYPE_CHECKING and inclusive not in get_args(InclusiveOptions):
-        raise ValueError(
-            f"Argument `inclusive` must be either 'both', 'neither', "
-            f"'left', or 'right'.  Got {inclusive}."
-        )
+    left_closed = False
+    right_closed = False
 
-    if len(dates) and inclusive != "both":
-        if inclusive != "left" and dates[0] == start:
-            dates = dates[1:]
-        if inclusive != "right" and dates[-1] == end:
-            dates = dates[:-1]
+    if closed is None:
+        left_closed = True
+        right_closed = True
+    elif closed == "left":
+        left_closed = True
+    elif closed == "right":
+        right_closed = True
+    else:
+        raise ValueError("Closed must be either 'left', 'right' or None")
+
+    if not left_closed and len(dates) and start is not None and dates[0] == start:
+        dates = dates[1:]
+    if not right_closed and len(dates) and end is not None and dates[-1] == end:
+        dates = dates[:-1]
 
     return CFTimeIndex(dates, name=name)
 
@@ -1286,12 +1068,11 @@ def date_range(
     start=None,
     end=None,
     periods=None,
-    freq=None,
+    freq="D",
     tz=None,
     normalize=False,
     name=None,
-    inclusive: InclusiveOptions = "both",
-    unit: PDDatetimeUnitOptions = "ns",
+    closed=None,
     calendar="standard",
     use_cftime=None,
 ):
@@ -1309,7 +1090,7 @@ def date_range(
     periods : int, optional
         Number of periods to generate.
     freq : str or None, default: "D"
-        Frequency strings can have multiples, e.g. "5h" and negative values, e.g. "-1D".
+        Frequency strings can have multiples, e.g. "5H".
     tz : str or tzinfo, optional
         Time zone name for returning localized DatetimeIndex, for example
         'Asia/Hong_Kong'. By default, the resulting DatetimeIndex is
@@ -1318,179 +1099,35 @@ def date_range(
         Normalize start/end dates to midnight before generating date range.
     name : str, default: None
         Name of the resulting index
-    inclusive : {"both", "neither", "left", "right"}, default: "both"
-        Include boundaries; whether to set each bound as closed or open.
-
-        .. versionadded:: 2023.02.0
-    unit : {"s", "ms", "us", "ns"}, default "ns"
-        Specify the desired resolution of the result.
-
-        .. versionadded:: 2024.12.0
+    closed : {"left", "right"} or None, default: None
+        Make the interval closed with respect to the given frequency to the
+        "left", "right", or both sides (None).
     calendar : str, default: "standard"
         Calendar type for the datetimes.
     use_cftime : boolean, optional
         If True, always return a CFTimeIndex.
         If False, return a pd.DatetimeIndex if possible or raise a ValueError.
         If None (default), return a pd.DatetimeIndex if possible,
-        otherwise return a CFTimeIndex. Overridden to False if `tz` is not None.
+        otherwise return a CFTimeIndex. Defaults to False if `tz` is not None.
 
     Returns
     -------
     CFTimeIndex or pd.DatetimeIndex
 
-    See Also
+    See also
     --------
     pandas.date_range
     cftime_range
     date_range_like
-
-    Notes
-    -----
-    When ``use_cftime=True``, or a calendar other than "standard", "gregorian",
-    or "proleptic_gregorian" is provided, this function is an analog of ``pandas.date_range``
-    for use in generating sequences of ``cftime.datetime`` objects.  It supports most of the
-    features of ``pandas.date_range`` (e.g. specifying how the index is
-    ``closed`` on either side, or whether or not to ``normalize`` the start and
-    end bounds); however, there are some notable exceptions:
-
-    - You cannot specify a ``tz`` (time zone) argument.
-    - Start or end dates specified as partial-datetime strings must use the
-      `ISO-8601 format <https://en.wikipedia.org/wiki/ISO_8601>`_.
-    - It supports many, but not all, frequencies supported by
-      ``pandas.date_range``.  For example it does not currently support any of
-      the business-related or semi-monthly frequencies.
-    - Compound sub-monthly frequencies are not supported, e.g. '1H1min', as
-      these can easily be written in terms of the finest common resolution,
-      e.g. '61min'.
-
-    Valid simple frequency strings for use with ``cftime``-calendars include
-    any multiples of the following.
-
-    +--------+--------------------------+
-    | Alias  | Description              |
-    +========+==========================+
-    | YE     | Year-end frequency       |
-    +--------+--------------------------+
-    | YS     | Year-start frequency     |
-    +--------+--------------------------+
-    | QE     | Quarter-end frequency    |
-    +--------+--------------------------+
-    | QS     | Quarter-start frequency  |
-    +--------+--------------------------+
-    | ME     | Month-end frequency      |
-    +--------+--------------------------+
-    | MS     | Month-start frequency    |
-    +--------+--------------------------+
-    | D      | Day frequency            |
-    +--------+--------------------------+
-    | h      | Hour frequency           |
-    +--------+--------------------------+
-    | min    | Minute frequency         |
-    +--------+--------------------------+
-    | s      | Second frequency         |
-    +--------+--------------------------+
-    | ms     | Millisecond frequency    |
-    +--------+--------------------------+
-    | us     | Microsecond frequency    |
-    +--------+--------------------------+
-
-    Any multiples of the following anchored offsets are also supported.
-
-    +------------+--------------------------------------------------------------------+
-    | Alias      | Description                                                        |
-    +============+====================================================================+
-    | Y(E,S)-JAN | Annual frequency, anchored at the (end, beginning) of January      |
-    +------------+--------------------------------------------------------------------+
-    | Y(E,S)-FEB | Annual frequency, anchored at the (end, beginning) of February     |
-    +------------+--------------------------------------------------------------------+
-    | Y(E,S)-MAR | Annual frequency, anchored at the (end, beginning) of March        |
-    +------------+--------------------------------------------------------------------+
-    | Y(E,S)-APR | Annual frequency, anchored at the (end, beginning) of April        |
-    +------------+--------------------------------------------------------------------+
-    | Y(E,S)-MAY | Annual frequency, anchored at the (end, beginning) of May          |
-    +------------+--------------------------------------------------------------------+
-    | Y(E,S)-JUN | Annual frequency, anchored at the (end, beginning) of June         |
-    +------------+--------------------------------------------------------------------+
-    | Y(E,S)-JUL | Annual frequency, anchored at the (end, beginning) of July         |
-    +------------+--------------------------------------------------------------------+
-    | Y(E,S)-AUG | Annual frequency, anchored at the (end, beginning) of August       |
-    +------------+--------------------------------------------------------------------+
-    | Y(E,S)-SEP | Annual frequency, anchored at the (end, beginning) of September    |
-    +------------+--------------------------------------------------------------------+
-    | Y(E,S)-OCT | Annual frequency, anchored at the (end, beginning) of October      |
-    +------------+--------------------------------------------------------------------+
-    | Y(E,S)-NOV | Annual frequency, anchored at the (end, beginning) of November     |
-    +------------+--------------------------------------------------------------------+
-    | Y(E,S)-DEC | Annual frequency, anchored at the (end, beginning) of December     |
-    +------------+--------------------------------------------------------------------+
-    | Q(E,S)-JAN | Quarter frequency, anchored at the (end, beginning) of January     |
-    +------------+--------------------------------------------------------------------+
-    | Q(E,S)-FEB | Quarter frequency, anchored at the (end, beginning) of February    |
-    +------------+--------------------------------------------------------------------+
-    | Q(E,S)-MAR | Quarter frequency, anchored at the (end, beginning) of March       |
-    +------------+--------------------------------------------------------------------+
-    | Q(E,S)-APR | Quarter frequency, anchored at the (end, beginning) of April       |
-    +------------+--------------------------------------------------------------------+
-    | Q(E,S)-MAY | Quarter frequency, anchored at the (end, beginning) of May         |
-    +------------+--------------------------------------------------------------------+
-    | Q(E,S)-JUN | Quarter frequency, anchored at the (end, beginning) of June        |
-    +------------+--------------------------------------------------------------------+
-    | Q(E,S)-JUL | Quarter frequency, anchored at the (end, beginning) of July        |
-    +------------+--------------------------------------------------------------------+
-    | Q(E,S)-AUG | Quarter frequency, anchored at the (end, beginning) of August      |
-    +------------+--------------------------------------------------------------------+
-    | Q(E,S)-SEP | Quarter frequency, anchored at the (end, beginning) of September   |
-    +------------+--------------------------------------------------------------------+
-    | Q(E,S)-OCT | Quarter frequency, anchored at the (end, beginning) of October     |
-    +------------+--------------------------------------------------------------------+
-    | Q(E,S)-NOV | Quarter frequency, anchored at the (end, beginning) of November    |
-    +------------+--------------------------------------------------------------------+
-    | Q(E,S)-DEC | Quarter frequency, anchored at the (end, beginning) of December    |
-    +------------+--------------------------------------------------------------------+
-
-    Finally, the following calendar aliases are supported.
-
-    +--------------------------------+---------------------------------------+----------------------------+
-    | Alias                          | Date type                             | Available use_cftime=False |
-    +================================+=======================================+============================+
-    | standard, gregorian            | ``cftime.DatetimeGregorian``          | True                       |
-    +--------------------------------+---------------------------------------+----------------------------+
-    | proleptic_gregorian            | ``cftime.DatetimeProlepticGregorian`` | True                       |
-    +--------------------------------+---------------------------------------+----------------------------+
-    | noleap, 365_day                | ``cftime.DatetimeNoLeap``             | False                      |
-    +--------------------------------+---------------------------------------+----------------------------+
-    | all_leap, 366_day              | ``cftime.DatetimeAllLeap``            | False                      |
-    +--------------------------------+---------------------------------------+----------------------------+
-    | 360_day                        | ``cftime.Datetime360Day``             | False                      |
-    +--------------------------------+---------------------------------------+----------------------------+
-    | julian                         | ``cftime.DatetimeJulian``             | False                      |
-    +--------------------------------+---------------------------------------+----------------------------+
-
-    As in the standard pandas function, exactly three of ``start``, ``end``,
-    ``periods``, or ``freq`` are required to generate a date range. Note that
-    ``freq`` defaults to ``"D"`` in the event that any of ``start``, ``end``,
-    or ``periods`` are set to ``None``. See :py:func:`pandas.date_range`.
-    for more examples of the behavior of ``date_range`` with each of the
-    parameters.
-
-    Examples
-    --------
-    This function returns a ``CFTimeIndex``, populated with ``cftime.datetime``
-    objects associated with the specified calendar type, e.g.
-
-    >>> xr.date_range(
-    ...     start="2000", periods=6, freq="2MS", calendar="noleap", use_cftime=True
-    ... )
-    CFTimeIndex([2000-01-01 00:00:00, 2000-03-01 00:00:00, 2000-05-01 00:00:00,
-                 2000-07-01 00:00:00, 2000-09-01 00:00:00, 2000-11-01 00:00:00],
-                dtype='object', length=6, calendar='noleap', freq='2MS')
     """
+    from .times import _is_standard_calendar
+
     if tz is not None:
         use_cftime = False
 
     if _is_standard_calendar(calendar) and use_cftime is not True:
         try:
-            return pd.date_range(  # type: ignore[call-overload,unused-ignore]
+            return pd.date_range(
                 start=start,
                 end=end,
                 periods=periods,
@@ -1498,8 +1135,7 @@ def date_range(
                 tz=tz,
                 normalize=normalize,
                 name=name,
-                inclusive=inclusive,
-                unit=unit,
+                closed=closed,
             )
         except pd.errors.OutOfBoundsDatetime as err:
             if use_cftime is False:
@@ -1511,22 +1147,21 @@ def date_range(
             f"Invalid calendar {calendar} for pandas DatetimeIndex, try using `use_cftime=True`."
         )
 
-    return _cftime_range(
+    return cftime_range(
         start=start,
         end=end,
         periods=periods,
         freq=freq,
         normalize=normalize,
         name=name,
-        inclusive=inclusive,
+        closed=closed,
         calendar=calendar,
     )
 
 
 def date_range_like(source, calendar, use_cftime=None):
-    """Generate a datetime array like another one, but in a different calendar.
-
-    The generated array has the same frequency, start and end as `source`.
+    """Generate a datetime array with the same frequency, start and end as
+    another one, but in a different calendar.
 
     Parameters
     ----------
@@ -1550,12 +1185,13 @@ def date_range_like(source, calendar, use_cftime=None):
         last day of the month. Then the output range will also end on the last
         day of the month in the new calendar.
     """
-    from xarray.coding.frequencies import infer_freq
-    from xarray.core.dataarray import DataArray
+    from ..core.dataarray import DataArray
+    from .frequencies import infer_freq
 
-    if not isinstance(source, pd.DatetimeIndex | CFTimeIndex) and (
-        (isinstance(source, DataArray) and (source.ndim != 1))
-        or not _contains_datetime_like_objects(source.variable)
+    if not isinstance(source, (pd.DatetimeIndex, CFTimeIndex)) and (
+        isinstance(source, DataArray)
+        and (source.ndim != 1)
+        or not _contains_datetime_like_objects(source)
     ):
         raise ValueError(
             "'source' must be a 1D array of datetime objects for inferring its range."
@@ -1571,20 +1207,16 @@ def date_range_like(source, calendar, use_cftime=None):
 
     source_start = source.values.min()
     source_end = source.values.max()
-
-    freq_as_offset = to_offset(freq)
-    if freq_as_offset.n < 0:
-        source_start, source_end = source_end, source_start
-
     if is_np_datetime_like(source.dtype):
         # We want to use datetime fields (datetime64 object don't have them)
         source_calendar = "standard"
-        source_start = default_precision_timestamp(source_start)
-        source_end = default_precision_timestamp(source_end)
-    elif isinstance(source, CFTimeIndex):
-        source_calendar = source.calendar
-    else:  # DataArray
-        source_calendar = source.dt.calendar
+        source_start = pd.Timestamp(source_start)
+        source_end = pd.Timestamp(source_end)
+    else:
+        if isinstance(source, CFTimeIndex):
+            source_calendar = source.calendar
+        else:  # DataArray
+            source_calendar = source.dt.calendar
 
     if calendar == source_calendar and is_np_datetime_like(source.dtype) ^ use_cftime:
         return source
@@ -1594,18 +1226,10 @@ def date_range_like(source, calendar, use_cftime=None):
     end = convert_time_or_go_back(source_end, date_type)
 
     # For the cases where the source ends on the end of the month, we expect the same in the new calendar.
-    if isinstance(source_end, pd.Timestamp):
-        source_end_days_in_month = source_end.days_in_month
-    else:
-        source_end_days_in_month = source_end.daysinmonth
-    if isinstance(end, pd.Timestamp):
-        end_days_in_month = end.days_in_month
-    else:
-        end_days_in_month = end.daysinmonth
-    if source_end.day == source_end_days_in_month and isinstance(
-        freq_as_offset, YearEnd | QuarterEnd | MonthEnd | Day
+    if source_end.day == source_end.daysinmonth and isinstance(
+        to_offset(freq), (YearEnd, QuarterEnd, MonthEnd, Day)
     ):
-        end = end.replace(day=end_days_in_month)
+        end = end.replace(day=end.daysinmonth)
 
     return date_range(
         start=start.isoformat(),

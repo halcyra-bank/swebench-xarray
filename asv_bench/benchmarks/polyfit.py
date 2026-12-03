@@ -1,9 +1,8 @@
 import numpy as np
-from asv_runner.benchmarks.mark import parameterize
 
 import xarray as xr
 
-from . import randn, requires_dask
+from . import parameterized, randn, requires_dask
 
 NDEGS = (2, 5, 20)
 NX = (10**2, 10**6)
@@ -19,13 +18,13 @@ class Polyval:
             for ndeg in NDEGS
         }
 
-    @parameterize({"nx": NX, "ndeg": NDEGS})
+    @parameterized(["nx", "ndeg"], [NX, NDEGS])
     def time_polyval(self, nx, ndeg):
         x = self.xs[nx]
         c = self.coeffs[ndeg]
         xr.polyval(x, c).compute()
 
-    @parameterize({"nx": NX, "ndeg": NDEGS})
+    @parameterized(["nx", "ndeg"], [NX, NDEGS])
     def peakmem_polyval(self, nx, ndeg):
         x = self.xs[nx]
         c = self.coeffs[ndeg]

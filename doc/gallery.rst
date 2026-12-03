@@ -3,7 +3,7 @@ Gallery
 
 Here's a list of examples on how to use xarray. We will be adding more examples soon.
 Contributions are highly welcomed and appreciated. So, if you are interested in contributing, please consult the
-:ref:`contributing` guide.
+:doc:`contributing` guide.
 
 
 
@@ -24,6 +24,7 @@ Notebook Examples
     examples/visualization_gallery
     examples/ROMS_ocean_model
     examples/ERA5-GRIB-example
+    examples/apply_ufunc_vectorize_1d
     examples/blank_template
 
 

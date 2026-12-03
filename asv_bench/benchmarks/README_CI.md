@@ -10,12 +10,12 @@ The `asv` suite can be run for any PR on GitHub Actions (check workflow `.github
 
 We use `asv continuous` to run the job, which runs a relative performance measurement. This means that there's no state to be saved and that regressions are only caught in terms of performance ratio (absolute numbers are available but they are not useful since we do not use stable hardware over time). `asv continuous` will:
 
-- Compile `scikit-image` for _both_ commits. We use `ccache` to speed up the process, and `mamba` is used to create the build environments.
-- Run the benchmark suite for both commits, _twice_ (since `processes=2` by default).
-- Generate a report table with performance ratios:
-  - `ratio=1.0` -> performance didn't change.
-  - `ratio<1.0` -> PR made it slower.
-  - `ratio>1.0` -> PR made it faster.
+* Compile `scikit-image` for _both_ commits. We use `ccache` to speed up the process, and `mamba` is used to create the build environments.
+* Run the benchmark suite for both commits, _twice_  (since `processes=2` by default).
+* Generate a report table with performance ratios:
+    * `ratio=1.0` -> performance didn't change.
+    * `ratio<1.0` -> PR made it slower.
+    * `ratio>1.0` -> PR made it faster.
 
 Due to the sensitivity of the test, we cannot guarantee that false positives are not produced. In practice, values between `(0.7, 1.5)` are to be considered part of the measurement noise. When in doubt, running the benchmark suite one more time will provide more information about the test being a false positive or not.
 
@@ -30,12 +30,12 @@ Due to the sensitivity of the test, we cannot guarantee that false positives are
 
 The CI job will also generate an artifact. This is the `.asv/results` directory compressed in a zip file. Its contents include:
 
-- `fv-xxxxx-xx/`. A directory for the machine that ran the suite. It contains three files:
-  - `<baseline>.json`, `<contender>.json`: the benchmark results for each commit, with stats.
-  - `machine.json`: details about the hardware.
-- `benchmarks.json`: metadata about the current benchmark suite.
-- `benchmarks.log`: the CI logs for this run.
-- This README.
+* `fv-xxxxx-xx/`. A directory for the machine that ran the suite. It contains three files:
+    * `<baseline>.json`, `<contender>.json`: the benchmark results for each commit, with stats.
+    * `machine.json`: details about the hardware.
+* `benchmarks.json`: metadata about the current benchmark suite.
+* `benchmarks.log`: the CI logs for this run.
+* This README.
 
 ## Re-running the analysis
 
@@ -108,30 +108,15 @@ benchmark_transform_warp.WarpSuite.time_to_float64 [fv-az95-499/conda-py3.7-cyth
 
 ## Other details
 
-### Parameterizing and skipping benchmarks
+### Skipping slow or demanding tests
 
-Benchmarks are parameterized and skipped with the decorators from [`asv_runner.benchmarks.mark`](https://asv.readthedocs.io/en/latest/writing_benchmarks.html#skipping-benchmarks):
+To minimize the time required to run the full suite, we trimmed the parameter matrix in some cases and, in others, directly skipped tests that ran for too long or require too much memory. Unlike `pytest`, `asv` does not have a notion of marks. However, you can `raise NotImplementedError` in the setup step to skip a test. In that vein, a new private function is defined at `benchmarks.__init__`: `_skip_slow`. This will check if the `ASV_SKIP_SLOW` environment variable has been defined. If set to `1`, it will raise `NotImplementedError` and skip the test. To implement this behavior in other tests, you can add the following attribute:
 
 ```python
-from asv_runner.benchmarks.mark import parameterize, skip_for_params
+from . import _skip_slow  # this function is defined in benchmarks.__init__
 
-
-@skip_for_params([("cumsum", 2)])
-@parameterize({"method": ("sum", "cumsum"), "ndim": (1, 2)})
-def time_something(method, ndim):
+def time_something_slow():
     pass
+
+time_something.setup = _skip_slow
 ```
-
-To minimize the time required to run the full suite, we trimmed the parameter matrix in some cases and, in others, skipped benchmarks that ran for too long or require too much memory. The `skip_slow` decorator defined in `benchmarks.__init__` skips a benchmark function, or all benchmarks of a class, if the `ASV_SKIP_SLOW` environment variable is set to `1` (as in CI):
-
-```python
-from . import skip_slow  # this function is defined in benchmarks.__init__
-
-
-@skip_slow
-class SomethingSlow:
-    def time_something(self):
-        pass
-```
-
-These decorators are evaluated once, when asv discovers the benchmarks, not for every benchmarked commit. Skips that depend on the benchmarked version of xarray (e.g. a method that doesn't exist in older releases) or on the parameters at runtime still have to `raise NotImplementedError` in `setup`.

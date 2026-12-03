@@ -9,9 +9,7 @@ import pandas as pd
 import pytest
 
 import xarray as xr
-from xarray.coding import cftimeindex
 from xarray.coding.cftimeindex import CFTimeIndex
-from xarray.core import indexes
 from xarray.core.indexes import (
     Hashable,
     Index,
@@ -19,12 +17,12 @@ from xarray.core.indexes import (
     PandasIndex,
     PandasMultiIndex,
     _asarray_tuplesafe,
-    is_full_ordered_product,
     safe_cast_to_index,
 )
 from xarray.core.variable import IndexVariable, Variable
-from xarray.tests import assert_array_equal, assert_identical, requires_cftime
-from xarray.tests.test_coding_times import _all_cftime_date_types
+
+from . import assert_array_equal, assert_identical, requires_cftime
+from .test_coding_times import _all_cftime_date_types
 
 
 def test_asarray_tuplesafe() -> None:
@@ -149,11 +147,6 @@ class TestPandasIndex:
             PandasIndex.from_variables({"x": var, "foo": var2}, options={})
 
         with pytest.raises(
-            ValueError, match=r".*cannot set a PandasIndex.*scalar variable.*"
-        ):
-            PandasIndex.from_variables({"foo": xr.Variable((), 1)}, options={})
-
-        with pytest.raises(
             ValueError, match=r".*only accepts a 1-dimensional variable.*"
         ):
             PandasIndex.from_variables({"foo": var2}, options={})
@@ -182,6 +175,7 @@ class TestPandasIndex:
 
     @pytest.mark.parametrize("dtype", [str, bytes])
     def test_concat_str_dtype(self, dtype) -> None:
+
         a = PandasIndex(np.array(["a"], dtype=dtype), "x", coord_dtype=dtype)
         b = PandasIndex(np.array(["b"], dtype=dtype), "x", coord_dtype=dtype)
         expected = PandasIndex(
@@ -253,21 +247,6 @@ class TestPandasIndex:
 
         actual = index.sel({"x": index.to_pandas_index().to_numpy()[1]})
         assert actual.dim_indexers == expected_dim_indexers
-
-    @pytest.mark.parametrize("unit", ["s", "ms", "us"])
-    def test_sel_datetime_coarse_unit_outside_nanosecond_range(self, unit) -> None:
-        # GH#10975: pandas parses string slice bounds at nanosecond resolution
-        # and raises for dates past 2262, even for a datetime64[s] index.
-        values = np.arange("2390-01", "2410-01", dtype="datetime64[M]").astype(
-            f"datetime64[{unit}]"
-        )
-        da = xr.DataArray(np.arange(values.size), dims="x", coords={"x": values})
-        actual = da.sel(x=slice("2400-01-01", "2402-01-01"))
-        expected = values[
-            (values >= np.datetime64("2400-01-01", unit))
-            & (values <= np.datetime64("2402-01-01", unit))
-        ]
-        np.testing.assert_array_equal(actual.x.values, expected)
 
     def test_sel_unsorted_datetime_index_raises(self) -> None:
         index = PandasIndex(pd.to_datetime(["2001", "2000", "2002"]), "x")
@@ -364,13 +343,13 @@ class TestPandasMultiIndex:
             "bar": bar_data.dtype,
         }
 
-        with pytest.raises(ValueError, match=r".*conflicting multi-index level name.*"):
+        with pytest.raises(ValueError, match=".*conflicting multi-index level name.*"):
             PandasMultiIndex(pd_idx, "foo")
 
         # default level names
         pd_idx = pd.MultiIndex.from_arrays([foo_data, bar_data])
         index = PandasMultiIndex(pd_idx, "x")
-        assert list(index.index.names) == ["x_level_0", "x_level_1"]
+        assert index.index.names == ("x_level_0", "x_level_1")
 
     def test_from_variables(self) -> None:
         v_level1 = xr.Variable(
@@ -388,7 +367,7 @@ class TestPandasMultiIndex:
         assert index.dim == "x"
         assert index.index.equals(expected_idx)
         assert index.index.name == "x"
-        assert list(index.index.names) == ["level1", "level2"]
+        assert index.index.names == ["level1", "level2"]
 
         var = xr.Variable(("x", "y"), [[1, 2, 3], [4, 5, 6]])
         with pytest.raises(
@@ -428,15 +407,12 @@ class TestPandasMultiIndex:
             "y": xr.Variable("y", pd.Index([1, 3, 2])),
         }
 
-        index_xr = PandasMultiIndex.stack(prod_vars, "z")
+        index = PandasMultiIndex.stack(prod_vars, "z")
 
-        assert index_xr.dim == "z"
-        index_pd = index_xr.index
-        assert isinstance(index_pd, pd.MultiIndex)
-        # TODO: change to tuple when pandas 3 is minimum
-        assert list(index_pd.names) == ["x", "y"]
+        assert index.dim == "z"
+        assert index.index.names == ["x", "y"]
         np.testing.assert_array_equal(
-            index_pd.codes, [[0, 0, 0, 1, 1, 1], [0, 1, 2, 0, 1, 2]]
+            index.index.codes, [[0, 0, 0, 1, 1, 1], [0, 1, 2, 0, 1, 2]]
         )
 
         with pytest.raises(
@@ -447,35 +423,19 @@ class TestPandasMultiIndex:
                 "z",
             )
 
-    @pytest.mark.parametrize("dim", ["", False, 0], ids=["empty_str", "false", "zero"])
-    def test_stack_falsy_level_names(self, dim: Hashable) -> None:
-        # falsy names are valid hashables and must not be replaced by a
-        # synthetic "<dim>_level_<i>" name, see GH9969
-        prod_vars = {
-            dim: xr.Variable((dim,), pd.Index(["b", "a"])),
-            "y": xr.Variable("y", pd.Index([1, 2])),
-        }
-
-        index_xr = PandasMultiIndex.stack(prod_vars, "z")
-
-        assert list(index_xr.index.names) == [dim, "y"]
-        assert set(index_xr.create_variables()) == {"z", dim, "y"}
-
     def test_stack_non_unique(self) -> None:
         prod_vars = {
             "x": xr.Variable("x", pd.Index(["b", "a"]), attrs={"foo": "bar"}),
             "y": xr.Variable("y", pd.Index([1, 1, 2])),
         }
 
-        index_xr = PandasMultiIndex.stack(prod_vars, "z")
-        index_pd = index_xr.index
-        assert isinstance(index_pd, pd.MultiIndex)
+        index = PandasMultiIndex.stack(prod_vars, "z")
 
         np.testing.assert_array_equal(
-            index_pd.codes, [[0, 0, 0, 1, 1, 1], [0, 0, 1, 0, 0, 1]]
+            index.index.codes, [[0, 0, 0, 1, 1, 1], [0, 0, 1, 0, 0, 1]]
         )
-        np.testing.assert_array_equal(index_pd.levels[0], ["b", "a"])
-        np.testing.assert_array_equal(index_pd.levels[1], [1, 2])
+        np.testing.assert_array_equal(index.index.levels[0], ["b", "a"])
+        np.testing.assert_array_equal(index.index.levels[1], [1, 2])
 
     def test_unstack(self) -> None:
         pd_midx = pd.MultiIndex.from_product(
@@ -488,15 +448,6 @@ class TestPandasMultiIndex:
         assert new_indexes["one"].equals(PandasIndex(["a", "b"], "one"))
         assert new_indexes["two"].equals(PandasIndex([1, 2, 3], "two"))
         assert new_pd_idx.equals(pd_midx)
-
-    def test_unstack_requires_unique(self) -> None:
-        pd_midx = pd.MultiIndex.from_product([["a", "a"], [1, 2]], names=["one", "two"])
-        index = PandasMultiIndex(pd_midx, "x")
-
-        with pytest.raises(
-            ValueError, match="Cannot unstack MultiIndex containing duplicates"
-        ):
-            index.unstack()
 
     def test_create_variables(self) -> None:
         foo_data = np.array([0, 0, 1], dtype="int64")
@@ -533,13 +484,9 @@ class TestPandasMultiIndex:
             index.sel({"x": 0})
         with pytest.raises(ValueError, match=r"cannot provide labels for both.*"):
             index.sel({"one": 0, "x": "a"})
-        with pytest.raises(
-            ValueError,
-            match=r"multi-index level names \('three',\) not found in indexes",
-        ):
+        with pytest.raises(ValueError, match=r"invalid multi-index level names"):
             index.sel({"x": {"three": 0}})
-        # pandas < 3.1 raises an IndexError, later versions a KeyError
-        with pytest.raises((IndexError, KeyError)):
+        with pytest.raises(IndexError):
             index.sel({"x": (slice(None), 1, "no_level")})
 
     def test_join(self):
@@ -569,12 +516,12 @@ class TestPandasMultiIndex:
         assert new_index is index
 
         new_index = index.rename({"two": "three"}, {})
-        assert list(new_index.index.names) == ["one", "three"]
+        assert new_index.index.names == ["one", "three"]
         assert new_index.dim == "x"
         assert new_index.level_coords_dtype == {"one": "<U1", "three": np.int32}
 
         new_index = index.rename({}, {"x": "y"})
-        assert list(new_index.index.names) == ["one", "two"]
+        assert new_index.index.names == ["one", "two"]
         assert new_index.dim == "y"
         assert new_index.level_coords_dtype == level_coords_dtype
 
@@ -637,9 +584,7 @@ class TestIndexes:
 
         _, variables = indexes_and_vars
 
-        index_type = Index if isinstance(x_idx, Index) else pd.Index
-
-        return Indexes(indexes, variables, index_type=index_type)
+        return Indexes(indexes, variables)
 
     def test_interface(self, unique_indexes, indexes) -> None:
         x_idx = unique_indexes[0]
@@ -669,10 +614,10 @@ class TestIndexes:
         }
         assert indexes.get_all_coords("one") == expected
 
-        with pytest.raises(ValueError, match=r"errors must be.*"):
+        with pytest.raises(ValueError, match="errors must be.*"):
             indexes.get_all_coords("x", errors="invalid")
 
-        with pytest.raises(ValueError, match=r"no index found.*"):
+        with pytest.raises(ValueError, match="no index found.*"):
             indexes.get_all_coords("no_coord")
 
         assert indexes.get_all_coords("no_coord", errors="ignore") == {}
@@ -700,38 +645,32 @@ class TestIndexes:
     def test_to_pandas_indexes(self, indexes) -> None:
         pd_indexes = indexes.to_pandas_indexes()
         assert isinstance(pd_indexes, Indexes)
-        assert all(isinstance(idx, pd.Index) for idx in pd_indexes.values())
+        assert all([isinstance(idx, pd.Index) for idx in pd_indexes.values()])
         assert indexes.variables == pd_indexes.variables
 
     def test_copy_indexes(self, indexes) -> None:
         copied, index_vars = indexes.copy_indexes()
 
         assert copied.keys() == indexes.keys()
-        for new, original in zip(copied.values(), indexes.values(), strict=True):
+        for new, original in zip(copied.values(), indexes.values()):
             assert new.equals(original)
         # check unique index objects preserved
         assert copied["z"] is copied["one"] is copied["two"]
 
         assert index_vars.keys() == indexes.variables.keys()
-        for new, original in zip(
-            index_vars.values(), indexes.variables.values(), strict=True
-        ):
+        for new, original in zip(index_vars.values(), indexes.variables.values()):
             assert_identical(new, original)
 
 
-def test_safe_cast_to_index() -> None:
+def test_safe_cast_to_index():
     dates = pd.date_range("2000-01-01", periods=10)
     x = np.arange(5)
     td = x * np.timedelta64(1, "D")
-    struct = np.array([(1, "a"), (2, "b")], dtype=[("x", int), ("y", "U1")])
-    big_endian = np.arange(3, dtype=">i2")
     for expected, array in [
         (dates, dates.values),
         (pd.Index(x, dtype=object), x.astype(object)),
         (pd.Index(td), td),
         (pd.Index(td, dtype=object), td.astype(object)),
-        (pd.Index(struct.astype(object)), struct),
-        (pd.Index(big_endian.astype("=i2")), big_endian),
     ]:
         actual = safe_cast_to_index(array)
         assert_array_equal(expected, actual)
@@ -759,125 +698,3 @@ def test_safe_cast_to_index_datetime_datetime():
     actual = safe_cast_to_index(np.array(dates))
     assert_array_equal(expected, actual)
     assert isinstance(actual, pd.Index)
-
-
-def test_safe_cast_to_index_does_not_import_missing_cftime(monkeypatch) -> None:
-    original_module_available = indexes.utils.module_available
-    original_attempt_import = cftimeindex.attempt_import
-
-    def mock_cftime_not_available(module: str, minversion: str | None = None) -> bool:
-        if module == "cftime":
-            return False
-        return original_module_available(module, minversion)
-
-    cftime_imports = 0
-
-    def cftime_import_counter(module: str):
-        nonlocal cftime_imports
-        if module == "cftime":
-            cftime_imports += 1
-        return original_attempt_import(module)
-
-    monkeypatch.setattr(indexes.utils, "module_available", mock_cftime_not_available)
-    monkeypatch.setattr(cftimeindex, "attempt_import", cftime_import_counter)
-
-    values = np.array(["a", "b", "c"], dtype=object)
-    for _ in range(3):
-        safe_cast_to_index(values)
-
-    # module_available returns False, so import should not be attempted
-    assert cftime_imports == 0
-
-
-@pytest.mark.parametrize("dtype", ["int32", "float32"])
-def test_restore_dtype_on_multiindexes(dtype: str) -> None:
-    foo = xr.Dataset(coords={"bar": ("bar", np.array([0, 1], dtype=dtype))})
-    foo = foo.stack(baz=("bar",))
-    assert str(foo["bar"].values.dtype) == dtype
-
-
-class IndexWithExtraVariables(Index):
-    @classmethod
-    def from_variables(cls, variables, *, options=None):
-        return cls()
-
-    def create_variables(self, variables=None):
-        if variables is None:
-            # For Coordinates.from_xindex(), return all variables the index can create
-            return {
-                "time": Variable(dims=("time",), data=[1, 2, 3]),
-                "valid_time": Variable(
-                    dims=("time",),
-                    data=[2, 3, 4],  # time + 1
-                    attrs={"description": "time + 1"},
-                ),
-            }
-
-        result = dict(variables)
-        if "time" in variables:
-            result["valid_time"] = Variable(
-                dims=("time",),
-                data=variables["time"].data + 1,
-                attrs={"description": "time + 1"},
-            )
-        return result
-
-
-def test_set_xindex_with_extra_variables() -> None:
-    """Test that set_xindex raises an error when custom index creates extra variables."""
-    ds = xr.Dataset(coords={"time": [1, 2, 3]}).reset_index("time")
-
-    # Test that set_xindex raises error for extra variables
-    with pytest.raises(ValueError, match="extra variables 'valid_time'"):
-        ds.set_xindex("time", IndexWithExtraVariables)
-
-
-def test_set_xindex_factory_method_pattern() -> None:
-    ds = xr.Dataset(coords={"time": [1, 2, 3]}).reset_index("time")
-
-    # Test the recommended factory method pattern
-    coord_vars = {"time": ds._variables["time"]}
-    index = IndexWithExtraVariables.from_variables(coord_vars)
-    coords = xr.Coordinates.from_xindex(index)
-    result = ds.assign_coords(coords)
-
-    assert "time" in result.variables
-    assert "valid_time" in result.variables
-    assert_array_equal(result.valid_time.data, result.time.data + 1)
-
-
-@pytest.mark.parametrize(
-    ("index", "expected"),
-    [
-        pytest.param(
-            pd.MultiIndex.from_product([[0, 1, 2], ["a", "b"], [3, 4]]),
-            True,
-            id="product",
-        ),
-        pytest.param(
-            pd.MultiIndex(
-                levels=[[2, 1, 0], ["b", "a"]],
-                codes=[[0, 0, 1, 1, 2, 2], [0, 1, 0, 1, 0, 1]],
-            ),
-            True,
-            id="product-unsorted-levels",
-        ),
-        pytest.param(
-            pd.MultiIndex.from_product([[0, 1], ["a", "b"]])[::-1],
-            False,
-            id="reversed",
-        ),
-        pytest.param(
-            pd.MultiIndex.from_tuples([(0, "a"), (0, "b"), (1, "a")]),
-            False,
-            id="missing",
-        ),
-        pytest.param(
-            pd.MultiIndex.from_tuples([(0, "a"), (0, "b"), (1, "a"), (1, np.nan)]),
-            False,
-            id="nan-label",
-        ),
-    ],
-)
-def test_is_full_ordered_product(index: pd.MultiIndex, expected: bool) -> None:
-    assert is_full_ordered_product(index) is expected

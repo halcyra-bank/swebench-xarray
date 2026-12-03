@@ -1,87 +1,37 @@
 from __future__ import annotations
 
-from collections.abc import Iterable
-from types import EllipsisType
-from typing import Any
+from typing import Any, Iterable
 
 import numpy as np
-import pandas as pd
 import pytest
 
 import xarray as xr
 from xarray import DataArray, Dataset
-from xarray.tests import (
-    assert_allclose,
-    assert_equal,
-    assert_identical,
-    raise_if_dask_computes,
-    requires_cftime,
-    requires_dask,
-)
+from xarray.tests import assert_allclose, assert_equal
+
+from . import raise_if_dask_computes, requires_cftime, requires_dask
 
 
 @pytest.mark.parametrize("as_dataset", (True, False))
 def test_weighted_non_DataArray_weights(as_dataset: bool) -> None:
+
     data: DataArray | Dataset = DataArray([1, 2])
     if as_dataset:
         data = data.to_dataset(name="data")
 
     with pytest.raises(ValueError, match=r"`weights` must be a DataArray"):
-        data.weighted([1, 2])  # type: ignore[arg-type]
-
-
-@pytest.mark.parametrize(
-    ("values", "retained"),
-    (
-        pytest.param([1.0, 3.0], True, id="float"),
-        pytest.param(pd.array([1, 3], dtype="Int64"), True, id="nullable-int"),
-        pytest.param(np.array([1, 3], dtype="timedelta64[ns]"), True, id="timedelta"),
-        pytest.param(pd.date_range("2000", periods=2), False, id="datetime"),
-        pytest.param(["a", "b"], False, id="string"),
-        pytest.param(pd.Categorical(["a", "b"]), False, id="categorical"),
-    ),
-)
-def test_dataset_weighted_dtype_filter(values: Any, retained: bool) -> None:
-    ds = Dataset({"numeric": ("x", [1.0, 3.0]), "candidate": ("x", values)})
-    weights = DataArray([1.0, 2.0], dims="x")
-    weighted = ds.weighted(weights)
-
-    assert_identical(
-        weighted.sum_of_weights(), Dataset({"numeric": 3.0, "candidate": 3.0})
-    )
-
-    # Quantile also accepts timedeltas, unlike some of the other reductions.
-    expected = {"numeric", "candidate"} if retained else {"numeric"}
-    assert set(weighted.quantile(0.5).data_vars) == expected
-
-
-@pytest.mark.parametrize("as_dataset", (True, False))
-def test_weighted_nullable_data_and_weights(as_dataset: bool) -> None:
-    data: DataArray | Dataset = DataArray(
-        pd.array([100, 200], dtype="Int64"), dims="x", name="values"
-    )
-    weights = DataArray(pd.array([True, True], dtype="boolean"), dims="x")
-    if as_dataset:
-        data = data.to_dataset()
-
-    expected_sum: DataArray | Dataset = DataArray(300, name="values")
-    expected_mean: DataArray | Dataset = DataArray(150, name="values")
-    if as_dataset:
-        expected_sum = expected_sum.to_dataset()
-        expected_mean = expected_mean.to_dataset()
-
-    assert_equal(data.weighted(weights).sum(), expected_sum)
-    assert_equal(data.weighted(weights).mean(), expected_mean)
+        data.weighted([1, 2])  # type: ignore
 
 
 @pytest.mark.parametrize("as_dataset", (True, False))
 @pytest.mark.parametrize("weights", ([np.nan, 2], [np.nan, np.nan]))
 def test_weighted_weights_nan_raises(as_dataset: bool, weights: list[float]) -> None:
+
     data: DataArray | Dataset = DataArray([1, 2])
     if as_dataset:
         data = data.to_dataset(name="data")
 
-    with pytest.raises(ValueError, match=r"`weights` cannot contain missing values."):
+    with pytest.raises(ValueError, match="`weights` cannot contain missing values."):
         data.weighted(DataArray(weights))
 
 
@@ -89,7 +39,8 @@ def test_weighted_weights_nan_raises(as_dataset: bool, weights: list[float]) -> 
 @pytest.mark.parametrize("as_dataset", (True, False))
 @pytest.mark.parametrize("weights", ([np.nan, 2], [np.nan, np.nan]))
 def test_weighted_weights_nan_raises_dask(as_dataset, weights):
-    data: DataArray | Dataset = DataArray([1, 2]).chunk({"dim_0": -1})
+
+    data = DataArray([1, 2]).chunk({"dim_0": -1})
     if as_dataset:
         data = data.to_dataset(name="data")
 
@@ -98,14 +49,14 @@ def test_weighted_weights_nan_raises_dask(as_dataset, weights):
     with raise_if_dask_computes():
         weighted = data.weighted(weights)
 
-    with pytest.raises(ValueError, match=r"`weights` cannot contain missing values."):
+    with pytest.raises(ValueError, match="`weights` cannot contain missing values."):
         weighted.sum().load()
 
 
 @requires_cftime
 @requires_dask
 @pytest.mark.parametrize("time_chunks", (1, 5))
-@pytest.mark.parametrize("resample_spec", ("1YS", "5YS", "10YS"))
+@pytest.mark.parametrize("resample_spec", ("1AS", "5AS", "10AS"))
 def test_weighted_lazy_resample(time_chunks, resample_spec):
     # https://github.com/pydata/xarray/issues/4625
 
@@ -114,7 +65,7 @@ def test_weighted_lazy_resample(time_chunks, resample_spec):
         return ds.weighted(ds.weights).mean("time")
 
     # example dataset
-    t = xr.date_range(start="2000", periods=20, freq="1YS", use_cftime=True)
+    t = xr.cftime_range(start="2000", periods=20, freq="1AS")
     weights = xr.DataArray(np.random.rand(len(t)), dims=["time"], coords={"time": t})
     data = xr.DataArray(
         np.random.rand(len(t)), dims=["time"], coords={"time": t, "weights": weights}
@@ -130,6 +81,7 @@ def test_weighted_lazy_resample(time_chunks, resample_spec):
     (([1, 2], 3), ([2, 0], 2), ([0, 0], np.nan), ([-1, 1], np.nan)),
 )
 def test_weighted_sum_of_weights_no_nan(weights, expected):
+
     da = DataArray([1, 2])
     weights = DataArray(weights)
     result = da.weighted(weights).sum_of_weights()
@@ -144,6 +96,7 @@ def test_weighted_sum_of_weights_no_nan(weights, expected):
     (([1, 2], 2), ([2, 0], np.nan), ([0, 0], np.nan), ([-1, 1], 1)),
 )
 def test_weighted_sum_of_weights_nan(weights, expected):
+
     da = DataArray([np.nan, 2])
     weights = DataArray(weights)
     result = da.weighted(weights).sum_of_weights()
@@ -184,6 +137,7 @@ def test_weighted_sum_equal_weights(da, factor, skipna):
     ("weights", "expected"), (([1, 2], 5), ([0, 2], 4), ([0, 0], 0))
 )
 def test_weighted_sum_no_nan(weights, expected):
+
     da = DataArray([1, 2])
 
     weights = DataArray(weights)
@@ -198,6 +152,7 @@ def test_weighted_sum_no_nan(weights, expected):
 )
 @pytest.mark.parametrize("skipna", (True, False))
 def test_weighted_sum_nan(weights, expected, skipna):
+
     da = DataArray([np.nan, 2])
 
     weights = DataArray(weights)
@@ -233,6 +188,7 @@ def test_weighted_mean_equal_weights(da, skipna, factor):
     ("weights", "expected"), (([4, 6], 1.6), ([1, 0], 1.0), ([0, 0], np.nan))
 )
 def test_weighted_mean_no_nan(weights, expected):
+
     da = DataArray([1, 2])
     weights = DataArray(weights)
     expected = DataArray(expected)
@@ -270,6 +226,7 @@ def test_weighted_quantile_no_nan(weights, expected):
 
 
 def test_weighted_quantile_zero_weights():
+
     da = DataArray([0, 1, 2, 3])
     weights = DataArray([1, 0, 1, 0])
     q = 0.75
@@ -390,6 +347,7 @@ def test_weighted_quantile_bool():
 
 @pytest.mark.parametrize("q", (-1, 1.1, (0.5, 1.1), ((0.2, 0.4), (0.6, 0.8))))
 def test_weighted_quantile_with_invalid_q(q):
+
     da = DataArray([1, 1.9, 2.2, 3, 3.7, 4.1, 5])
     q = np.asarray(q)
     weights = xr.ones_like(da)
@@ -407,6 +365,7 @@ def test_weighted_quantile_with_invalid_q(q):
 )
 @pytest.mark.parametrize("skipna", (True, False))
 def test_weighted_mean_nan(weights, expected, skipna):
+
     da = DataArray([np.nan, 2])
     weights = DataArray(weights)
 
@@ -431,43 +390,12 @@ def test_weighted_mean_bool():
     assert_equal(expected, result)
 
 
-@pytest.mark.parametrize("dtype", ["uint8", "int8", "bool"])
-@pytest.mark.parametrize("n", [255, 256, 300])
-def test_weighted_small_int_weights_no_overflow(
-    dtype: str, n: int, use_dask: bool
-) -> None:
-    # https://github.com/pydata/xarray/issues/11867
-    da = DataArray(np.ones(n), dims="x")
-    weights = DataArray(np.ones(n, dtype=dtype), dims="x")
-    if use_dask:
-        da = da.chunk()
-        weights = weights.chunk()
-
-    weighted = da.weighted(weights)
-
-    assert_equal(weighted.sum_of_weights(), DataArray(n))
-    assert_equal(weighted.mean(), DataArray(1))
-
-
-def test_weighted_small_int_data_no_overflow(use_dask: bool) -> None:
-    # https://github.com/pydata/xarray/issues/11867
-    da = DataArray(np.array([100, 200], dtype="uint8"), dims="x")
-    weights = DataArray([True, True], dims="x")
-    if use_dask:
-        da = da.chunk()
-        weights = weights.chunk()
-
-    weighted = da.weighted(weights)
-
-    assert_equal(weighted.sum(), DataArray(300))
-    assert_equal(weighted.mean(), DataArray(150))
-
-
 @pytest.mark.parametrize(
     ("weights", "expected"),
     (([1, 2], 2 / 3), ([2, 0], 0), ([0, 0], 0), ([-1, 1], 0)),
 )
 def test_weighted_sum_of_squares_no_nan(weights, expected):
+
     da = DataArray([1, 2])
     weights = DataArray(weights)
     result = da.weighted(weights).sum_of_squares()
@@ -482,6 +410,7 @@ def test_weighted_sum_of_squares_no_nan(weights, expected):
     (([1, 2], 0), ([2, 0], 0), ([0, 0], 0), ([-1, 1], 0)),
 )
 def test_weighted_sum_of_squares_nan(weights, expected):
+
     da = DataArray([np.nan, 2])
     weights = DataArray(weights)
     result = da.weighted(weights).sum_of_squares()
@@ -510,21 +439,10 @@ def test_weighted_var_equal_weights(da, skipna, factor):
 
 
 @pytest.mark.parametrize(
-    ("operation", "expected"),
-    (("sum_of_squares", 6.0), ("var", 1.5), ("std", np.sqrt(1.5))),
-)
-def test_weighted_complex_variance(operation: str, expected: float) -> None:
-    da = DataArray([1 + 1j, 3 + 3j], dims="x")
-    weights = DataArray([1.0, 3.0], dims="x")
-    result = getattr(da.weighted(weights), operation)()
-    assert_allclose(result, DataArray(expected))
-    assert result.dtype.kind == "f"
-
-
-@pytest.mark.parametrize(
     ("weights", "expected"), (([4, 6], 0.24), ([1, 0], 0.0), ([0, 0], np.nan))
 )
 def test_weighted_var_no_nan(weights, expected):
+
     da = DataArray([1, 2])
     weights = DataArray(weights)
     expected = DataArray(expected)
@@ -538,6 +456,7 @@ def test_weighted_var_no_nan(weights, expected):
     ("weights", "expected"), (([4, 6], 0), ([1, 0], np.nan), ([0, 0], np.nan))
 )
 def test_weighted_var_nan(weights, expected):
+
     da = DataArray([np.nan, 2])
     weights = DataArray(weights)
     expected = DataArray(expected)
@@ -580,6 +499,7 @@ def test_weighted_std_equal_weights(da, skipna, factor):
     ("weights", "expected"), (([4, 6], np.sqrt(0.24)), ([1, 0], 0.0), ([0, 0], np.nan))
 )
 def test_weighted_std_no_nan(weights, expected):
+
     da = DataArray([1, 2])
     weights = DataArray(weights)
     expected = DataArray(expected)
@@ -593,6 +513,7 @@ def test_weighted_std_no_nan(weights, expected):
     ("weights", "expected"), (([4, 6], 0), ([1, 0], np.nan), ([0, 0], np.nan))
 )
 def test_weighted_std_nan(weights, expected):
+
     da = DataArray([np.nan, 2])
     weights = DataArray(weights)
     expected = DataArray(expected)
@@ -614,10 +535,11 @@ def test_weighted_std_bool():
 
 
 def expected_weighted(da, weights, dim, skipna, operation):
-    """Generate expected result using ``*`` and ``sum``.
-
-    This is checked against the result of da.weighted which uses ``dot``.
     """
+    Generate expected result using ``*`` and ``sum``. This is checked against
+    the result of da.weighted which uses ``dot``
+    """
+
     weighted_sum = (da * weights).sum(dim=dim, skipna=skipna)
 
     if operation == "sum":
@@ -652,6 +574,7 @@ def expected_weighted(da, weights, dim, skipna, operation):
 
 
 def check_weighted_operations(data, weights, dim, skipna):
+
     # check sum of weights
     result = data.weighted(weights).sum_of_weights(dim)
     expected = expected_weighted(data, weights, dim, skipna, "sum_of_weights")
@@ -688,26 +611,25 @@ def check_weighted_operations(data, weights, dim, skipna):
 @pytest.mark.parametrize("skipna", (None, True, False))
 @pytest.mark.filterwarnings("ignore:invalid value encountered in sqrt")
 def test_weighted_operations_3D(dim, add_nans, skipna):
+
     dims = ("a", "b", "c")
     coords = dict(a=[0, 1, 2, 3], b=[0, 1, 2, 3], c=[0, 1, 2, 3])
 
     weights = DataArray(np.random.randn(4, 4, 4), dims=dims, coords=coords)
 
-    data_values = np.random.randn(4, 4, 4)
+    data = np.random.randn(4, 4, 4)
 
     # add approximately 25 % NaNs (https://stackoverflow.com/a/32182680/3010700)
     if add_nans:
-        c = int(data_values.size * 0.25)
-        data_values.ravel()[np.random.choice(data_values.size, c, replace=False)] = (
-            np.nan
-        )
+        c = int(data.size * 0.25)
+        data.ravel()[np.random.choice(data.size, c, replace=False)] = np.NaN
 
-    data = DataArray(data_values, dims=dims, coords=coords)
+    data = DataArray(data, dims=dims, coords=coords)
 
     check_weighted_operations(data, weights, dim, skipna)
 
-    ds = data.to_dataset(name="data")
-    check_weighted_operations(ds, weights, dim, skipna)
+    data = data.to_dataset(name="data")
+    check_weighted_operations(data, weights, dim, skipna)
 
 
 @pytest.mark.parametrize("dim", ("a", "b", "c", ("a", "b"), ("a", "b", "c"), None))
@@ -715,6 +637,7 @@ def test_weighted_operations_3D(dim, add_nans, skipna):
 @pytest.mark.parametrize("add_nans", (True, False))
 @pytest.mark.parametrize("skipna", (None, True, False))
 def test_weighted_quantile_3D(dim, q, add_nans, skipna):
+
     dims = ("a", "b", "c")
     coords = dict(a=[0, 1, 2], b=[0, 1, 2, 3], c=[0, 1, 2, 3, 4])
 
@@ -723,7 +646,7 @@ def test_weighted_quantile_3D(dim, q, add_nans, skipna):
     # add approximately 25 % NaNs (https://stackoverflow.com/a/32182680/3010700)
     if add_nans:
         c = int(data.size * 0.25)
-        data.ravel()[np.random.choice(data.size, c, replace=False)] = np.nan
+        data.ravel()[np.random.choice(data.size, c, replace=False)] = np.NaN
 
     da = DataArray(data, dims=dims, coords=coords)
 
@@ -755,6 +678,7 @@ def test_weighted_operations_nonequal_coords(
     expected_value_at_weighted_quantile: float,
 ) -> None:
     """Check that weighted operations work with unequal coords.
+
 
     Parameters
     ----------
@@ -793,25 +717,24 @@ def test_weighted_operations_nonequal_coords(
 def test_weighted_operations_different_shapes(
     shape_data, shape_weights, add_nans, skipna
 ):
+
     weights = DataArray(np.random.randn(*shape_weights))
 
-    data_values = np.random.randn(*shape_data)
+    data = np.random.randn(*shape_data)
 
     # add approximately 25 % NaNs
     if add_nans:
-        c = int(data_values.size * 0.25)
-        data_values.ravel()[np.random.choice(data_values.size, c, replace=False)] = (
-            np.nan
-        )
+        c = int(data.size * 0.25)
+        data.ravel()[np.random.choice(data.size, c, replace=False)] = np.NaN
 
-    data = DataArray(data_values)
+    data = DataArray(data)
 
     check_weighted_operations(data, weights, "dim_0", skipna)
     check_weighted_operations(data, weights, None, skipna)
 
-    ds = data.to_dataset(name="data")
-    check_weighted_operations(ds, weights, "dim_0", skipna)
-    check_weighted_operations(ds, weights, None, skipna)
+    data = data.to_dataset(name="data")
+    check_weighted_operations(data, weights, "dim_0", skipna)
+    check_weighted_operations(data, weights, None, skipna)
 
 
 @pytest.mark.parametrize(
@@ -821,8 +744,9 @@ def test_weighted_operations_different_shapes(
 @pytest.mark.parametrize("as_dataset", (True, False))
 @pytest.mark.parametrize("keep_attrs", (True, False, None))
 def test_weighted_operations_keep_attr(operation, as_dataset, keep_attrs):
+
     weights = DataArray(np.random.randn(2, 2), attrs=dict(attr="weights"))
-    data: DataArray | Dataset = DataArray(np.random.randn(2, 2))
+    data = DataArray(np.random.randn(2, 2))
 
     if as_dataset:
         data = data.to_dataset(name="data")
@@ -835,13 +759,12 @@ def test_weighted_operations_keep_attr(operation, as_dataset, keep_attrs):
 
     result = getattr(data.weighted(weights), operation)(**kwargs)
 
-    # When keep_attrs is None, it defaults to True
-    expected_keep = keep_attrs if keep_attrs is not None else True
-
     if operation == "sum_of_weights":
-        assert result.attrs == (weights.attrs if expected_keep else {})
+        assert result.attrs == (weights.attrs if keep_attrs else {})
+        assert result.attrs == (weights.attrs if keep_attrs else {})
     else:
-        assert result.attrs == (data.attrs if expected_keep else {})
+        assert result.attrs == (weights.attrs if keep_attrs else {})
+        assert result.attrs == (data.attrs if keep_attrs else {})
 
 
 @pytest.mark.parametrize(
@@ -852,10 +775,10 @@ def test_weighted_operations_keep_attr_da_in_ds(operation):
     # GH #3595
 
     weights = DataArray(np.random.randn(2, 2))
-    da = DataArray(np.random.randn(2, 2), attrs=dict(attr="data"))
-    data = da.to_dataset(name="a")
+    data = DataArray(np.random.randn(2, 2), attrs=dict(attr="data"))
+    data = data.to_dataset(name="a")
 
-    kwargs: dict[str, Any] = {"keep_attrs": True}
+    kwargs = {"keep_attrs": True}
     if operation == "quantile":
         kwargs["q"] = 0.5
 
@@ -864,105 +787,22 @@ def test_weighted_operations_keep_attr_da_in_ds(operation):
     assert data.a.attrs == result.a.attrs
 
 
-def test_weighted_mean_keep_attrs_ds():
-    weights = DataArray(np.random.randn(2))
-    data = Dataset(
-        {"a": (["dim_0", "dim_1"], np.random.randn(2, 2), dict(attr="data"))},
-        coords={"dim_1": ("dim_1", ["a", "b"], {"attr1": "value1"})},
-    )
-
-    result = data.weighted(weights).mean(dim="dim_0", keep_attrs=True)
-    assert data.coords["dim_1"].attrs == result.coords["dim_1"].attrs
-
-
-@pytest.mark.parametrize("as_dataset", (True, False))
-def test_weighted_operations_drop_coord_attrs(as_dataset):
-    # Test that coord attrs are cleared when keep_attrs=False
-    weights = DataArray(np.random.randn(2))
-    ds = Dataset(
-        {"a": (["dim_0", "dim_1"], np.random.randn(2, 2), {"attr": "data"})},
-        coords={"dim_1": ("dim_1", ["a", "b"], {"coord_attr": "value"})},
-    )
-
-    data: DataArray | Dataset = ds if as_dataset else ds["a"]
-
-    result = data.weighted(weights).mean(dim="dim_0", keep_attrs=False)
-
-    # All attrs should be cleared
-    assert result.attrs == {}
-    assert result.coords["dim_1"].attrs == {}
-
-
 @pytest.mark.parametrize("operation", ("sum_of_weights", "sum", "mean", "quantile"))
 @pytest.mark.parametrize("as_dataset", (True, False))
 def test_weighted_bad_dim(operation, as_dataset):
-    data_array = DataArray(np.random.randn(2, 2))
-    weights = xr.ones_like(data_array)
-    data: DataArray | Dataset = data_array
-    if as_dataset:
-        data = data_array.to_dataset(name="data")
 
-    kwargs: dict[str, Any] = {"dim": "bad_dim"}
+    data = DataArray(np.random.randn(2, 2))
+    weights = xr.ones_like(data)
+    if as_dataset:
+        data = data.to_dataset(name="data")
+
+    kwargs = {"dim": "bad_dim"}
     if operation == "quantile":
         kwargs["q"] = 0.5
 
-    with pytest.raises(
-        ValueError,
-        match=(
-            f"Dimensions \\('bad_dim',\\) not found in {data.__class__.__name__}Weighted "
-            # the order of (dim_0, dim_1) varies
-            "dimensions \\(('dim_0', 'dim_1'|'dim_1', 'dim_0')\\)"
-        ),
-    ):
-        getattr(data.weighted(weights), operation)(**kwargs)
-
-
-@pytest.mark.parametrize(
-    "operation", ["sum_of_weights", "sum", "mean", "sum_of_squares", "var", "std"]
-)
-@pytest.mark.parametrize(
-    "coords",
-    [
-        pytest.param({"t": [0, 1]}, id="index"),
-        pytest.param({"lbl": ("t", ["p", "q"])}, id="non-index"),
-        pytest.param({"c2": (("t", "s"), np.zeros((2, 3)))}, id="2d"),
-        pytest.param(
-            {"xt": (("x", "t"), np.zeros((2, 2))), "t": [5, 6]}, id="reduced-dim"
-        ),
-    ],
-)
-@pytest.mark.parametrize("dim", [None, ..., "x"])
-def test_dataset_weighted_keeps_unreduced_coords(
-    operation: str, coords: dict[str, Any], dim: str | EllipsisType | None
-) -> None:
-    data = Dataset({"a": ("x", [1.0, 2.0])}, coords=coords)
-    weights = DataArray([1.0, 2.0], dims="x")
-
-    result = getattr(data.weighted(weights), operation)(dim=dim)
-    unweighted_op = (
-        "sum" if operation in ("sum_of_weights", "sum_of_squares") else operation
+    error_msg = (
+        f"{data.__class__.__name__}Weighted"
+        " does not contain the dimensions: {'bad_dim'}"
     )
-    expected = getattr(data, unweighted_op)(dim=dim)
-
-    assert_identical(result.coords.to_dataset(), expected.coords.to_dataset())
-
-
-@pytest.mark.parametrize(
-    "coords",
-    [
-        pytest.param({"t": [0, 1]}, id="index"),
-        pytest.param({"lbl": ("t", ["p", "q"])}, id="non-index"),
-        pytest.param({"c2": (("t", "s"), np.zeros((2, 3)))}, id="2d"),
-        pytest.param(
-            {"xt": (("x", "t"), np.zeros((2, 2))), "t": [5, 6]}, id="reduced-dim"
-        ),
-    ],
-)
-def test_dataset_weighted_none_ellipsis_equiv(coords: dict[str, Any]) -> None:
-    data = Dataset({"a": ("x", [1.0, 2.0])}, coords=coords)
-    weights = DataArray([1.0, 2.0], dims="x")
-
-    result_none = data.weighted(weights).quantile(0.5, dim=None)
-    result_ellipsis = data.weighted(weights).quantile(0.5, dim=...)
-
-    assert_identical(result_none, result_ellipsis)
+    with pytest.raises(ValueError, match=error_msg):
+        getattr(data.weighted(weights), operation)(**kwargs)

@@ -1,457 +1,153 @@
 """Mixin classes with arithmetic operators."""
-
 # This file was generated using xarray.util.generate_ops. Do not edit manually.
 
-from __future__ import annotations
-
 import operator
-from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, Generic, Self, overload
 
-import numpy as np
-
-from xarray.computation import ops
-from xarray.core import nputils
-from xarray.core.types import DaCompatible, DsCompatible, DtCompatible, VarCompatible
-from xarray.namedarray._typing import DimType_co, DType_co, ShapeType_co
-
-if TYPE_CHECKING:
-    from xarray.core.dataarray import DataArray
-    from xarray.core.dataset import Dataset
-    from xarray.core.datatree import DataTree
-    from xarray.core.variable import Variable
-    from xarray.namedarray._typing import Shape
-
-
-class DataTreeOpsMixin:
-    __slots__ = ()
-
-    def _binary_op(
-        self, other: DtCompatible, f: Callable, reflexive: bool = False
-    ) -> Self:
-        raise NotImplementedError
-
-    def __add__(self, other: DtCompatible) -> Self:
-        return self._binary_op(other, operator.add)
-
-    def __sub__(self, other: DtCompatible) -> Self:
-        return self._binary_op(other, operator.sub)
-
-    def __mul__(self, other: DtCompatible) -> Self:
-        return self._binary_op(other, operator.mul)
-
-    def __pow__(self, other: DtCompatible) -> Self:
-        return self._binary_op(other, operator.pow)
-
-    def __truediv__(self, other: DtCompatible) -> Self:
-        return self._binary_op(other, operator.truediv)
-
-    def __floordiv__(self, other: DtCompatible) -> Self:
-        return self._binary_op(other, operator.floordiv)
-
-    def __mod__(self, other: DtCompatible) -> Self:
-        return self._binary_op(other, operator.mod)
-
-    def __and__(self, other: DtCompatible) -> Self:
-        return self._binary_op(other, operator.and_)
-
-    def __xor__(self, other: DtCompatible) -> Self:
-        return self._binary_op(other, operator.xor)
-
-    def __or__(self, other: DtCompatible) -> Self:
-        return self._binary_op(other, operator.or_)
-
-    def __lshift__(self, other: DtCompatible) -> Self:
-        return self._binary_op(other, operator.lshift)
-
-    def __rshift__(self, other: DtCompatible) -> Self:
-        return self._binary_op(other, operator.rshift)
-
-    def __lt__(self, other: DtCompatible) -> Self:
-        return self._binary_op(other, operator.lt)
-
-    def __le__(self, other: DtCompatible) -> Self:
-        return self._binary_op(other, operator.le)
-
-    def __gt__(self, other: DtCompatible) -> Self:
-        return self._binary_op(other, operator.gt)
-
-    def __ge__(self, other: DtCompatible) -> Self:
-        return self._binary_op(other, operator.ge)
-
-    def __eq__(self, other: DtCompatible) -> Self:  # type:ignore[override]
-        return self._binary_op(other, nputils.array_eq)
-
-    def __ne__(self, other: DtCompatible) -> Self:  # type:ignore[override]
-        return self._binary_op(other, nputils.array_ne)
-
-    # When __eq__ is defined but __hash__ is not, then an object is unhashable,
-    # and it should be declared as follows:
-    __hash__: None  # type:ignore[assignment]
-
-    def __radd__(self, other: DtCompatible) -> Self:
-        return self._binary_op(other, operator.add, reflexive=True)
-
-    def __rsub__(self, other: DtCompatible) -> Self:
-        return self._binary_op(other, operator.sub, reflexive=True)
-
-    def __rmul__(self, other: DtCompatible) -> Self:
-        return self._binary_op(other, operator.mul, reflexive=True)
-
-    def __rpow__(self, other: DtCompatible) -> Self:
-        return self._binary_op(other, operator.pow, reflexive=True)
-
-    def __rtruediv__(self, other: DtCompatible) -> Self:
-        return self._binary_op(other, operator.truediv, reflexive=True)
-
-    def __rfloordiv__(self, other: DtCompatible) -> Self:
-        return self._binary_op(other, operator.floordiv, reflexive=True)
-
-    def __rmod__(self, other: DtCompatible) -> Self:
-        return self._binary_op(other, operator.mod, reflexive=True)
-
-    def __rand__(self, other: DtCompatible) -> Self:
-        return self._binary_op(other, operator.and_, reflexive=True)
-
-    def __rxor__(self, other: DtCompatible) -> Self:
-        return self._binary_op(other, operator.xor, reflexive=True)
-
-    def __ror__(self, other: DtCompatible) -> Self:
-        return self._binary_op(other, operator.or_, reflexive=True)
-
-    def _unary_op(self, f: Callable, *args: Any, **kwargs: Any) -> Self:
-        raise NotImplementedError
-
-    def __neg__(self) -> Self:
-        return self._unary_op(operator.neg)
-
-    def __pos__(self) -> Self:
-        return self._unary_op(operator.pos)
-
-    def __abs__(self) -> Self:
-        return self._unary_op(operator.abs)
-
-    def __invert__(self) -> Self:
-        return self._unary_op(operator.invert)
-
-    def round(self, *args: Any, **kwargs: Any) -> Self:
-        return self._unary_op(ops.round_, *args, **kwargs)
-
-    def argsort(self, *args: Any, **kwargs: Any) -> Self:
-        return self._unary_op(ops.argsort, *args, **kwargs)
-
-    def conj(self, *args: Any, **kwargs: Any) -> Self:
-        return self._unary_op(ops.conj, *args, **kwargs)
-
-    def conjugate(self, *args: Any, **kwargs: Any) -> Self:
-        return self._unary_op(ops.conjugate, *args, **kwargs)
-
-    __add__.__doc__ = operator.add.__doc__
-    __sub__.__doc__ = operator.sub.__doc__
-    __mul__.__doc__ = operator.mul.__doc__
-    __pow__.__doc__ = operator.pow.__doc__
-    __truediv__.__doc__ = operator.truediv.__doc__
-    __floordiv__.__doc__ = operator.floordiv.__doc__
-    __mod__.__doc__ = operator.mod.__doc__
-    __and__.__doc__ = operator.and_.__doc__
-    __xor__.__doc__ = operator.xor.__doc__
-    __or__.__doc__ = operator.or_.__doc__
-    __lshift__.__doc__ = operator.lshift.__doc__
-    __rshift__.__doc__ = operator.rshift.__doc__
-    __lt__.__doc__ = operator.lt.__doc__
-    __le__.__doc__ = operator.le.__doc__
-    __gt__.__doc__ = operator.gt.__doc__
-    __ge__.__doc__ = operator.ge.__doc__
-    __eq__.__doc__ = nputils.array_eq.__doc__
-    __ne__.__doc__ = nputils.array_ne.__doc__
-    __radd__.__doc__ = operator.add.__doc__
-    __rsub__.__doc__ = operator.sub.__doc__
-    __rmul__.__doc__ = operator.mul.__doc__
-    __rpow__.__doc__ = operator.pow.__doc__
-    __rtruediv__.__doc__ = operator.truediv.__doc__
-    __rfloordiv__.__doc__ = operator.floordiv.__doc__
-    __rmod__.__doc__ = operator.mod.__doc__
-    __rand__.__doc__ = operator.and_.__doc__
-    __rxor__.__doc__ = operator.xor.__doc__
-    __ror__.__doc__ = operator.or_.__doc__
-    __neg__.__doc__ = operator.neg.__doc__
-    __pos__.__doc__ = operator.pos.__doc__
-    __abs__.__doc__ = operator.abs.__doc__
-    __invert__.__doc__ = operator.invert.__doc__
-    round.__doc__ = ops.round_.__doc__
-    argsort.__doc__ = ops.argsort.__doc__
-    conj.__doc__ = ops.conj.__doc__
-    conjugate.__doc__ = ops.conjugate.__doc__
+from . import nputils, ops
 
 
 class DatasetOpsMixin:
     __slots__ = ()
 
-    def _binary_op(
-        self, other: DsCompatible, f: Callable, reflexive: bool = False
-    ) -> Self:
+    def _binary_op(self, other, f, reflexive=False):
         raise NotImplementedError
 
-    @overload
-    def __add__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __add__(self, other: DsCompatible) -> Self: ...
-
-    def __add__(self, other: DsCompatible) -> Self | DataTree:
+    def __add__(self, other):
         return self._binary_op(other, operator.add)
 
-    @overload
-    def __sub__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __sub__(self, other: DsCompatible) -> Self: ...
-
-    def __sub__(self, other: DsCompatible) -> Self | DataTree:
+    def __sub__(self, other):
         return self._binary_op(other, operator.sub)
 
-    @overload
-    def __mul__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __mul__(self, other: DsCompatible) -> Self: ...
-
-    def __mul__(self, other: DsCompatible) -> Self | DataTree:
+    def __mul__(self, other):
         return self._binary_op(other, operator.mul)
 
-    @overload
-    def __pow__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __pow__(self, other: DsCompatible) -> Self: ...
-
-    def __pow__(self, other: DsCompatible) -> Self | DataTree:
+    def __pow__(self, other):
         return self._binary_op(other, operator.pow)
 
-    @overload
-    def __truediv__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __truediv__(self, other: DsCompatible) -> Self: ...
-
-    def __truediv__(self, other: DsCompatible) -> Self | DataTree:
+    def __truediv__(self, other):
         return self._binary_op(other, operator.truediv)
 
-    @overload
-    def __floordiv__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __floordiv__(self, other: DsCompatible) -> Self: ...
-
-    def __floordiv__(self, other: DsCompatible) -> Self | DataTree:
+    def __floordiv__(self, other):
         return self._binary_op(other, operator.floordiv)
 
-    @overload
-    def __mod__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __mod__(self, other: DsCompatible) -> Self: ...
-
-    def __mod__(self, other: DsCompatible) -> Self | DataTree:
+    def __mod__(self, other):
         return self._binary_op(other, operator.mod)
 
-    @overload
-    def __and__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __and__(self, other: DsCompatible) -> Self: ...
-
-    def __and__(self, other: DsCompatible) -> Self | DataTree:
+    def __and__(self, other):
         return self._binary_op(other, operator.and_)
 
-    @overload
-    def __xor__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __xor__(self, other: DsCompatible) -> Self: ...
-
-    def __xor__(self, other: DsCompatible) -> Self | DataTree:
+    def __xor__(self, other):
         return self._binary_op(other, operator.xor)
 
-    @overload
-    def __or__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __or__(self, other: DsCompatible) -> Self: ...
-
-    def __or__(self, other: DsCompatible) -> Self | DataTree:
+    def __or__(self, other):
         return self._binary_op(other, operator.or_)
 
-    @overload
-    def __lshift__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __lshift__(self, other: DsCompatible) -> Self: ...
-
-    def __lshift__(self, other: DsCompatible) -> Self | DataTree:
-        return self._binary_op(other, operator.lshift)
-
-    @overload
-    def __rshift__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __rshift__(self, other: DsCompatible) -> Self: ...
-
-    def __rshift__(self, other: DsCompatible) -> Self | DataTree:
-        return self._binary_op(other, operator.rshift)
-
-    @overload
-    def __lt__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __lt__(self, other: DsCompatible) -> Self: ...
-
-    def __lt__(self, other: DsCompatible) -> Self | DataTree:
+    def __lt__(self, other):
         return self._binary_op(other, operator.lt)
 
-    @overload
-    def __le__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __le__(self, other: DsCompatible) -> Self: ...
-
-    def __le__(self, other: DsCompatible) -> Self | DataTree:
+    def __le__(self, other):
         return self._binary_op(other, operator.le)
 
-    @overload
-    def __gt__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __gt__(self, other: DsCompatible) -> Self: ...
-
-    def __gt__(self, other: DsCompatible) -> Self | DataTree:
+    def __gt__(self, other):
         return self._binary_op(other, operator.gt)
 
-    @overload
-    def __ge__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __ge__(self, other: DsCompatible) -> Self: ...
-
-    def __ge__(self, other: DsCompatible) -> Self | DataTree:
+    def __ge__(self, other):
         return self._binary_op(other, operator.ge)
 
-    @overload  # type:ignore[override]
-    def __eq__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __eq__(self, other: DsCompatible) -> Self: ...
-
-    def __eq__(self, other: DsCompatible) -> Self | DataTree:
+    def __eq__(self, other):
         return self._binary_op(other, nputils.array_eq)
 
-    @overload  # type:ignore[override]
-    def __ne__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __ne__(self, other: DsCompatible) -> Self: ...
-
-    def __ne__(self, other: DsCompatible) -> Self | DataTree:
+    def __ne__(self, other):
         return self._binary_op(other, nputils.array_ne)
 
-    # When __eq__ is defined but __hash__ is not, then an object is unhashable,
-    # and it should be declared as follows:
-    __hash__: None  # type:ignore[assignment]
-
-    def __radd__(self, other: DsCompatible) -> Self:
+    def __radd__(self, other):
         return self._binary_op(other, operator.add, reflexive=True)
 
-    def __rsub__(self, other: DsCompatible) -> Self:
+    def __rsub__(self, other):
         return self._binary_op(other, operator.sub, reflexive=True)
 
-    def __rmul__(self, other: DsCompatible) -> Self:
+    def __rmul__(self, other):
         return self._binary_op(other, operator.mul, reflexive=True)
 
-    def __rpow__(self, other: DsCompatible) -> Self:
+    def __rpow__(self, other):
         return self._binary_op(other, operator.pow, reflexive=True)
 
-    def __rtruediv__(self, other: DsCompatible) -> Self:
+    def __rtruediv__(self, other):
         return self._binary_op(other, operator.truediv, reflexive=True)
 
-    def __rfloordiv__(self, other: DsCompatible) -> Self:
+    def __rfloordiv__(self, other):
         return self._binary_op(other, operator.floordiv, reflexive=True)
 
-    def __rmod__(self, other: DsCompatible) -> Self:
+    def __rmod__(self, other):
         return self._binary_op(other, operator.mod, reflexive=True)
 
-    def __rand__(self, other: DsCompatible) -> Self:
+    def __rand__(self, other):
         return self._binary_op(other, operator.and_, reflexive=True)
 
-    def __rxor__(self, other: DsCompatible) -> Self:
+    def __rxor__(self, other):
         return self._binary_op(other, operator.xor, reflexive=True)
 
-    def __ror__(self, other: DsCompatible) -> Self:
+    def __ror__(self, other):
         return self._binary_op(other, operator.or_, reflexive=True)
 
-    def _inplace_binary_op(self, other: DsCompatible, f: Callable) -> Self:
+    def _inplace_binary_op(self, other, f):
         raise NotImplementedError
 
-    def __iadd__(self, other: DsCompatible) -> Self:  # type:ignore[misc]
+    def __iadd__(self, other):
         return self._inplace_binary_op(other, operator.iadd)
 
-    def __isub__(self, other: DsCompatible) -> Self:  # type:ignore[misc]
+    def __isub__(self, other):
         return self._inplace_binary_op(other, operator.isub)
 
-    def __imul__(self, other: DsCompatible) -> Self:  # type:ignore[misc]
+    def __imul__(self, other):
         return self._inplace_binary_op(other, operator.imul)
 
-    def __ipow__(self, other: DsCompatible) -> Self:  # type:ignore[misc]
+    def __ipow__(self, other):
         return self._inplace_binary_op(other, operator.ipow)
 
-    def __itruediv__(self, other: DsCompatible) -> Self:  # type:ignore[misc]
+    def __itruediv__(self, other):
         return self._inplace_binary_op(other, operator.itruediv)
 
-    def __ifloordiv__(self, other: DsCompatible) -> Self:  # type:ignore[misc]
+    def __ifloordiv__(self, other):
         return self._inplace_binary_op(other, operator.ifloordiv)
 
-    def __imod__(self, other: DsCompatible) -> Self:  # type:ignore[misc]
+    def __imod__(self, other):
         return self._inplace_binary_op(other, operator.imod)
 
-    def __iand__(self, other: DsCompatible) -> Self:  # type:ignore[misc]
+    def __iand__(self, other):
         return self._inplace_binary_op(other, operator.iand)
 
-    def __ixor__(self, other: DsCompatible) -> Self:  # type:ignore[misc]
+    def __ixor__(self, other):
         return self._inplace_binary_op(other, operator.ixor)
 
-    def __ior__(self, other: DsCompatible) -> Self:  # type:ignore[misc]
+    def __ior__(self, other):
         return self._inplace_binary_op(other, operator.ior)
 
-    def __ilshift__(self, other: DsCompatible) -> Self:  # type:ignore[misc]
-        return self._inplace_binary_op(other, operator.ilshift)
-
-    def __irshift__(self, other: DsCompatible) -> Self:  # type:ignore[misc]
-        return self._inplace_binary_op(other, operator.irshift)
-
-    def _unary_op(self, f: Callable, *args: Any, **kwargs: Any) -> Self:
+    def _unary_op(self, f, *args, **kwargs):
         raise NotImplementedError
 
-    def __neg__(self) -> Self:
+    def __neg__(self):
         return self._unary_op(operator.neg)
 
-    def __pos__(self) -> Self:
+    def __pos__(self):
         return self._unary_op(operator.pos)
 
-    def __abs__(self) -> Self:
+    def __abs__(self):
         return self._unary_op(operator.abs)
 
-    def __invert__(self) -> Self:
+    def __invert__(self):
         return self._unary_op(operator.invert)
 
-    def round(self, *args: Any, **kwargs: Any) -> Self:
+    def round(self, *args, **kwargs):
         return self._unary_op(ops.round_, *args, **kwargs)
 
-    def argsort(self, *args: Any, **kwargs: Any) -> Self:
+    def argsort(self, *args, **kwargs):
         return self._unary_op(ops.argsort, *args, **kwargs)
 
-    def conj(self, *args: Any, **kwargs: Any) -> Self:
+    def conj(self, *args, **kwargs):
         return self._unary_op(ops.conj, *args, **kwargs)
 
-    def conjugate(self, *args: Any, **kwargs: Any) -> Self:
+    def conjugate(self, *args, **kwargs):
         return self._unary_op(ops.conjugate, *args, **kwargs)
 
     __add__.__doc__ = operator.add.__doc__
@@ -464,8 +160,6 @@ class DatasetOpsMixin:
     __and__.__doc__ = operator.and_.__doc__
     __xor__.__doc__ = operator.xor.__doc__
     __or__.__doc__ = operator.or_.__doc__
-    __lshift__.__doc__ = operator.lshift.__doc__
-    __rshift__.__doc__ = operator.rshift.__doc__
     __lt__.__doc__ = operator.lt.__doc__
     __le__.__doc__ = operator.le.__doc__
     __gt__.__doc__ = operator.gt.__doc__
@@ -492,8 +186,6 @@ class DatasetOpsMixin:
     __iand__.__doc__ = operator.iand.__doc__
     __ixor__.__doc__ = operator.ixor.__doc__
     __ior__.__doc__ = operator.ior.__doc__
-    __ilshift__.__doc__ = operator.ilshift.__doc__
-    __irshift__.__doc__ = operator.irshift.__doc__
     __neg__.__doc__ = operator.neg.__doc__
     __pos__.__doc__ = operator.pos.__doc__
     __abs__.__doc__ = operator.abs.__doc__
@@ -507,325 +199,145 @@ class DatasetOpsMixin:
 class DataArrayOpsMixin:
     __slots__ = ()
 
-    def _binary_op(
-        self, other: DaCompatible, f: Callable, reflexive: bool = False
-    ) -> Self:
+    def _binary_op(self, other, f, reflexive=False):
         raise NotImplementedError
 
-    @overload
-    def __add__(self, other: Dataset) -> Dataset: ...
-
-    @overload
-    def __add__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __add__(self, other: DaCompatible) -> Self: ...
-
-    def __add__(self, other: DaCompatible) -> Self | Dataset | DataTree:
+    def __add__(self, other):
         return self._binary_op(other, operator.add)
 
-    @overload
-    def __sub__(self, other: Dataset) -> Dataset: ...
-
-    @overload
-    def __sub__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __sub__(self, other: DaCompatible) -> Self: ...
-
-    def __sub__(self, other: DaCompatible) -> Self | Dataset | DataTree:
+    def __sub__(self, other):
         return self._binary_op(other, operator.sub)
 
-    @overload
-    def __mul__(self, other: Dataset) -> Dataset: ...
-
-    @overload
-    def __mul__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __mul__(self, other: DaCompatible) -> Self: ...
-
-    def __mul__(self, other: DaCompatible) -> Self | Dataset | DataTree:
+    def __mul__(self, other):
         return self._binary_op(other, operator.mul)
 
-    @overload
-    def __pow__(self, other: Dataset) -> Dataset: ...
-
-    @overload
-    def __pow__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __pow__(self, other: DaCompatible) -> Self: ...
-
-    def __pow__(self, other: DaCompatible) -> Self | Dataset | DataTree:
+    def __pow__(self, other):
         return self._binary_op(other, operator.pow)
 
-    @overload
-    def __truediv__(self, other: Dataset) -> Dataset: ...
-
-    @overload
-    def __truediv__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __truediv__(self, other: DaCompatible) -> Self: ...
-
-    def __truediv__(self, other: DaCompatible) -> Self | Dataset | DataTree:
+    def __truediv__(self, other):
         return self._binary_op(other, operator.truediv)
 
-    @overload
-    def __floordiv__(self, other: Dataset) -> Dataset: ...
-
-    @overload
-    def __floordiv__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __floordiv__(self, other: DaCompatible) -> Self: ...
-
-    def __floordiv__(self, other: DaCompatible) -> Self | Dataset | DataTree:
+    def __floordiv__(self, other):
         return self._binary_op(other, operator.floordiv)
 
-    @overload
-    def __mod__(self, other: Dataset) -> Dataset: ...
-
-    @overload
-    def __mod__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __mod__(self, other: DaCompatible) -> Self: ...
-
-    def __mod__(self, other: DaCompatible) -> Self | Dataset | DataTree:
+    def __mod__(self, other):
         return self._binary_op(other, operator.mod)
 
-    @overload
-    def __and__(self, other: Dataset) -> Dataset: ...
-
-    @overload
-    def __and__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __and__(self, other: DaCompatible) -> Self: ...
-
-    def __and__(self, other: DaCompatible) -> Self | Dataset | DataTree:
+    def __and__(self, other):
         return self._binary_op(other, operator.and_)
 
-    @overload
-    def __xor__(self, other: Dataset) -> Dataset: ...
-
-    @overload
-    def __xor__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __xor__(self, other: DaCompatible) -> Self: ...
-
-    def __xor__(self, other: DaCompatible) -> Self | Dataset | DataTree:
+    def __xor__(self, other):
         return self._binary_op(other, operator.xor)
 
-    @overload
-    def __or__(self, other: Dataset) -> Dataset: ...
-
-    @overload
-    def __or__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __or__(self, other: DaCompatible) -> Self: ...
-
-    def __or__(self, other: DaCompatible) -> Self | Dataset | DataTree:
+    def __or__(self, other):
         return self._binary_op(other, operator.or_)
 
-    @overload
-    def __lshift__(self, other: Dataset) -> Dataset: ...
-
-    @overload
-    def __lshift__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __lshift__(self, other: DaCompatible) -> Self: ...
-
-    def __lshift__(self, other: DaCompatible) -> Self | Dataset | DataTree:
-        return self._binary_op(other, operator.lshift)
-
-    @overload
-    def __rshift__(self, other: Dataset) -> Dataset: ...
-
-    @overload
-    def __rshift__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __rshift__(self, other: DaCompatible) -> Self: ...
-
-    def __rshift__(self, other: DaCompatible) -> Self | Dataset | DataTree:
-        return self._binary_op(other, operator.rshift)
-
-    @overload
-    def __lt__(self, other: Dataset) -> Dataset: ...
-
-    @overload
-    def __lt__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __lt__(self, other: DaCompatible) -> Self: ...
-
-    def __lt__(self, other: DaCompatible) -> Self | Dataset | DataTree:
+    def __lt__(self, other):
         return self._binary_op(other, operator.lt)
 
-    @overload
-    def __le__(self, other: Dataset) -> Dataset: ...
-
-    @overload
-    def __le__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __le__(self, other: DaCompatible) -> Self: ...
-
-    def __le__(self, other: DaCompatible) -> Self | Dataset | DataTree:
+    def __le__(self, other):
         return self._binary_op(other, operator.le)
 
-    @overload
-    def __gt__(self, other: Dataset) -> Dataset: ...
-
-    @overload
-    def __gt__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __gt__(self, other: DaCompatible) -> Self: ...
-
-    def __gt__(self, other: DaCompatible) -> Self | Dataset | DataTree:
+    def __gt__(self, other):
         return self._binary_op(other, operator.gt)
 
-    @overload
-    def __ge__(self, other: Dataset) -> Dataset: ...
-
-    @overload
-    def __ge__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __ge__(self, other: DaCompatible) -> Self: ...
-
-    def __ge__(self, other: DaCompatible) -> Self | Dataset | DataTree:
+    def __ge__(self, other):
         return self._binary_op(other, operator.ge)
 
-    @overload  # type:ignore[override]
-    def __eq__(self, other: Dataset) -> Dataset: ...
-
-    @overload
-    def __eq__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __eq__(self, other: DaCompatible) -> Self: ...
-
-    def __eq__(self, other: DaCompatible) -> Self | Dataset | DataTree:
+    def __eq__(self, other):
         return self._binary_op(other, nputils.array_eq)
 
-    @overload  # type:ignore[override]
-    def __ne__(self, other: Dataset) -> Dataset: ...
-
-    @overload
-    def __ne__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __ne__(self, other: DaCompatible) -> Self: ...
-
-    def __ne__(self, other: DaCompatible) -> Self | Dataset | DataTree:
+    def __ne__(self, other):
         return self._binary_op(other, nputils.array_ne)
 
-    # When __eq__ is defined but __hash__ is not, then an object is unhashable,
-    # and it should be declared as follows:
-    __hash__: None  # type:ignore[assignment]
-
-    def __radd__(self, other: DaCompatible) -> Self:
+    def __radd__(self, other):
         return self._binary_op(other, operator.add, reflexive=True)
 
-    def __rsub__(self, other: DaCompatible) -> Self:
+    def __rsub__(self, other):
         return self._binary_op(other, operator.sub, reflexive=True)
 
-    def __rmul__(self, other: DaCompatible) -> Self:
+    def __rmul__(self, other):
         return self._binary_op(other, operator.mul, reflexive=True)
 
-    def __rpow__(self, other: DaCompatible) -> Self:
+    def __rpow__(self, other):
         return self._binary_op(other, operator.pow, reflexive=True)
 
-    def __rtruediv__(self, other: DaCompatible) -> Self:
+    def __rtruediv__(self, other):
         return self._binary_op(other, operator.truediv, reflexive=True)
 
-    def __rfloordiv__(self, other: DaCompatible) -> Self:
+    def __rfloordiv__(self, other):
         return self._binary_op(other, operator.floordiv, reflexive=True)
 
-    def __rmod__(self, other: DaCompatible) -> Self:
+    def __rmod__(self, other):
         return self._binary_op(other, operator.mod, reflexive=True)
 
-    def __rand__(self, other: DaCompatible) -> Self:
+    def __rand__(self, other):
         return self._binary_op(other, operator.and_, reflexive=True)
 
-    def __rxor__(self, other: DaCompatible) -> Self:
+    def __rxor__(self, other):
         return self._binary_op(other, operator.xor, reflexive=True)
 
-    def __ror__(self, other: DaCompatible) -> Self:
+    def __ror__(self, other):
         return self._binary_op(other, operator.or_, reflexive=True)
 
-    def _inplace_binary_op(self, other: DaCompatible, f: Callable) -> Self:
+    def _inplace_binary_op(self, other, f):
         raise NotImplementedError
 
-    def __iadd__(self, other: DaCompatible) -> Self:  # type:ignore[misc]
+    def __iadd__(self, other):
         return self._inplace_binary_op(other, operator.iadd)
 
-    def __isub__(self, other: DaCompatible) -> Self:  # type:ignore[misc]
+    def __isub__(self, other):
         return self._inplace_binary_op(other, operator.isub)
 
-    def __imul__(self, other: DaCompatible) -> Self:  # type:ignore[misc]
+    def __imul__(self, other):
         return self._inplace_binary_op(other, operator.imul)
 
-    def __ipow__(self, other: DaCompatible) -> Self:  # type:ignore[misc]
+    def __ipow__(self, other):
         return self._inplace_binary_op(other, operator.ipow)
 
-    def __itruediv__(self, other: DaCompatible) -> Self:  # type:ignore[misc]
+    def __itruediv__(self, other):
         return self._inplace_binary_op(other, operator.itruediv)
 
-    def __ifloordiv__(self, other: DaCompatible) -> Self:  # type:ignore[misc]
+    def __ifloordiv__(self, other):
         return self._inplace_binary_op(other, operator.ifloordiv)
 
-    def __imod__(self, other: DaCompatible) -> Self:  # type:ignore[misc]
+    def __imod__(self, other):
         return self._inplace_binary_op(other, operator.imod)
 
-    def __iand__(self, other: DaCompatible) -> Self:  # type:ignore[misc]
+    def __iand__(self, other):
         return self._inplace_binary_op(other, operator.iand)
 
-    def __ixor__(self, other: DaCompatible) -> Self:  # type:ignore[misc]
+    def __ixor__(self, other):
         return self._inplace_binary_op(other, operator.ixor)
 
-    def __ior__(self, other: DaCompatible) -> Self:  # type:ignore[misc]
+    def __ior__(self, other):
         return self._inplace_binary_op(other, operator.ior)
 
-    def __ilshift__(self, other: DaCompatible) -> Self:  # type:ignore[misc]
-        return self._inplace_binary_op(other, operator.ilshift)
-
-    def __irshift__(self, other: DaCompatible) -> Self:  # type:ignore[misc]
-        return self._inplace_binary_op(other, operator.irshift)
-
-    def _unary_op(self, f: Callable, *args: Any, **kwargs: Any) -> Self:
+    def _unary_op(self, f, *args, **kwargs):
         raise NotImplementedError
 
-    def __neg__(self) -> Self:
+    def __neg__(self):
         return self._unary_op(operator.neg)
 
-    def __pos__(self) -> Self:
+    def __pos__(self):
         return self._unary_op(operator.pos)
 
-    def __abs__(self) -> Self:
+    def __abs__(self):
         return self._unary_op(operator.abs)
 
-    def __invert__(self) -> Self:
+    def __invert__(self):
         return self._unary_op(operator.invert)
 
-    def round(self, *args: Any, **kwargs: Any) -> Self:
+    def round(self, *args, **kwargs):
         return self._unary_op(ops.round_, *args, **kwargs)
 
-    def argsort(self, *args: Any, **kwargs: Any) -> Self:
+    def argsort(self, *args, **kwargs):
         return self._unary_op(ops.argsort, *args, **kwargs)
 
-    def conj(self, *args: Any, **kwargs: Any) -> Self:
+    def conj(self, *args, **kwargs):
         return self._unary_op(ops.conj, *args, **kwargs)
 
-    def conjugate(self, *args: Any, **kwargs: Any) -> Self:
+    def conjugate(self, *args, **kwargs):
         return self._unary_op(ops.conjugate, *args, **kwargs)
 
     __add__.__doc__ = operator.add.__doc__
@@ -838,8 +350,6 @@ class DataArrayOpsMixin:
     __and__.__doc__ = operator.and_.__doc__
     __xor__.__doc__ = operator.xor.__doc__
     __or__.__doc__ = operator.or_.__doc__
-    __lshift__.__doc__ = operator.lshift.__doc__
-    __rshift__.__doc__ = operator.rshift.__doc__
     __lt__.__doc__ = operator.lt.__doc__
     __le__.__doc__ = operator.le.__doc__
     __gt__.__doc__ = operator.gt.__doc__
@@ -866,8 +376,6 @@ class DataArrayOpsMixin:
     __iand__.__doc__ = operator.iand.__doc__
     __ixor__.__doc__ = operator.ixor.__doc__
     __ior__.__doc__ = operator.ior.__doc__
-    __ilshift__.__doc__ = operator.ilshift.__doc__
-    __irshift__.__doc__ = operator.irshift.__doc__
     __neg__.__doc__ = operator.neg.__doc__
     __pos__.__doc__ = operator.pos.__doc__
     __abs__.__doc__ = operator.abs.__doc__
@@ -878,454 +386,148 @@ class DataArrayOpsMixin:
     conjugate.__doc__ = ops.conjugate.__doc__
 
 
-class VariableOpsMixin(Generic[ShapeType_co, DType_co, DimType_co]):  # noqa: UP046
+class VariableOpsMixin:
     __slots__ = ()
 
-    def _binary_op(
-        self, other: VarCompatible, f: Callable, reflexive: bool = False
-    ) -> Variable[Shape, Any, DimType_co]:
+    def _binary_op(self, other, f, reflexive=False):
         raise NotImplementedError
 
-    @overload
-    def __add__[T: DataArray](self, other: T) -> T: ...
-
-    @overload
-    def __add__(self, other: Dataset) -> Dataset: ...
-
-    @overload
-    def __add__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __add__(self, other: VarCompatible) -> Variable[Shape, Any, DimType_co]: ...
-
-    def __add__(
-        self, other: VarCompatible
-    ) -> Variable[Shape, Any, DimType_co] | DataArray | Dataset | DataTree:
+    def __add__(self, other):
         return self._binary_op(other, operator.add)
 
-    @overload
-    def __sub__[T: DataArray](self, other: T) -> T: ...
-
-    @overload
-    def __sub__(self, other: Dataset) -> Dataset: ...
-
-    @overload
-    def __sub__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __sub__(self, other: VarCompatible) -> Variable[Shape, Any, DimType_co]: ...
-
-    def __sub__(
-        self, other: VarCompatible
-    ) -> Variable[Shape, Any, DimType_co] | DataArray | Dataset | DataTree:
+    def __sub__(self, other):
         return self._binary_op(other, operator.sub)
 
-    @overload
-    def __mul__[T: DataArray](self, other: T) -> T: ...
-
-    @overload
-    def __mul__(self, other: Dataset) -> Dataset: ...
-
-    @overload
-    def __mul__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __mul__(self, other: VarCompatible) -> Variable[Shape, Any, DimType_co]: ...
-
-    def __mul__(
-        self, other: VarCompatible
-    ) -> Variable[Shape, Any, DimType_co] | DataArray | Dataset | DataTree:
+    def __mul__(self, other):
         return self._binary_op(other, operator.mul)
 
-    @overload
-    def __pow__[T: DataArray](self, other: T) -> T: ...
-
-    @overload
-    def __pow__(self, other: Dataset) -> Dataset: ...
-
-    @overload
-    def __pow__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __pow__(self, other: VarCompatible) -> Variable[Shape, Any, DimType_co]: ...
-
-    def __pow__(
-        self, other: VarCompatible
-    ) -> Variable[Shape, Any, DimType_co] | DataArray | Dataset | DataTree:
+    def __pow__(self, other):
         return self._binary_op(other, operator.pow)
 
-    @overload
-    def __truediv__[T: DataArray](self, other: T) -> T: ...
-
-    @overload
-    def __truediv__(self, other: Dataset) -> Dataset: ...
-
-    @overload
-    def __truediv__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __truediv__(self, other: VarCompatible) -> Variable[Shape, Any, DimType_co]: ...
-
-    def __truediv__(
-        self, other: VarCompatible
-    ) -> Variable[Shape, Any, DimType_co] | DataArray | Dataset | DataTree:
+    def __truediv__(self, other):
         return self._binary_op(other, operator.truediv)
 
-    @overload
-    def __floordiv__[T: DataArray](self, other: T) -> T: ...
-
-    @overload
-    def __floordiv__(self, other: Dataset) -> Dataset: ...
-
-    @overload
-    def __floordiv__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __floordiv__(
-        self, other: VarCompatible
-    ) -> Variable[Shape, Any, DimType_co]: ...
-
-    def __floordiv__(
-        self, other: VarCompatible
-    ) -> Variable[Shape, Any, DimType_co] | DataArray | Dataset | DataTree:
+    def __floordiv__(self, other):
         return self._binary_op(other, operator.floordiv)
 
-    @overload
-    def __mod__[T: DataArray](self, other: T) -> T: ...
-
-    @overload
-    def __mod__(self, other: Dataset) -> Dataset: ...
-
-    @overload
-    def __mod__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __mod__(self, other: VarCompatible) -> Variable[Shape, Any, DimType_co]: ...
-
-    def __mod__(
-        self, other: VarCompatible
-    ) -> Variable[Shape, Any, DimType_co] | DataArray | Dataset | DataTree:
+    def __mod__(self, other):
         return self._binary_op(other, operator.mod)
 
-    @overload
-    def __and__[T: DataArray](self, other: T) -> T: ...
-
-    @overload
-    def __and__(self, other: Dataset) -> Dataset: ...
-
-    @overload
-    def __and__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __and__(self, other: VarCompatible) -> Variable[Shape, Any, DimType_co]: ...
-
-    def __and__(
-        self, other: VarCompatible
-    ) -> Variable[Shape, Any, DimType_co] | DataArray | Dataset | DataTree:
+    def __and__(self, other):
         return self._binary_op(other, operator.and_)
 
-    @overload
-    def __xor__[T: DataArray](self, other: T) -> T: ...
-
-    @overload
-    def __xor__(self, other: Dataset) -> Dataset: ...
-
-    @overload
-    def __xor__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __xor__(self, other: VarCompatible) -> Variable[Shape, Any, DimType_co]: ...
-
-    def __xor__(
-        self, other: VarCompatible
-    ) -> Variable[Shape, Any, DimType_co] | DataArray | Dataset | DataTree:
+    def __xor__(self, other):
         return self._binary_op(other, operator.xor)
 
-    @overload
-    def __or__[T: DataArray](self, other: T) -> T: ...
-
-    @overload
-    def __or__(self, other: Dataset) -> Dataset: ...
-
-    @overload
-    def __or__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __or__(self, other: VarCompatible) -> Variable[Shape, Any, DimType_co]: ...
-
-    def __or__(
-        self, other: VarCompatible
-    ) -> Variable[Shape, Any, DimType_co] | DataArray | Dataset | DataTree:
+    def __or__(self, other):
         return self._binary_op(other, operator.or_)
 
-    @overload
-    def __lshift__[T: DataArray](self, other: T) -> T: ...
-
-    @overload
-    def __lshift__(self, other: Dataset) -> Dataset: ...
-
-    @overload
-    def __lshift__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __lshift__(self, other: VarCompatible) -> Variable[Shape, Any, DimType_co]: ...
-
-    def __lshift__(
-        self, other: VarCompatible
-    ) -> Variable[Shape, Any, DimType_co] | DataArray | Dataset | DataTree:
-        return self._binary_op(other, operator.lshift)
-
-    @overload
-    def __rshift__[T: DataArray](self, other: T) -> T: ...
-
-    @overload
-    def __rshift__(self, other: Dataset) -> Dataset: ...
-
-    @overload
-    def __rshift__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __rshift__(self, other: VarCompatible) -> Variable[Shape, Any, DimType_co]: ...
-
-    def __rshift__(
-        self, other: VarCompatible
-    ) -> Variable[Shape, Any, DimType_co] | DataArray | Dataset | DataTree:
-        return self._binary_op(other, operator.rshift)
-
-    @overload
-    def __lt__[T: DataArray](self, other: T) -> T: ...
-
-    @overload
-    def __lt__(self, other: Dataset) -> Dataset: ...
-
-    @overload
-    def __lt__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __lt__(
-        self, other: VarCompatible
-    ) -> Variable[Shape, np.dtype[np.bool_], DimType_co]: ...
-
-    def __lt__(
-        self, other: VarCompatible
-    ) -> (
-        Variable[Shape, np.dtype[np.bool_], DimType_co] | DataArray | Dataset | DataTree
-    ):
+    def __lt__(self, other):
         return self._binary_op(other, operator.lt)
 
-    @overload
-    def __le__[T: DataArray](self, other: T) -> T: ...
-
-    @overload
-    def __le__(self, other: Dataset) -> Dataset: ...
-
-    @overload
-    def __le__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __le__(
-        self, other: VarCompatible
-    ) -> Variable[Shape, np.dtype[np.bool_], DimType_co]: ...
-
-    def __le__(
-        self, other: VarCompatible
-    ) -> (
-        Variable[Shape, np.dtype[np.bool_], DimType_co] | DataArray | Dataset | DataTree
-    ):
+    def __le__(self, other):
         return self._binary_op(other, operator.le)
 
-    @overload
-    def __gt__[T: DataArray](self, other: T) -> T: ...
-
-    @overload
-    def __gt__(self, other: Dataset) -> Dataset: ...
-
-    @overload
-    def __gt__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __gt__(
-        self, other: VarCompatible
-    ) -> Variable[Shape, np.dtype[np.bool_], DimType_co]: ...
-
-    def __gt__(
-        self, other: VarCompatible
-    ) -> (
-        Variable[Shape, np.dtype[np.bool_], DimType_co] | DataArray | Dataset | DataTree
-    ):
+    def __gt__(self, other):
         return self._binary_op(other, operator.gt)
 
-    @overload
-    def __ge__[T: DataArray](self, other: T) -> T: ...
-
-    @overload
-    def __ge__(self, other: Dataset) -> Dataset: ...
-
-    @overload
-    def __ge__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __ge__(
-        self, other: VarCompatible
-    ) -> Variable[Shape, np.dtype[np.bool_], DimType_co]: ...
-
-    def __ge__(
-        self, other: VarCompatible
-    ) -> (
-        Variable[Shape, np.dtype[np.bool_], DimType_co] | DataArray | Dataset | DataTree
-    ):
+    def __ge__(self, other):
         return self._binary_op(other, operator.ge)
 
-    @overload  # type:ignore[override]
-    def __eq__[T: DataArray](self, other: T) -> T: ...
-
-    @overload
-    def __eq__(self, other: Dataset) -> Dataset: ...
-
-    @overload
-    def __eq__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __eq__(
-        self, other: VarCompatible
-    ) -> Variable[Shape, np.dtype[np.bool_], DimType_co]: ...
-
-    def __eq__(
-        self, other: VarCompatible
-    ) -> (
-        Variable[Shape, np.dtype[np.bool_], DimType_co] | DataArray | Dataset | DataTree
-    ):
+    def __eq__(self, other):
         return self._binary_op(other, nputils.array_eq)
 
-    @overload  # type:ignore[override]
-    def __ne__[T: DataArray](self, other: T) -> T: ...
-
-    @overload
-    def __ne__(self, other: Dataset) -> Dataset: ...
-
-    @overload
-    def __ne__(self, other: DataTree) -> DataTree: ...
-
-    @overload
-    def __ne__(
-        self, other: VarCompatible
-    ) -> Variable[Shape, np.dtype[np.bool_], DimType_co]: ...
-
-    def __ne__(
-        self, other: VarCompatible
-    ) -> (
-        Variable[Shape, np.dtype[np.bool_], DimType_co] | DataArray | Dataset | DataTree
-    ):
+    def __ne__(self, other):
         return self._binary_op(other, nputils.array_ne)
 
-    # When __eq__ is defined but __hash__ is not, then an object is unhashable,
-    # and it should be declared as follows:
-    __hash__: None  # type:ignore[assignment]
-
-    def __radd__(self, other: VarCompatible) -> Variable[Shape, Any, DimType_co]:
+    def __radd__(self, other):
         return self._binary_op(other, operator.add, reflexive=True)
 
-    def __rsub__(self, other: VarCompatible) -> Variable[Shape, Any, DimType_co]:
+    def __rsub__(self, other):
         return self._binary_op(other, operator.sub, reflexive=True)
 
-    def __rmul__(self, other: VarCompatible) -> Variable[Shape, Any, DimType_co]:
+    def __rmul__(self, other):
         return self._binary_op(other, operator.mul, reflexive=True)
 
-    def __rpow__(self, other: VarCompatible) -> Variable[Shape, Any, DimType_co]:
+    def __rpow__(self, other):
         return self._binary_op(other, operator.pow, reflexive=True)
 
-    def __rtruediv__(self, other: VarCompatible) -> Variable[Shape, Any, DimType_co]:
+    def __rtruediv__(self, other):
         return self._binary_op(other, operator.truediv, reflexive=True)
 
-    def __rfloordiv__(self, other: VarCompatible) -> Variable[Shape, Any, DimType_co]:
+    def __rfloordiv__(self, other):
         return self._binary_op(other, operator.floordiv, reflexive=True)
 
-    def __rmod__(self, other: VarCompatible) -> Variable[Shape, Any, DimType_co]:
+    def __rmod__(self, other):
         return self._binary_op(other, operator.mod, reflexive=True)
 
-    def __rand__(self, other: VarCompatible) -> Variable[Shape, Any, DimType_co]:
+    def __rand__(self, other):
         return self._binary_op(other, operator.and_, reflexive=True)
 
-    def __rxor__(self, other: VarCompatible) -> Variable[Shape, Any, DimType_co]:
+    def __rxor__(self, other):
         return self._binary_op(other, operator.xor, reflexive=True)
 
-    def __ror__(self, other: VarCompatible) -> Variable[Shape, Any, DimType_co]:
+    def __ror__(self, other):
         return self._binary_op(other, operator.or_, reflexive=True)
 
-    def _inplace_binary_op(self, other: VarCompatible, f: Callable) -> Self:
+    def _inplace_binary_op(self, other, f):
         raise NotImplementedError
 
-    def __iadd__(self, other: VarCompatible) -> Self:  # type:ignore[misc]
+    def __iadd__(self, other):
         return self._inplace_binary_op(other, operator.iadd)
 
-    def __isub__(self, other: VarCompatible) -> Self:  # type:ignore[misc]
+    def __isub__(self, other):
         return self._inplace_binary_op(other, operator.isub)
 
-    def __imul__(self, other: VarCompatible) -> Self:  # type:ignore[misc]
+    def __imul__(self, other):
         return self._inplace_binary_op(other, operator.imul)
 
-    def __ipow__(self, other: VarCompatible) -> Self:  # type:ignore[misc]
+    def __ipow__(self, other):
         return self._inplace_binary_op(other, operator.ipow)
 
-    def __itruediv__(self, other: VarCompatible) -> Self:  # type:ignore[misc]
+    def __itruediv__(self, other):
         return self._inplace_binary_op(other, operator.itruediv)
 
-    def __ifloordiv__(self, other: VarCompatible) -> Self:  # type:ignore[misc]
+    def __ifloordiv__(self, other):
         return self._inplace_binary_op(other, operator.ifloordiv)
 
-    def __imod__(self, other: VarCompatible) -> Self:  # type:ignore[misc]
+    def __imod__(self, other):
         return self._inplace_binary_op(other, operator.imod)
 
-    def __iand__(self, other: VarCompatible) -> Self:  # type:ignore[misc]
+    def __iand__(self, other):
         return self._inplace_binary_op(other, operator.iand)
 
-    def __ixor__(self, other: VarCompatible) -> Self:  # type:ignore[misc]
+    def __ixor__(self, other):
         return self._inplace_binary_op(other, operator.ixor)
 
-    def __ior__(self, other: VarCompatible) -> Self:  # type:ignore[misc]
+    def __ior__(self, other):
         return self._inplace_binary_op(other, operator.ior)
 
-    def __ilshift__(self, other: VarCompatible) -> Self:  # type:ignore[misc]
-        return self._inplace_binary_op(other, operator.ilshift)
-
-    def __irshift__(self, other: VarCompatible) -> Self:  # type:ignore[misc]
-        return self._inplace_binary_op(other, operator.irshift)
-
-    def _unary_op(
-        self, f: Callable, *args: Any, **kwargs: Any
-    ) -> Variable[Any, Any, DimType_co]:
+    def _unary_op(self, f, *args, **kwargs):
         raise NotImplementedError
 
-    def __neg__(self) -> Variable[ShapeType_co, DType_co, DimType_co]:
+    def __neg__(self):
         return self._unary_op(operator.neg)
 
-    def __pos__(self) -> Variable[ShapeType_co, DType_co, DimType_co]:
+    def __pos__(self):
         return self._unary_op(operator.pos)
 
-    def __abs__(self) -> Variable[ShapeType_co, Any, DimType_co]:
+    def __abs__(self):
         return self._unary_op(operator.abs)
 
-    def __invert__(self) -> Variable[ShapeType_co, DType_co, DimType_co]:
+    def __invert__(self):
         return self._unary_op(operator.invert)
 
-    def round(
-        self, *args: Any, **kwargs: Any
-    ) -> Variable[ShapeType_co, DType_co, DimType_co]:
+    def round(self, *args, **kwargs):
         return self._unary_op(ops.round_, *args, **kwargs)
 
-    def argsort(
-        self, *args: Any, **kwargs: Any
-    ) -> Variable[ShapeType_co, np.dtype[np.intp], DimType_co]:
+    def argsort(self, *args, **kwargs):
         return self._unary_op(ops.argsort, *args, **kwargs)
 
-    def conj(
-        self, *args: Any, **kwargs: Any
-    ) -> Variable[ShapeType_co, DType_co, DimType_co]:
+    def conj(self, *args, **kwargs):
         return self._unary_op(ops.conj, *args, **kwargs)
 
-    def conjugate(
-        self, *args: Any, **kwargs: Any
-    ) -> Variable[ShapeType_co, DType_co, DimType_co]:
+    def conjugate(self, *args, **kwargs):
         return self._unary_op(ops.conjugate, *args, **kwargs)
 
     __add__.__doc__ = operator.add.__doc__
@@ -1338,8 +540,6 @@ class VariableOpsMixin(Generic[ShapeType_co, DType_co, DimType_co]):  # noqa: UP
     __and__.__doc__ = operator.and_.__doc__
     __xor__.__doc__ = operator.xor.__doc__
     __or__.__doc__ = operator.or_.__doc__
-    __lshift__.__doc__ = operator.lshift.__doc__
-    __rshift__.__doc__ = operator.rshift.__doc__
     __lt__.__doc__ = operator.lt.__doc__
     __le__.__doc__ = operator.le.__doc__
     __gt__.__doc__ = operator.gt.__doc__
@@ -1366,8 +566,6 @@ class VariableOpsMixin(Generic[ShapeType_co, DType_co, DimType_co]):  # noqa: UP
     __iand__.__doc__ = operator.iand.__doc__
     __ixor__.__doc__ = operator.ixor.__doc__
     __ior__.__doc__ = operator.ior.__doc__
-    __ilshift__.__doc__ = operator.ilshift.__doc__
-    __irshift__.__doc__ = operator.irshift.__doc__
     __neg__.__doc__ = operator.neg.__doc__
     __pos__.__doc__ = operator.pos.__doc__
     __abs__.__doc__ = operator.abs.__doc__
@@ -1381,97 +579,85 @@ class VariableOpsMixin(Generic[ShapeType_co, DType_co, DimType_co]):  # noqa: UP
 class DatasetGroupByOpsMixin:
     __slots__ = ()
 
-    def _binary_op(
-        self, other: Dataset | DataArray, f: Callable, reflexive: bool = False
-    ) -> Dataset:
+    def _binary_op(self, other, f, reflexive=False):
         raise NotImplementedError
 
-    def __add__(self, other: Dataset | DataArray) -> Dataset:
+    def __add__(self, other):
         return self._binary_op(other, operator.add)
 
-    def __sub__(self, other: Dataset | DataArray) -> Dataset:
+    def __sub__(self, other):
         return self._binary_op(other, operator.sub)
 
-    def __mul__(self, other: Dataset | DataArray) -> Dataset:
+    def __mul__(self, other):
         return self._binary_op(other, operator.mul)
 
-    def __pow__(self, other: Dataset | DataArray) -> Dataset:
+    def __pow__(self, other):
         return self._binary_op(other, operator.pow)
 
-    def __truediv__(self, other: Dataset | DataArray) -> Dataset:
+    def __truediv__(self, other):
         return self._binary_op(other, operator.truediv)
 
-    def __floordiv__(self, other: Dataset | DataArray) -> Dataset:
+    def __floordiv__(self, other):
         return self._binary_op(other, operator.floordiv)
 
-    def __mod__(self, other: Dataset | DataArray) -> Dataset:
+    def __mod__(self, other):
         return self._binary_op(other, operator.mod)
 
-    def __and__(self, other: Dataset | DataArray) -> Dataset:
+    def __and__(self, other):
         return self._binary_op(other, operator.and_)
 
-    def __xor__(self, other: Dataset | DataArray) -> Dataset:
+    def __xor__(self, other):
         return self._binary_op(other, operator.xor)
 
-    def __or__(self, other: Dataset | DataArray) -> Dataset:
+    def __or__(self, other):
         return self._binary_op(other, operator.or_)
 
-    def __lshift__(self, other: Dataset | DataArray) -> Dataset:
-        return self._binary_op(other, operator.lshift)
-
-    def __rshift__(self, other: Dataset | DataArray) -> Dataset:
-        return self._binary_op(other, operator.rshift)
-
-    def __lt__(self, other: Dataset | DataArray) -> Dataset:
+    def __lt__(self, other):
         return self._binary_op(other, operator.lt)
 
-    def __le__(self, other: Dataset | DataArray) -> Dataset:
+    def __le__(self, other):
         return self._binary_op(other, operator.le)
 
-    def __gt__(self, other: Dataset | DataArray) -> Dataset:
+    def __gt__(self, other):
         return self._binary_op(other, operator.gt)
 
-    def __ge__(self, other: Dataset | DataArray) -> Dataset:
+    def __ge__(self, other):
         return self._binary_op(other, operator.ge)
 
-    def __eq__(self, other: Dataset | DataArray) -> Dataset:  # type:ignore[override]
+    def __eq__(self, other):
         return self._binary_op(other, nputils.array_eq)
 
-    def __ne__(self, other: Dataset | DataArray) -> Dataset:  # type:ignore[override]
+    def __ne__(self, other):
         return self._binary_op(other, nputils.array_ne)
 
-    # When __eq__ is defined but __hash__ is not, then an object is unhashable,
-    # and it should be declared as follows:
-    __hash__: None  # type:ignore[assignment]
-
-    def __radd__(self, other: Dataset | DataArray) -> Dataset:
+    def __radd__(self, other):
         return self._binary_op(other, operator.add, reflexive=True)
 
-    def __rsub__(self, other: Dataset | DataArray) -> Dataset:
+    def __rsub__(self, other):
         return self._binary_op(other, operator.sub, reflexive=True)
 
-    def __rmul__(self, other: Dataset | DataArray) -> Dataset:
+    def __rmul__(self, other):
         return self._binary_op(other, operator.mul, reflexive=True)
 
-    def __rpow__(self, other: Dataset | DataArray) -> Dataset:
+    def __rpow__(self, other):
         return self._binary_op(other, operator.pow, reflexive=True)
 
-    def __rtruediv__(self, other: Dataset | DataArray) -> Dataset:
+    def __rtruediv__(self, other):
         return self._binary_op(other, operator.truediv, reflexive=True)
 
-    def __rfloordiv__(self, other: Dataset | DataArray) -> Dataset:
+    def __rfloordiv__(self, other):
         return self._binary_op(other, operator.floordiv, reflexive=True)
 
-    def __rmod__(self, other: Dataset | DataArray) -> Dataset:
+    def __rmod__(self, other):
         return self._binary_op(other, operator.mod, reflexive=True)
 
-    def __rand__(self, other: Dataset | DataArray) -> Dataset:
+    def __rand__(self, other):
         return self._binary_op(other, operator.and_, reflexive=True)
 
-    def __rxor__(self, other: Dataset | DataArray) -> Dataset:
+    def __rxor__(self, other):
         return self._binary_op(other, operator.xor, reflexive=True)
 
-    def __ror__(self, other: Dataset | DataArray) -> Dataset:
+    def __ror__(self, other):
         return self._binary_op(other, operator.or_, reflexive=True)
 
     __add__.__doc__ = operator.add.__doc__
@@ -1484,8 +670,6 @@ class DatasetGroupByOpsMixin:
     __and__.__doc__ = operator.and_.__doc__
     __xor__.__doc__ = operator.xor.__doc__
     __or__.__doc__ = operator.or_.__doc__
-    __lshift__.__doc__ = operator.lshift.__doc__
-    __rshift__.__doc__ = operator.rshift.__doc__
     __lt__.__doc__ = operator.lt.__doc__
     __le__.__doc__ = operator.le.__doc__
     __gt__.__doc__ = operator.gt.__doc__
@@ -1507,97 +691,85 @@ class DatasetGroupByOpsMixin:
 class DataArrayGroupByOpsMixin:
     __slots__ = ()
 
-    def _binary_op[T: (DataArray, Dataset)](
-        self, other: T, f: Callable, reflexive: bool = False
-    ) -> T:
+    def _binary_op(self, other, f, reflexive=False):
         raise NotImplementedError
 
-    def __add__[T: (DataArray, Dataset)](self, other: T) -> T:
+    def __add__(self, other):
         return self._binary_op(other, operator.add)
 
-    def __sub__[T: (DataArray, Dataset)](self, other: T) -> T:
+    def __sub__(self, other):
         return self._binary_op(other, operator.sub)
 
-    def __mul__[T: (DataArray, Dataset)](self, other: T) -> T:
+    def __mul__(self, other):
         return self._binary_op(other, operator.mul)
 
-    def __pow__[T: (DataArray, Dataset)](self, other: T) -> T:
+    def __pow__(self, other):
         return self._binary_op(other, operator.pow)
 
-    def __truediv__[T: (DataArray, Dataset)](self, other: T) -> T:
+    def __truediv__(self, other):
         return self._binary_op(other, operator.truediv)
 
-    def __floordiv__[T: (DataArray, Dataset)](self, other: T) -> T:
+    def __floordiv__(self, other):
         return self._binary_op(other, operator.floordiv)
 
-    def __mod__[T: (DataArray, Dataset)](self, other: T) -> T:
+    def __mod__(self, other):
         return self._binary_op(other, operator.mod)
 
-    def __and__[T: (DataArray, Dataset)](self, other: T) -> T:
+    def __and__(self, other):
         return self._binary_op(other, operator.and_)
 
-    def __xor__[T: (DataArray, Dataset)](self, other: T) -> T:
+    def __xor__(self, other):
         return self._binary_op(other, operator.xor)
 
-    def __or__[T: (DataArray, Dataset)](self, other: T) -> T:
+    def __or__(self, other):
         return self._binary_op(other, operator.or_)
 
-    def __lshift__[T: (DataArray, Dataset)](self, other: T) -> T:
-        return self._binary_op(other, operator.lshift)
-
-    def __rshift__[T: (DataArray, Dataset)](self, other: T) -> T:
-        return self._binary_op(other, operator.rshift)
-
-    def __lt__[T: (DataArray, Dataset)](self, other: T) -> T:
+    def __lt__(self, other):
         return self._binary_op(other, operator.lt)
 
-    def __le__[T: (DataArray, Dataset)](self, other: T) -> T:
+    def __le__(self, other):
         return self._binary_op(other, operator.le)
 
-    def __gt__[T: (DataArray, Dataset)](self, other: T) -> T:
+    def __gt__(self, other):
         return self._binary_op(other, operator.gt)
 
-    def __ge__[T: (DataArray, Dataset)](self, other: T) -> T:
+    def __ge__(self, other):
         return self._binary_op(other, operator.ge)
 
-    def __eq__[T: (DataArray, Dataset)](self, other: T) -> T:  # type:ignore[override]
+    def __eq__(self, other):
         return self._binary_op(other, nputils.array_eq)
 
-    def __ne__[T: (DataArray, Dataset)](self, other: T) -> T:  # type:ignore[override]
+    def __ne__(self, other):
         return self._binary_op(other, nputils.array_ne)
 
-    # When __eq__ is defined but __hash__ is not, then an object is unhashable,
-    # and it should be declared as follows:
-    __hash__: None  # type:ignore[assignment]
-
-    def __radd__[T: (DataArray, Dataset)](self, other: T) -> T:
+    def __radd__(self, other):
         return self._binary_op(other, operator.add, reflexive=True)
 
-    def __rsub__[T: (DataArray, Dataset)](self, other: T) -> T:
+    def __rsub__(self, other):
         return self._binary_op(other, operator.sub, reflexive=True)
 
-    def __rmul__[T: (DataArray, Dataset)](self, other: T) -> T:
+    def __rmul__(self, other):
         return self._binary_op(other, operator.mul, reflexive=True)
 
-    def __rpow__[T: (DataArray, Dataset)](self, other: T) -> T:
+    def __rpow__(self, other):
         return self._binary_op(other, operator.pow, reflexive=True)
 
-    def __rtruediv__[T: (DataArray, Dataset)](self, other: T) -> T:
+    def __rtruediv__(self, other):
         return self._binary_op(other, operator.truediv, reflexive=True)
 
-    def __rfloordiv__[T: (DataArray, Dataset)](self, other: T) -> T:
+    def __rfloordiv__(self, other):
         return self._binary_op(other, operator.floordiv, reflexive=True)
 
-    def __rmod__[T: (DataArray, Dataset)](self, other: T) -> T:
+    def __rmod__(self, other):
         return self._binary_op(other, operator.mod, reflexive=True)
 
-    def __rand__[T: (DataArray, Dataset)](self, other: T) -> T:
+    def __rand__(self, other):
         return self._binary_op(other, operator.and_, reflexive=True)
 
-    def __rxor__[T: (DataArray, Dataset)](self, other: T) -> T:
+    def __rxor__(self, other):
         return self._binary_op(other, operator.xor, reflexive=True)
 
-    def __ror__[T: (DataArray, Dataset)](self, other: T) -> T:
+    def __ror__(self, other):
         return self._binary_op(other, operator.or_, reflexive=True)
 
     __add__.__doc__ = operator.add.__doc__
@@ -1610,8 +782,6 @@ class DataArrayGroupByOpsMixin:
     __and__.__doc__ = operator.and_.__doc__
     __xor__.__doc__ = operator.xor.__doc__
     __or__.__doc__ = operator.or_.__doc__
-    __lshift__.__doc__ = operator.lshift.__doc__
-    __rshift__.__doc__ = operator.rshift.__doc__
     __lt__.__doc__ = operator.lt.__doc__
     __le__.__doc__ = operator.le.__doc__
     __gt__.__doc__ = operator.gt.__doc__

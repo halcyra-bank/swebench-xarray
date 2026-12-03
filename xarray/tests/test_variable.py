@@ -1,30 +1,19 @@
 from __future__ import annotations
 
-import operator
 import warnings
-from abc import ABC
-from collections.abc import Callable
 from copy import copy, deepcopy
 from datetime import datetime, timedelta
 from textwrap import dedent
-from typing import Any
 
 import numpy as np
 import pandas as pd
 import pytest
 import pytz
+from packaging.version import Version
 
-from xarray import (
-    Coordinates,
-    DataArray,
-    Dataset,
-    IndexVariable,
-    Variable,
-    set_options,
-)
+from xarray import Coordinate, DataArray, Dataset, IndexVariable, Variable, set_options
 from xarray.core import dtypes, duck_array_ops, indexing
 from xarray.core.common import full_like, ones_like, zeros_like
-from xarray.core.extension_array import PandasExtensionArray
 from xarray.core.indexing import (
     BasicIndexer,
     CopyOnWriteArray,
@@ -36,29 +25,28 @@ from xarray.core.indexing import (
     PandasIndexingAdapter,
     VectorizedIndexer,
 )
-from xarray.core.types import T_DuckArray
+from xarray.core.pycompat import array_type
 from xarray.core.utils import NDArrayMixin
 from xarray.core.variable import as_compatible_data, as_variable
-from xarray.tests import (
-    DuckArrayWrapper,
-    IndexableArray,
+from xarray.tests import requires_bottleneck
+
+from . import (
     assert_allclose,
     assert_array_equal,
     assert_equal,
     assert_identical,
     assert_no_warnings,
-    dask_array_type,
-    has_dask_array_expr,
-    has_pandas_3,
+    has_pandas_version_two,
     raise_if_dask_computes,
-    requires_bottleneck,
     requires_cupy,
     requires_dask,
+    requires_pandas_version_two,
     requires_pint,
     requires_sparse,
     source_ndarray,
 )
-from xarray.tests.test_namedarray import NamedArraySubclassobjects
+
+dask_array_type = array_type("dask")
 
 _PAD_XR_NP_ARGS = [
     [{"x": (2, 1)}, ((2, 1), (0, 0), (0, 0))],
@@ -74,91 +62,32 @@ def var():
     return Variable(dims=list("xyz"), data=np.random.rand(3, 4, 5))
 
 
-@pytest.mark.parametrize(
-    "data",
-    [
-        np.array(["a", "bc", "def"], dtype=object),
-        np.array(["2019-01-01", "2019-01-02", "2019-01-03"], dtype="datetime64[ns]"),
-        np.array([datetime(2000, 1, 1), datetime(2000, 1, 2)], dtype=object),
-        np.array([timedelta(seconds=1), timedelta(seconds=2)], dtype=object),
-        np.array([1, "a"], dtype=object),
-    ],
-)
-def test_as_compatible_data_writeable(data):
-    # In pandas 3 the mode.copy_on_write option defaults to True, so the option
-    # setting logic can be removed once our minimum version of pandas is
-    # greater than or equal to 3.
-    if not has_pandas_3:
-        pd.set_option("mode.copy_on_write", True)
-    # GH8843, ensure writeable arrays for data_vars even with
-    # pandas copy-on-write mode
-    assert as_compatible_data(data).flags.writeable
-    if not has_pandas_3:
-        pd.reset_option("mode.copy_on_write")
+class VariableSubclassobjects:
+    cls: staticmethod[Variable]
 
+    def test_properties(self):
+        data = 0.5 * np.arange(10)
+        v = self.cls(["time"], data, {"foo": "bar"})
+        assert v.dims == ("time",)
+        assert_array_equal(v.values, data)
+        assert v.dtype == float
+        assert v.shape == (10,)
+        assert v.size == 10
+        assert v.sizes == {"time": 10}
+        assert v.nbytes == 80
+        assert v.ndim == 1
+        assert len(v) == 10
+        assert v.attrs == {"foo": "bar"}
 
-@pytest.mark.parametrize(
-    "data",
-    [
-        pytest.param(np.array(["a", "bc"], dtype=object), id="string"),
-        pytest.param(np.array([1, 2], dtype=object), id="integer"),
-        pytest.param(np.array([datetime(2000, 1, 1)], dtype=object), id="datetime"),
-        pytest.param(np.array([timedelta(seconds=1)], dtype=object), id="timedelta"),
-        pytest.param(
-            np.array([np.datetime64("2000-01-01", "s")], dtype=object),
-            id="datetime64",
-        ),
-        # GH11484: labelled "mixed" / "datetime" by infer_dtype, but must still be
-        # handled exactly like the pd.Series roundtrip handles them
-        pytest.param(
-            np.array([pd.Timestamp("2000"), np.datetime64("2000-01-02")], dtype=object),
-            id="timestamp-and-datetime64",
-        ),
-        pytest.param(
-            np.array(
-                [pd.Timestamp("2000", tz="UTC"), pd.Timestamp("2000", tz="US/Eastern")],
-                dtype=object,
-            ),
-            id="mixed-timezones",
-        ),
-        pytest.param(
-            np.array(
-                [datetime(2000, 1, 1, tzinfo=pytz.utc), datetime(2000, 1, 1)],
-                dtype=object,
-            ),
-            id="tz-aware-and-naive",
-        ),
-    ],
-)
-# TODO: remove the infer_string parametrization (and the filterwarnings mark)
-#       once the option is removed in pandas 4.0
-@pytest.mark.filterwarnings("ignore:The 'future.infer_string' option is deprecated")
-@pytest.mark.parametrize("infer_string", [False, True])
-def test_as_compatible_data_object_matches_pandas_roundtrip(data, infer_string):
-    # GH11470: skipping the pd.Series roundtrip must not change the result
-    with pd.option_context("future.infer_string", infer_string):
-        expected = np.asarray(pd.Series(data, copy=False))
-        actual = as_compatible_data(data)
-    assert actual.dtype == expected.dtype
-    np.testing.assert_array_equal(actual, expected)
-
-
-# TODO: remove the option_context (and the filterwarnings mark) once the option
-#       is removed in pandas 4.0
-@pytest.mark.filterwarnings("ignore:The 'future.infer_string' option is deprecated")
-def test_as_compatible_data_object_strings_keep_none():
-    # GH11470: object strings are returned as-is, so None is not turned into NaN
-    # like the pd.Series roundtrip does when pandas infers the str dtype
-    data = np.array(["a", None], dtype=object)
-    with pd.option_context("future.infer_string", True):
-        assert as_compatible_data(data)[1] is None
-
-
-class VariableSubclassobjects(NamedArraySubclassobjects, ABC):
-    @pytest.fixture
-    def target(self, data):
-        data = 0.5 * np.arange(10).reshape(2, 5)
-        return Variable(["x", "y"], data)
+    def test_attrs(self):
+        v = self.cls(["time"], 0.5 * np.arange(10))
+        assert v.attrs == {}
+        attrs = {"foo": "bar"}
+        v.attrs = attrs
+        assert v.attrs == attrs
+        assert isinstance(v.attrs, dict)
+        v.attrs["foo"] = "baz"
+        assert v.attrs["foo"] == "baz"
 
     def test_getitem_dict(self):
         v = self.cls(["x"], np.random.randn(5))
@@ -194,7 +123,7 @@ class VariableSubclassobjects(NamedArraySubclassobjects, ABC):
     def test_getitem_1d_fancy(self):
         v = self.cls(["x"], [0, 1, 2])
         # 1d-variable should be indexable by multi-dimensional Variable
-        ind: Variable = Variable(("a", "b"), [[0, 1], [0, 1]])
+        ind = Variable(("a", "b"), [[0, 1], [0, 1]])
         v_new = v[ind]
         assert v_new.dims == ("a", "b")
         expected = np.array(v._data)[([0, 1], [0, 1]), ...]
@@ -237,7 +166,9 @@ class VariableSubclassobjects(NamedArraySubclassobjects, ABC):
         assert_identical(v._getitem_with_mask(indexer, fill_value=-1), indexer)
 
     def _assertIndexedLikeNDArray(self, variable, expected_value0, expected_dtype=None):
-        """Verify that a 1-dimensional variable is indexed like a numpy.ndarray."""
+        """Given a 1-dimensional variable, verify that the variable is indexed
+        like a numpy.ndarray.
+        """
         assert variable[0].shape == ()
         assert variable[0].ndim == 0
         assert variable[0].size == 1
@@ -252,8 +183,8 @@ class VariableSubclassobjects(NamedArraySubclassobjects, ABC):
         # check type or dtype is consistent for both ndarray and Variable
         if expected_dtype is None:
             # check output type instead of array dtype
-            assert type(variable.values[0]) is type(expected_value0)
-            assert type(variable[0].values) is type(expected_value0)
+            assert type(variable.values[0]) == type(expected_value0)
+            assert type(variable[0].values) == type(expected_value0)
         elif expected_dtype is not False:
             assert variable.values[0].dtype == expected_dtype
             assert variable[0].values.dtype == expected_dtype
@@ -264,7 +195,7 @@ class VariableSubclassobjects(NamedArraySubclassobjects, ABC):
             self._assertIndexedLikeNDArray(x, value, dtype)
 
     def test_index_0d_float(self):
-        for value, dtype in [(0.5, float), (np.float32(0.5), np.float32)]:
+        for value, dtype in [(0.5, np.float_), (np.float32(0.5), np.float32)]:
             x = self.cls(["x"], [value])
             self._assertIndexedLikeNDArray(x, value, dtype)
 
@@ -280,23 +211,18 @@ class VariableSubclassobjects(NamedArraySubclassobjects, ABC):
         self._assertIndexedLikeNDArray(x, np.datetime64(d))
 
         x = self.cls(["x"], [np.datetime64(d)])
-        self._assertIndexedLikeNDArray(x, np.datetime64(d), "datetime64[us]")
+        self._assertIndexedLikeNDArray(x, np.datetime64(d), "datetime64[ns]")
 
-        expected_unit = "us" if has_pandas_3 else "ns"
         x = self.cls(["x"], pd.DatetimeIndex([d]))
-        self._assertIndexedLikeNDArray(
-            x, np.datetime64(d), f"datetime64[{expected_unit}]"
-        )
+        self._assertIndexedLikeNDArray(x, np.datetime64(d), "datetime64[ns]")
 
     def test_index_0d_timedelta64(self):
         td = timedelta(hours=1)
-        # todo: discussion needed
-        x = self.cls(["x"], [np.timedelta64(td)])
-        self._assertIndexedLikeNDArray(
-            x, np.timedelta64(td), np.dtype("timedelta64[us]")
-        )
 
-        x = self.cls(["x"], pd.to_timedelta([td]).as_unit("ns"))
+        x = self.cls(["x"], [np.timedelta64(td)])
+        self._assertIndexedLikeNDArray(x, np.timedelta64(td), "timedelta64[ns]")
+
+        x = self.cls(["x"], pd.to_timedelta([td]))
         self._assertIndexedLikeNDArray(x, np.timedelta64(td), "timedelta64[ns]")
 
     def test_index_0d_not_a_time(self):
@@ -350,51 +276,53 @@ class VariableSubclassobjects(NamedArraySubclassobjects, ABC):
         expected = np.datetime64("2000-01-01", "ns")
         assert x[0].values == expected
 
-    dt64_data = pd.date_range("1970-01-01", periods=3, unit="ns")
+    def test_datetime64_conversion(self):
+        times = pd.date_range("2000-01-01", periods=3)
+        for values, preserve_source in [
+            (times, True),
+            (times.values, True),
+            (times.values.astype("datetime64[s]"), False),
+            (times.to_pydatetime(), False),
+        ]:
+            v = self.cls(["t"], values)
+            assert v.dtype == np.dtype("datetime64[ns]")
+            assert_array_equal(v.values, times.values)
+            assert v.values.dtype == np.dtype("datetime64[ns]")
+            same_source = source_ndarray(v.values) is source_ndarray(values)
+            assert preserve_source == same_source
 
-    @pytest.mark.parametrize(
-        "values, unit",
-        [
-            (dt64_data, "ns"),
-            (dt64_data.values, "ns"),
-            (dt64_data.values.astype("datetime64[m]"), "s"),
-            (dt64_data.values.astype("datetime64[s]"), "s"),
-            (dt64_data.values.astype("datetime64[ps]"), "ns"),
-            (
-                dt64_data.to_pydatetime(),
-                "us" if has_pandas_3 else "ns",
-            ),
-        ],
-    )
-    def test_datetime64_conversion(self, values, unit):
-        v = self.cls(["t"], values)
-        assert v.dtype == np.dtype(f"datetime64[{unit}]")
-        assert_array_equal(v.values, self.dt64_data.values)
-        assert v.values.dtype == np.dtype(f"datetime64[{unit}]")
-
-    td64_data = pd.timedelta_range(start=0, periods=3)
-
-    @pytest.mark.parametrize(
-        "values, unit",
-        [
-            (td64_data, "ns"),
-            (td64_data.values, "ns"),
-            (td64_data.values.astype("timedelta64[m]"), "s"),
-            (td64_data.values.astype("timedelta64[s]"), "s"),
-            (td64_data.values.astype("timedelta64[ps]"), "ns"),
-            (td64_data.to_pytimedelta(), "us" if has_pandas_3 else "ns"),
-        ],
-    )
-    def test_timedelta64_conversion(self, values, unit):
-        v = self.cls(["t"], values)
-        assert v.dtype == np.dtype(f"timedelta64[{unit}]")
-        assert_array_equal(v.values, self.td64_data.values)
-        assert v.values.dtype == np.dtype(f"timedelta64[{unit}]")
+    def test_timedelta64_conversion(self):
+        times = pd.timedelta_range(start=0, periods=3)
+        for values, preserve_source in [
+            (times, True),
+            (times.values, True),
+            (times.values.astype("timedelta64[s]"), False),
+            (times.to_pytimedelta(), False),
+        ]:
+            v = self.cls(["t"], values)
+            assert v.dtype == np.dtype("timedelta64[ns]")
+            assert_array_equal(v.values, times.values)
+            assert v.values.dtype == np.dtype("timedelta64[ns]")
+            same_source = source_ndarray(v.values) is source_ndarray(values)
+            assert preserve_source == same_source
 
     def test_object_conversion(self):
         data = np.arange(5).astype(str).astype(object)
         actual = self.cls("x", data)
         assert actual.dtype == data.dtype
+
+    def test_datetime64_valid_range(self):
+        data = np.datetime64("1250-01-01", "us")
+        pderror = pd.errors.OutOfBoundsDatetime
+        with pytest.raises(pderror, match=r"Out of bounds nanosecond"):
+            self.cls(["t"], [data])
+
+    @pytest.mark.xfail(reason="pandas issue 36615")
+    def test_timedelta64_valid_range(self):
+        data = np.timedelta64("200000", "D")
+        pderror = pd.errors.OutOfBoundsTimedelta
+        with pytest.raises(pderror, match=r"Out of bounds nanosecond"):
+            self.cls(["t"], [data])
 
     def test_pandas_data(self):
         v = self.cls(["x"], pd.Series([0, 1, 2], index=[3, 2, 1]))
@@ -403,15 +331,14 @@ class VariableSubclassobjects(NamedArraySubclassobjects, ABC):
         assert v[0].values == v.values[0]
 
     def test_pandas_period_index(self):
-        v = self.cls(["x"], pd.period_range(start="2000", periods=20, freq="D"))
+        v = self.cls(["x"], pd.period_range(start="2000", periods=20, freq="B"))
         v = v.load()  # for dask-based Variable
-        assert v[0] == pd.Period("2000", freq="D")
-        assert "PeriodArray" in repr(v)
+        assert v[0] == pd.Period("2000", freq="B")
+        assert "Period('2000-01-03', 'B')" in repr(v)
 
-    @pytest.mark.parametrize("dtype", [float, int])
-    def test_1d_math(self, dtype: np.typing.DTypeLike | None) -> None:
-        x = np.arange(5, dtype=dtype)
-        y = np.ones(5, dtype=dtype)
+    def test_1d_math(self):
+        x = 1.0 * np.arange(5)
+        y = np.ones(5)
 
         # should we need `.to_base_variable()`?
         # probably a break that `+v` changes type?
@@ -425,18 +352,11 @@ class VariableSubclassobjects(NamedArraySubclassobjects, ABC):
         assert_identical(base_v, v + 0)
         assert_identical(base_v, 0 + v)
         assert_identical(base_v, v * 1)
-        if dtype is int:
-            assert_identical(base_v, v << 0)
-            assert_array_equal(v << 3, x << 3)
-            assert_array_equal(v >> 2, x >> 2)
         # binary ops with numpy arrays
         assert_array_equal((v * x).values, x**2)
         assert_array_equal((x * v).values, x**2)
         assert_array_equal(v - y, v - 1)
         assert_array_equal(y - v, 1 - v)
-        if dtype is int:
-            assert_array_equal(v << x, x << x)
-            assert_array_equal(v >> x, x >> x)
         # verify attributes are dropped
         v2 = self.cls(["x"], x, {"units": "meters"})
         with set_options(keep_attrs=False):
@@ -444,19 +364,16 @@ class VariableSubclassobjects(NamedArraySubclassobjects, ABC):
         # binary ops with all variables
         assert_array_equal(v + v, 2 * v)
         w = self.cls(["x"], y, {"foo": "bar"})
-        # With drop_conflicts, v (no attrs) + w (has attrs) should keep w's attrs
-        # Note: IndexVariable ops return Variable, not IndexVariable
-        expected = self.cls(["x"], x + y, {"foo": "bar"}).to_base_variable()
-        assert_identical(v + w, expected)
+        assert_identical(v + w, self.cls(["x"], x + y).to_base_variable())
         assert_array_equal((v * w).values, x * y)
 
         # something complicated
         assert_array_equal((v**2 * w - 1 + x).values, x**2 * y - 1 + x)
         # make sure dtype is preserved (for Index objects)
-        assert dtype == (+v).dtype
-        assert dtype == (+v).values.dtype
-        assert dtype == (0 + v).dtype
-        assert dtype == (0 + v).values.dtype
+        assert float == (+v).dtype
+        assert float == (+v).values.dtype
+        assert float == (0 + v).dtype
+        assert float == (0 + v).values.dtype
         # check types of returned data
         assert isinstance(+v, Variable)
         assert not isinstance(+v, IndexVariable)
@@ -536,30 +453,9 @@ class VariableSubclassobjects(NamedArraySubclassobjects, ABC):
             expected.copy(deep=True),
             expected.copy(deep=False),
         ]:
+
             assert_identical(expected.to_base_variable(), actual.to_base_variable())
             assert expected.encoding == actual.encoding
-
-    def test_drop_encoding(self) -> None:
-        encoding1 = {"scale_factor": 1}
-        # encoding set via cls constructor
-        v1 = self.cls(["a"], [0, 1, 2], encoding=encoding1)
-        assert v1.encoding == encoding1
-        v2 = v1.drop_encoding()
-        assert v1.encoding == encoding1
-        assert v2.encoding == {}
-
-        # encoding set via setter
-        encoding3 = {"scale_factor": 10}
-        v3 = self.cls(["a"], [0, 1, 2], encoding=encoding3)
-        assert v3.encoding == encoding3
-        v4 = v3.drop_encoding()
-        assert v3.encoding == encoding3
-        assert v4.encoding == {}
-
-        # drop_encoding should not copy data — fix for GH#11390
-        v = self.cls(["x"], np.arange(1000000))
-        v_dropped = v.drop_encoding()
-        assert v_dropped._data is v._data
 
     def test_concat(self):
         x = np.arange(5)
@@ -655,7 +551,7 @@ class VariableSubclassobjects(NamedArraySubclassobjects, ABC):
         # lets just ensure that deep copy works without RecursionError
         v.copy(deep=True)
 
-        # indirect recursion
+        # indirect recusrion
         v2 = self.cls("y", [2, 3])
         v.attrs["other"] = v2
         v2.attrs["other"] = v
@@ -688,7 +584,7 @@ class VariableSubclassobjects(NamedArraySubclassobjects, ABC):
         orig = Variable(("x", "y"), [[1.5, 2.0], [3.1, 4.3]], {"foo": "bar"})
         new_data = [2.5, 5.0]
         with pytest.raises(ValueError, match=r"must match shape of object"):
-            orig.copy(data=new_data)  # type: ignore[arg-type]
+            orig.copy(data=new_data)
 
     def test_copy_index_with_data(self) -> None:
         orig = IndexVariable("x", np.arange(5))
@@ -733,11 +629,11 @@ class VariableSubclassobjects(NamedArraySubclassobjects, ABC):
         expected = Variable((), 0.5 + 1j)
         assert_allclose(v.mean(), expected)
 
-    def test_pandas_categorical_dtype(self):
+    def test_pandas_cateogrical_dtype(self):
         data = pd.Categorical(np.arange(10, dtype="int64"))
         v = self.cls("x", data)
         print(v)  # should not error
-        assert v.dtype == data.dtype
+        assert v.dtype == "int64"
 
     def test_pandas_datetime64_with_tz(self):
         data = pd.date_range(
@@ -748,10 +644,9 @@ class VariableSubclassobjects(NamedArraySubclassobjects, ABC):
         )
         v = self.cls("x", data)
         print(v)  # should not error
-        if v.dtype == np.dtype("O"):
-            assert isinstance(v.data, dask_array_type)
-        else:
-            assert v.dtype == data.dtype
+        if "America/New_York" in str(data.dtype):
+            # pandas is new enough that it has datetime64 with timezone dtype
+            assert v.dtype == "object"
 
     def test_multiindex(self):
         idx = pd.MultiIndex.from_product([list("abc"), [0, 1]])
@@ -783,7 +678,7 @@ class VariableSubclassobjects(NamedArraySubclassobjects, ABC):
         assert_array_equal(v_new, v_data[[0, 1]])
 
         # with mixed arguments
-        ind: Variable = Variable(["a"], [0, 1])
+        ind = Variable(["a"], [0, 1])
         v_new = v[dict(x=[0, 1], y=ind)]
         assert v_new.dims == ("x", "a")
         assert_array_equal(v_new, v_data[[0, 1]][:, [0, 1]])
@@ -800,9 +695,9 @@ class VariableSubclassobjects(NamedArraySubclassobjects, ABC):
         assert_array_equal(v_new, expected)
 
         # with boolean variable with wrong shape
-        ind2: np.ndarray[Any, np.dtype[np.bool_]] = np.array([True, False])
+        ind = np.array([True, False])
         with pytest.raises(IndexError, match=r"Boolean array size 2 is "):
-            v[Variable(("a", "b"), [[0, 1]]), ind2]
+            v[Variable(("a", "b"), [[0, 1]]), ind]
 
         # boolean indexing with different dimension
         ind = Variable(["a"], [True, False, False])
@@ -944,23 +839,33 @@ class VariableSubclassobjects(NamedArraySubclassobjects, ABC):
         with pytest.raises(IndexError, match=r"Dimensions of indexers "):
             v[ind_x, ind_y]
 
-        ind: Variable = Variable(["a", "b"], [[True, False], [False, True]])
+        ind = Variable(["a", "b"], [[True, False], [False, True]])
         with pytest.raises(IndexError, match=r"2-dimensional boolean"):
             v[dict(x=ind)]
 
         v = Variable(["x", "y", "z"], np.arange(60).reshape(3, 4, 5))
         ind = Variable(["x"], [0, 1])
-        with pytest.raises(IndexError, match=r"Dimensions of indexers mismatch"):
+        with pytest.raises(IndexError, match=r"Dimensions of indexers mis"):
             v[:, ind]
 
     @pytest.mark.parametrize(
         "mode",
         [
             "mean",
-            "median",
-            "reflect",
+            pytest.param(
+                "median",
+                marks=pytest.mark.xfail(reason="median is not implemented by Dask"),
+            ),
+            pytest.param(
+                "reflect", marks=pytest.mark.xfail(reason="dask.array.pad bug")
+            ),
             "edge",
-            "linear_ramp",
+            pytest.param(
+                "linear_ramp",
+                marks=pytest.mark.xfail(
+                    reason="pint bug: https://github.com/hgrecco/pint/issues/1026"
+                ),
+            ),
             "maximum",
             "minimum",
             "symmetric",
@@ -988,7 +893,7 @@ class VariableSubclassobjects(NamedArraySubclassobjects, ABC):
 
         actual = v.pad(**xr_arg)
         expected = np.pad(
-            np.array(duck_array_ops.astype(v.data, float)),
+            np.array(v.data.astype(float)),
             np_arg,
             mode="constant",
             constant_values=np.nan,
@@ -1005,33 +910,6 @@ class VariableSubclassobjects(NamedArraySubclassobjects, ABC):
             np.array(v.data), np_arg, mode="constant", constant_values=False
         )
         assert_array_equal(actual, expected)
-
-    @pytest.mark.parametrize(
-        ["keep_attrs", "attrs", "expected"],
-        [
-            pytest.param(None, {"a": 1, "b": 2}, {"a": 1, "b": 2}, id="default"),
-            pytest.param(False, {"a": 1, "b": 2}, {}, id="False"),
-            pytest.param(True, {"a": 1, "b": 2}, {"a": 1, "b": 2}, id="True"),
-        ],
-    )
-    def test_pad_keep_attrs(self, keep_attrs, attrs, expected):
-        data = np.arange(10, dtype=float)
-        v = self.cls(["x"], data, attrs)
-
-        keep_attrs_ = "default" if keep_attrs is None else keep_attrs
-
-        with set_options(keep_attrs=keep_attrs_):
-            actual = v.pad({"x": (1, 1)}, mode="constant", constant_values=np.nan)
-
-            assert actual.attrs == expected
-
-        actual = v.pad(
-            {"x": (1, 1)},
-            mode="constant",
-            constant_values=np.nan,
-            keep_attrs=keep_attrs,
-        )
-        assert actual.attrs == expected
 
     @pytest.mark.parametrize("d, w", (("x", 3), ("y", 5)))
     def test_rolling_window(self, d, w):
@@ -1097,7 +975,7 @@ class VariableSubclassobjects(NamedArraySubclassobjects, ABC):
             fill_value=np.nan,
         )
         expected = x
-        for dim, win, cent in zip(dims, window, center, strict=True):
+        for dim, win, cent in zip(dims, window, center):
             expected = expected.rolling_window(
                 dim=dim,
                 window=win,
@@ -1130,15 +1008,15 @@ class VariableSubclassobjects(NamedArraySubclassobjects, ABC):
 
 
 class TestVariable(VariableSubclassobjects):
-    def cls(self, *args, **kwargs) -> Variable:
-        return Variable(*args, **kwargs)
+    cls = staticmethod(Variable)
 
     @pytest.fixture(autouse=True)
     def setup(self):
         self.d = np.random.random((10, 3)).astype(np.float64)
 
-    def test_values(self):
+    def test_data_and_values(self):
         v = Variable(["time", "x"], self.d)
+        assert_array_equal(v.data, self.d)
         assert_array_equal(v.values, self.d)
         assert source_ndarray(v.values) is self.d
         with pytest.raises(ValueError):
@@ -1147,80 +1025,61 @@ class TestVariable(VariableSubclassobjects):
         d2 = np.random.random((10, 3))
         v.values = d2
         assert source_ndarray(v.values) is d2
-
-    def test_chunk_none_raises(self) -> None:
-        with pytest.raises(TypeError, match=r"chunks=None is not supported"):
-            Variable(["x"], np.arange(3)).chunk(None)  # type: ignore[arg-type]
+        d3 = np.random.random((10, 3))
+        v.data = d3
+        assert source_ndarray(v.data) is d3
 
     def test_numpy_same_methods(self):
         v = Variable([], np.float32(0.0))
-        assert v.item() == 0  # type: ignore[attr-defined]
-        assert type(v.item()) is float  # type: ignore[attr-defined]
+        assert v.item() == 0
+        assert type(v.item()) is float
 
         v = IndexVariable("x", np.arange(5))
-        assert 2 == v.searchsorted(2)  # type: ignore[attr-defined]
+        assert 2 == v.searchsorted(2)
 
-    @pytest.mark.parametrize(
-        "values, unit",
-        [
-            (np.datetime64("2000-01-01"), "s"),
-            (
-                pd.Timestamp("2000-01-01T00").as_unit("s"),
-                "s" if has_pandas_3 else "ns",
-            ),
-            (
-                datetime(2000, 1, 1),
-                "us" if has_pandas_3 else "ns",
-            ),
-            (np.datetime64("2000-01-01T00:00:00.1234567891"), "ns"),
-        ],
-    )
-    def test_datetime64_conversion_scalar(self, values, unit):
-        v = Variable([], values)
-        assert v.dtype == np.dtype(f"datetime64[{unit}]")
-        assert np.issubdtype(v.values, "datetime64")
-        assert v.values.dtype == np.dtype(f"datetime64[{unit}]")
+    def test_datetime64_conversion_scalar(self):
+        expected = np.datetime64("2000-01-01", "ns")
+        for values in [
+            np.datetime64("2000-01-01"),
+            pd.Timestamp("2000-01-01T00"),
+            datetime(2000, 1, 1),
+        ]:
+            v = Variable([], values)
+            assert v.dtype == np.dtype("datetime64[ns]")
+            assert v.values == expected
+            assert v.values.dtype == np.dtype("datetime64[ns]")
 
-    @pytest.mark.parametrize(
-        "values, unit",
-        [
-            (np.timedelta64(1, "m"), "s"),
-            (np.timedelta64(1, "D"), "s"),
-            (np.timedelta64(1001, "ps"), "ns"),
-            (pd.Timedelta("1 day").as_unit("ns"), "ns"),
-            (timedelta(days=1), "us" if has_pandas_3 else "ns"),
-        ],
-    )
-    def test_timedelta64_conversion_scalar(self, values, unit):
-        v = Variable([], values)
-        assert v.dtype == np.dtype(f"timedelta64[{unit}]")
-        assert np.issubdtype(v.values, "timedelta64")
-        assert v.values.dtype == np.dtype(f"timedelta64[{unit}]")
+    def test_timedelta64_conversion_scalar(self):
+        expected = np.timedelta64(24 * 60 * 60 * 10**9, "ns")
+        for values in [
+            np.timedelta64(1, "D"),
+            pd.Timedelta("1 day"),
+            timedelta(days=1),
+        ]:
+            v = Variable([], values)
+            assert v.dtype == np.dtype("timedelta64[ns]")
+            assert v.values == expected
+            assert v.values.dtype == np.dtype("timedelta64[ns]")
 
     def test_0d_str(self):
         v = Variable([], "foo")
         assert v.dtype == np.dtype("U3")
         assert v.values == "foo"
 
-        v = Variable([], np.bytes_("foo"))
+        v = Variable([], np.string_("foo"))
         assert v.dtype == np.dtype("S3")
-        assert v.values == "foo".encode("ascii")
+        assert v.values == bytes("foo", "ascii")
 
     def test_0d_datetime(self):
-        v = Variable([], pd.Timestamp("2000-01-01").as_unit("s"))
-        expected_unit = "s" if has_pandas_3 else "ns"
-        assert v.dtype == np.dtype(f"datetime64[{expected_unit}]")
-        assert v.values == np.datetime64("2000-01-01", expected_unit)  # type: ignore[call-overload]
+        v = Variable([], pd.Timestamp("2000-01-01"))
+        assert v.dtype == np.dtype("datetime64[ns]")
+        assert v.values == np.datetime64("2000-01-01", "ns")
 
-    @pytest.mark.parametrize(
-        "values, unit",
-        [(pd.to_timedelta("1s").as_unit("ns"), "ns"), (np.timedelta64(1, "s"), "s")],
-    )
-    def test_0d_timedelta(self, values, unit):
-        # todo: check, if this test is OK
-        v = Variable([], values)
-        assert v.dtype == np.dtype(f"timedelta64[{unit}]")
-        assert v.values == np.timedelta64(10**9, "ns")
+    def test_0d_timedelta(self):
+        for td in [pd.to_timedelta("1s"), np.timedelta64(1, "s")]:
+            v = Variable([], td)
+            assert v.dtype == np.dtype("timedelta64[ns]")
+            assert v.values == np.timedelta64(10**9, "ns")
 
     def test_equals_and_identical(self):
         d = np.random.rand(10, 3)
@@ -1314,48 +1173,36 @@ class TestVariable(VariableSubclassobjects):
         with pytest.raises(TypeError, match=r"without an explicit list of dimensions"):
             as_variable(data)
 
-        with pytest.warns(FutureWarning, match="IndexVariable"):
-            actual = as_variable(data, name="x")
+        actual = as_variable(data, name="x")
         assert_identical(expected.to_index_variable(), actual)
 
         actual = as_variable(0)
         expected = Variable([], 0)
         assert_identical(expected, actual)
 
-        data2: np.ndarray[tuple[int, int], np.dtype[np.signedinteger[Any]]] = np.arange(
-            9
-        ).reshape((3, 3))
-        expected = Variable(("x", "y"), data2)
+        data = np.arange(9).reshape((3, 3))
+        expected = Variable(("x", "y"), data)
         with pytest.raises(ValueError, match=r"without explicit dimension names"):
-            as_variable(data2, name="x")
-
-        # name of nD variable matches dimension name
-        actual = as_variable(expected, name="x")
-        assert_identical(expected, actual)
+            as_variable(data, name="x")
+        with pytest.raises(ValueError, match=r"has more than 1-dimension"):
+            as_variable(expected, name="x")
 
         # test datetime, timedelta conversion
         dt = np.array([datetime(1999, 1, 1) + timedelta(days=x) for x in range(10)])
-        with pytest.warns(FutureWarning, match="IndexVariable"):
-            assert as_variable(dt, "time").dtype.kind == "M"
+        assert as_variable(dt, "time").dtype.kind == "M"
         td = np.array([timedelta(days=x) for x in range(10)])
-        with pytest.warns(FutureWarning, match="IndexVariable"):
-            assert as_variable(td, "time").dtype.kind == "m"
+        assert as_variable(td, "time").dtype.kind == "m"
 
         with pytest.raises(TypeError):
             as_variable(("x", DataArray([])))
 
-        # GH10194
-        with pytest.raises(TypeError, match=r"Using a Coordinates object"):
-            as_variable(Coordinates({"x": [1, 2, 3]}), name="x")
-
     def test_repr(self):
         v = Variable(["time", "x"], [[1, 2, 3], [4, 5, 6]], {"foo": "bar"})
-        v = v.astype(np.uint64)
         expected = dedent(
             """
-        <xarray.Variable (time: 2, x: 3)> Size: 48B
+        <xarray.Variable (time: 2, x: 3)>
         array([[1, 2, 3],
-               [4, 5, 6]], dtype=uint64)
+               [4, 5, 6]])
         Attributes:
             foo:      bar
         """
@@ -1373,55 +1220,38 @@ class TestVariable(VariableSubclassobjects):
         v = Variable(["x", "y"], data)
 
         _, ind, _ = v._broadcast_indexes((0, 1))
-        assert type(ind) is indexing.BasicIndexer
+        assert type(ind) == indexing.BasicIndexer
 
         _, ind, _ = v._broadcast_indexes((0, slice(0, 8, 2)))
-        assert type(ind) is indexing.BasicIndexer
+        assert type(ind) == indexing.BasicIndexer
 
         _, ind, _ = v._broadcast_indexes((0, [0, 1]))
-        assert type(ind) is indexing.OuterIndexer
+        assert type(ind) == indexing.OuterIndexer
 
         _, ind, _ = v._broadcast_indexes(([0, 1], 1))
-        assert type(ind) is indexing.OuterIndexer
+        assert type(ind) == indexing.OuterIndexer
 
         _, ind, _ = v._broadcast_indexes(([0, 1], [1, 2]))
-        assert type(ind) is indexing.OuterIndexer
+        assert type(ind) == indexing.OuterIndexer
 
         _, ind, _ = v._broadcast_indexes(([0, 1], slice(0, 8, 2)))
-        assert type(ind) is indexing.OuterIndexer
+        assert type(ind) == indexing.OuterIndexer
 
         vind = Variable(("a",), [0, 1])
         _, ind, _ = v._broadcast_indexes((vind, slice(0, 8, 2)))
-        assert type(ind) is indexing.OuterIndexer
+        assert type(ind) == indexing.OuterIndexer
 
         vind = Variable(("y",), [0, 1])
         _, ind, _ = v._broadcast_indexes((vind, 3))
-        assert type(ind) is indexing.OuterIndexer
+        assert type(ind) == indexing.OuterIndexer
 
         vind = Variable(("a",), [0, 1])
         _, ind, _ = v._broadcast_indexes((vind, vind))
-        assert type(ind) is indexing.VectorizedIndexer
+        assert type(ind) == indexing.VectorizedIndexer
 
         vind = Variable(("a", "b"), [[0, 2], [1, 3]])
         _, ind, _ = v._broadcast_indexes((vind, 3))
-        assert type(ind) is indexing.VectorizedIndexer
-
-    def test_broadcast_indexes_0d_duck_array(self) -> None:
-        # GH8820: a 0d non-numpy duck array indexer should drop its dimension
-        v = Variable(["x", "y"], np.arange(24).reshape(4, 6))
-        key = DuckArrayWrapper(np.array(2))
-
-        dims, ind, _ = v._broadcast_indexes((key, slice(None)))
-        assert dims == ("y",)
-        assert type(ind) is indexing.OuterIndexer
-
-        dims, ind, _ = v._broadcast_indexes((key, Variable("y", [0, 2])))
-        assert dims == ("y",)
-        assert type(ind) is indexing.OuterIndexer
-
-        dims, ind, _ = v._broadcast_indexes((key, Variable("z", [0, 2])))
-        assert dims == ("z",)
-        assert type(ind) is indexing.OuterIndexer
+        assert type(ind) == indexing.VectorizedIndexer
 
     def test_indexer_type(self):
         # GH:issue:1688. Wrong indexer type induces NotImplementedError
@@ -1429,7 +1259,7 @@ class TestVariable(VariableSubclassobjects):
         v = Variable(["x", "y"], data)
 
         def assert_indexer_type(key, object_type):
-            _dims, index_tuple, _new_order = v._broadcast_indexes(key)
+            dims, index_tuple, new_order = v._broadcast_indexes(key)
             assert isinstance(index_tuple, object_type)
 
         # should return BasicIndexer
@@ -1507,11 +1337,11 @@ class TestVariable(VariableSubclassobjects):
         # list arguments
         v_new = v[[0]]
         assert v_new.dims == ("x", "y")
-        assert_array_equal(v_new, v._data[[0]])  # type: ignore[call-overload]
+        assert_array_equal(v_new, v._data[[0]])
 
         v_new = v[[]]
         assert v_new.dims == ("x", "y")
-        assert_array_equal(v_new, v._data[[]])  # type: ignore[call-overload]
+        assert_array_equal(v_new, v._data[[]])
 
         # dict arguments
         v_new = v[dict(x=0)]
@@ -1572,10 +1402,10 @@ class TestVariable(VariableSubclassobjects):
 
     def test_index_0d_numpy_string(self):
         # regression test to verify our work around for indexing 0d strings
-        v = Variable([], np.bytes_("asdf"))
+        v = Variable([], np.string_("asdf"))
         assert_identical(v[()], v)
 
-        v = Variable([], np.str_("asdf"))
+        v = Variable([], np.unicode_("asdf"))
         assert_identical(v[()], v)
 
     def test_indexing_0d_unicode(self):
@@ -1680,8 +1510,8 @@ class TestVariable(VariableSubclassobjects):
 
         # test missing dimension, raise warning
         with pytest.warns(UserWarning):
-            actual = v.transpose(..., "not_a_dim", missing_dims="warn")
-        assert_identical(expected_ell, actual)
+            v.transpose(..., "not_a_dim", missing_dims="warn")
+            assert_identical(expected_ell, actual)
 
     def test_transpose_0d(self):
         for value in [
@@ -1695,12 +1525,6 @@ class TestVariable(VariableSubclassobjects):
             variable = Variable([], value)
             actual = variable.transpose()
             assert_identical(actual, variable)
-
-    def test_pandas_categorical_dtype(self):
-        data = pd.Categorical(np.arange(10, dtype="int64"))
-        v = self.cls("x", data)
-        print(v)  # should not error
-        assert isinstance(v.dtype, pd.CategoricalDtype)
 
     def test_squeeze(self):
         v = Variable(["x", "y"], [[1]])
@@ -1716,7 +1540,7 @@ class TestVariable(VariableSubclassobjects):
         with pytest.raises(ValueError, match=r"cannot select a dimension"):
             v.squeeze("y")
 
-    def test_get_axis_num(self) -> None:
+    def test_get_axis_num(self):
         v = Variable(["x", "y", "z"], np.random.randn(2, 3, 4))
         assert v.get_axis_num("x") == 0
         assert v.get_axis_num(["x"]) == (0,)
@@ -1724,11 +1548,6 @@ class TestVariable(VariableSubclassobjects):
         assert v.get_axis_num(["z", "y", "x"]) == (2, 1, 0)
         with pytest.raises(ValueError, match=r"not found in array dim"):
             v.get_axis_num("foobar")
-        # Test the type annotations: mypy will complain if the inferred
-        # type is wrong
-        v.get_axis_num("x") + 0
-        v.get_axis_num(["x"]) + ()
-        v.get_axis_num(("x", "y")) + ()
 
     def test_set_dims(self):
         v = Variable(["x"], [0, 1])
@@ -1759,74 +1578,6 @@ class TestVariable(VariableSubclassobjects):
             exp_values[i] = ("a", 1)
         expected = Variable(["x"], exp_values)
         assert_identical(actual, expected)
-
-    def test_set_dims_without_broadcast(self):
-        class ArrayWithoutBroadcastTo(NDArrayMixin, indexing.ExplicitlyIndexed):
-            def __init__(self, array):
-                self.array = array
-
-            # Broadcasting with __getitem__ is "easier" to implement
-            # especially for dims of 1
-            def __getitem__(self, key):
-                return self.array[key]
-
-            def __array_function__(self, *args, **kwargs):
-                raise NotImplementedError(
-                    "Not we don't want to use broadcast_to here "
-                    "https://github.com/pydata/xarray/issues/9462"
-                )
-
-        arr = ArrayWithoutBroadcastTo(np.zeros((3, 4)))
-        # We should be able to add a new axis without broadcasting
-        assert arr[np.newaxis, :, :].shape == (1, 3, 4)
-        with pytest.raises(NotImplementedError):
-            np.broadcast_to(arr, (1, 3, 4))
-
-        v = Variable(["x", "y"], arr)
-        v_expanded = v.set_dims(["z", "x", "y"])
-        assert v_expanded.dims == ("z", "x", "y")
-        assert v_expanded.shape == (1, 3, 4)
-
-        v_expanded = v.set_dims(["x", "z", "y"])
-        assert v_expanded.dims == ("x", "z", "y")
-        assert v_expanded.shape == (3, 1, 4)
-
-        v_expanded = v.set_dims(["x", "y", "z"])
-        assert v_expanded.dims == ("x", "y", "z")
-        assert v_expanded.shape == (3, 4, 1)
-
-        # Explicitly asking for a shape of 1 triggers a different
-        # codepath in set_dims
-        # https://github.com/pydata/xarray/issues/9462
-        v_expanded = v.set_dims(["z", "x", "y"], shape=(1, 3, 4))
-        assert v_expanded.dims == ("z", "x", "y")
-        assert v_expanded.shape == (1, 3, 4)
-
-        v_expanded = v.set_dims(["x", "z", "y"], shape=(3, 1, 4))
-        assert v_expanded.dims == ("x", "z", "y")
-        assert v_expanded.shape == (3, 1, 4)
-
-        v_expanded = v.set_dims(["x", "y", "z"], shape=(3, 4, 1))
-        assert v_expanded.dims == ("x", "y", "z")
-        assert v_expanded.shape == (3, 4, 1)
-
-        v_expanded = v.set_dims({"z": 1, "x": 3, "y": 4})
-        assert v_expanded.dims == ("z", "x", "y")
-        assert v_expanded.shape == (1, 3, 4)
-
-        v_expanded = v.set_dims({"x": 3, "z": 1, "y": 4})
-        assert v_expanded.dims == ("x", "z", "y")
-        assert v_expanded.shape == (3, 1, 4)
-
-        v_expanded = v.set_dims({"x": 3, "y": 4, "z": 1})
-        assert v_expanded.dims == ("x", "y", "z")
-        assert v_expanded.shape == (3, 4, 1)
-
-        with pytest.raises(NotImplementedError):
-            v.set_dims({"z": 2, "x": 3, "y": 4})
-
-        with pytest.raises(NotImplementedError):
-            v.set_dims(["z", "x", "y"], shape=(2, 3, 4))
 
     def test_stack(self):
         v = Variable(["x", "y"], [[0, 1], [2, 3]], {"foo": "bar"})
@@ -1891,15 +1642,6 @@ class TestVariable(VariableSubclassobjects):
         actual = v.stack(z=("x", "y")).unstack(z={"x": 2, "y": 2})
         assert_identical(actual, v)
 
-    @pytest.mark.filterwarnings("error::RuntimeWarning")
-    def test_unstack_without_missing(self):
-        v = Variable(["z"], [0, 1, 2, 3])
-        expected = Variable(["x", "y"], [[0, 1], [2, 3]])
-
-        actual = v.unstack(z={"x": 2, "y": 2})
-
-        assert_identical(actual, expected)
-
     def test_broadcasting_math(self):
         x = np.random.randn(2, 3)
         v = Variable(["a", "b"], x)
@@ -1923,7 +1665,6 @@ class TestVariable(VariableSubclassobjects):
             v * w[0], Variable(["a", "b", "c", "d"], np.einsum("ab,cd->abcd", x, y[0]))
         )
 
-    @pytest.mark.filterwarnings("ignore:Duplicate dimension names")
     def test_broadcasting_failures(self):
         a = Variable(["x"], np.arange(10))
         b = Variable(["x"], np.arange(5))
@@ -1956,24 +1697,15 @@ class TestVariable(VariableSubclassobjects):
 
     def test_reduce(self):
         v = Variable(["x", "y"], self.d, {"ignored": "attributes"})
-        # Reduce keeps attrs by default
-        expected = Variable(["y"], self.d.std(axis=0), {"ignored": "attributes"})
-        assert_identical(v.reduce(np.std, "x"), expected)
+        assert_identical(v.reduce(np.std, "x"), Variable(["y"], self.d.std(axis=0)))
         assert_identical(v.reduce(np.std, axis=0), v.reduce(np.std, dim="x"))
         assert_identical(
-            v.reduce(np.std, ["y", "x"]),
-            Variable([], self.d.std(axis=(0, 1)), {"ignored": "attributes"}),
+            v.reduce(np.std, ["y", "x"]), Variable([], self.d.std(axis=(0, 1)))
         )
-        assert_identical(
-            v.reduce(np.std), Variable([], self.d.std(), {"ignored": "attributes"})
-        )
-        # Chained reductions both keep attrs
-        expected_chained = Variable(
-            [], self.d.mean(axis=0).std(), {"ignored": "attributes"}
-        )
+        assert_identical(v.reduce(np.std), Variable([], self.d.std()))
         assert_identical(
             v.reduce(np.mean, "x").reduce(np.std, "y"),
-            expected_chained,
+            Variable([], self.d.mean(axis=0).std()),
         )
         assert_allclose(v.mean("x"), v.reduce(np.mean, "x"))
 
@@ -1981,8 +1713,7 @@ class TestVariable(VariableSubclassobjects):
             v.mean(dim="x", axis=0)
 
     @requires_bottleneck
-    @pytest.mark.parametrize("compute_backend", ["bottleneck"], indirect=True)
-    def test_reduce_use_bottleneck(self, monkeypatch, compute_backend):
+    def test_reduce_use_bottleneck(self, monkeypatch):
         def raise_if_called(*args, **kwargs):
             raise RuntimeError("should not have been called")
 
@@ -2001,32 +1732,18 @@ class TestVariable(VariableSubclassobjects):
     @pytest.mark.parametrize("skipna", [True, False, None])
     @pytest.mark.parametrize("q", [0.25, [0.50], [0.25, 0.75]])
     @pytest.mark.parametrize(
-        "axis, dim",
-        [
-            pytest.param(None, None, id="none"),
-            pytest.param(0, "x", id="x"),
-            pytest.param([0], ["x"], id="list-x"),
-            pytest.param([0, 1], ["x", "y"], id="list-x-y"),
-        ],
+        "axis, dim", zip([None, 0, [0], [0, 1]], [None, "x", ["x"], ["x", "y"]])
     )
     def test_quantile(self, q, axis, dim, skipna):
+
         d = self.d.copy()
-        d[0, 0] = np.nan
+        d[0, 0] = np.NaN
 
         v = Variable(["x", "y"], d)
         actual = v.quantile(q, dim=dim, skipna=skipna)
         _percentile_func = np.nanpercentile if skipna in (True, None) else np.percentile
         expected = _percentile_func(d, np.array(q) * 100, axis=axis)
         np.testing.assert_allclose(actual.values, expected)
-
-    def test_quantile_all_nan_slice_does_not_warn(self) -> None:
-        values = Variable(("time", "position"), [[np.nan, 1.0], [np.nan, 3.0]])
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", RuntimeWarning)
-            actual = values.quantile(
-                0.5, dim="time", skipna=True, method="median_unbiased"
-            )
-        np.testing.assert_allclose(actual.values, [np.nan, 2.0])
 
     @requires_dask
     @pytest.mark.parametrize("q", [0.25, [0.50], [0.25, 0.75]])
@@ -2039,7 +1756,11 @@ class TestVariable(VariableSubclassobjects):
         np.testing.assert_allclose(actual.values, expected)
 
     @pytest.mark.parametrize("method", ["midpoint", "lower"])
+    @pytest.mark.parametrize(
+        "use_dask", [pytest.param(True, marks=requires_dask), False]
+    )
     def test_quantile_method(self, method, use_dask) -> None:
+
         v = Variable(["x", "y"], self.d)
         if use_dask:
             v = v.chunk({"x": 2})
@@ -2047,58 +1768,73 @@ class TestVariable(VariableSubclassobjects):
         q = np.array([0.25, 0.5, 0.75])
         actual = v.quantile(q, dim="y", method=method)
 
-        expected = np.nanquantile(self.d, q, axis=1, method=method)
+        if Version(np.__version__) >= Version("1.22"):
+            expected = np.nanquantile(self.d, q, axis=1, method=method)  # type: ignore[call-arg]
+        else:
+            expected = np.nanquantile(self.d, q, axis=1, interpolation=method)  # type: ignore[call-arg]
 
         if use_dask:
             assert isinstance(actual.data, dask_array_type)
 
         np.testing.assert_allclose(actual.values, expected)
 
+    @pytest.mark.parametrize("method", ["midpoint", "lower"])
+    def test_quantile_interpolation_deprecation(self, method) -> None:
+
+        v = Variable(["x", "y"], self.d)
+        q = np.array([0.25, 0.5, 0.75])
+
+        with pytest.warns(
+            FutureWarning,
+            match="`interpolation` argument to quantile was renamed to `method`",
+        ):
+            actual = v.quantile(q, dim="y", interpolation=method)
+
+        expected = v.quantile(q, dim="y", method=method)
+
+        np.testing.assert_allclose(actual.values, expected.values)
+
+        with warnings.catch_warnings(record=True):
+            with pytest.raises(TypeError, match="interpolation and method keywords"):
+                v.quantile(q, dim="y", interpolation=method, method=method)
+
     @requires_dask
     def test_quantile_chunked_dim_error(self):
         v = Variable(["x", "y"], self.d).chunk({"x": 2})
 
-        # Dask rechunks
-        np.testing.assert_allclose(
-            v.compute().quantile(0.5, dim="x"), v.quantile(0.5, dim="x")
-        )
+        # this checks for ValueError in dask.array.apply_gufunc
+        with pytest.raises(ValueError, match=r"consists of multiple chunks"):
+            v.quantile(0.5, dim="x")
 
-    @pytest.mark.parametrize("compute_backend", ["numbagg", None], indirect=True)
     @pytest.mark.parametrize("q", [-0.1, 1.1, [2], [0.25, 2]])
-    def test_quantile_out_of_bounds(self, q, compute_backend):
+    def test_quantile_out_of_bounds(self, q):
         v = Variable(["x", "y"], self.d)
 
         # escape special characters
         with pytest.raises(
-            ValueError,
-            match=r"(Q|q)uantiles must be in the range \[0, 1\]",
+            ValueError, match=r"Quantiles must be in the range \[0, 1\]"
         ):
             v.quantile(q, dim="x")
 
     @requires_dask
     @requires_bottleneck
-    def test_rank_dask(self):
-        # Instead of a single test here, we could parameterize the other tests for both
-        # arrays. But this is sufficient.
-        v = Variable(
-            ["x", "y"], [[30.0, 1.0, np.nan, 20.0, 4.0], [30.0, 1.0, np.nan, 20.0, 4.0]]
-        ).chunk(x=1)
-        expected = Variable(
-            ["x", "y"], [[4.0, 1.0, np.nan, 3.0, 2.0], [4.0, 1.0, np.nan, 3.0, 2.0]]
-        )
-        assert_equal(v.rank("y").compute(), expected)
-
-        with pytest.raises(
-            ValueError, match=r" with dask='parallelized' consists of multiple chunks"
-        ):
+    def test_rank_dask_raises(self):
+        v = Variable(["x"], [3.0, 1.0, np.nan, 2.0, 4.0]).chunk(2)
+        with pytest.raises(TypeError, match=r"arrays stored as dask"):
             v.rank("x")
+
+    def test_rank_use_bottleneck(self):
+        v = Variable(["x"], [3.0, 1.0, np.nan, 2.0, 4.0])
+        with set_options(use_bottleneck=False):
+            with pytest.raises(RuntimeError):
+                v.rank("x")
 
     @requires_bottleneck
     def test_rank(self):
         import bottleneck as bn
 
         # floats
-        v: Variable = Variable(["x", "y"], [[3, 4, np.nan, 1]])
+        v = Variable(["x", "y"], [[3, 4, np.nan, 1]])
         expect_0 = bn.nanrankdata(v.data, axis=0)
         expect_1 = bn.nanrankdata(v.data, axis=1)
         np.testing.assert_allclose(v.rank("x").values, expect_0)
@@ -2116,8 +1852,7 @@ class TestVariable(VariableSubclassobjects):
         v_expect = Variable(["x"], [0.75, 0.25, np.nan, 0.5, 1.0])
         assert_equal(v.rank("x", pct=True), v_expect)
         # invalid dim
-        with pytest.raises(ValueError):
-            # apply_ufunc error message isn't great here — `ValueError: tuple.index(x): x not in tuple`
+        with pytest.raises(ValueError, match=r"not found"):
             v.rank("y")
 
     def test_big_endian_reduce(self):
@@ -2152,40 +1887,41 @@ class TestVariable(VariableSubclassobjects):
     def test_reduce_keepdims(self):
         v = Variable(["x", "y"], self.d)
 
-        with set_options(use_numbagg=False):
-            assert_identical(
-                v.mean(keepdims=True), Variable(v.dims, np.mean(self.d, keepdims=True))
-            )
-            assert_identical(
-                v.mean(dim="x", keepdims=True),
-                Variable(v.dims, np.mean(self.d, axis=0, keepdims=True)),
-            )
-            assert_identical(
-                v.mean(dim="y", keepdims=True),
-                Variable(v.dims, np.mean(self.d, axis=1, keepdims=True)),
-            )
-            assert_identical(
-                v.mean(dim=["y", "x"], keepdims=True),
-                Variable(v.dims, np.mean(self.d, axis=(1, 0), keepdims=True)),
-            )
+        assert_identical(
+            v.mean(keepdims=True), Variable(v.dims, np.mean(self.d, keepdims=True))
+        )
+        assert_identical(
+            v.mean(dim="x", keepdims=True),
+            Variable(v.dims, np.mean(self.d, axis=0, keepdims=True)),
+        )
+        assert_identical(
+            v.mean(dim="y", keepdims=True),
+            Variable(v.dims, np.mean(self.d, axis=1, keepdims=True)),
+        )
+        assert_identical(
+            v.mean(dim=["y", "x"], keepdims=True),
+            Variable(v.dims, np.mean(self.d, axis=(1, 0), keepdims=True)),
+        )
 
-            v = Variable([], 1.0)
-            assert_identical(
-                v.mean(keepdims=True), Variable([], np.mean(v.data, keepdims=True))
-            )
+        v = Variable([], 1.0)
+        assert_identical(
+            v.mean(keepdims=True), Variable([], np.mean(v.data, keepdims=True))
+        )
 
     @requires_dask
     def test_reduce_keepdims_dask(self):
+        import dask.array
+
         v = Variable(["x", "y"], self.d).chunk()
 
         actual = v.mean(keepdims=True)
-        assert isinstance(actual.data, dask_array_type)
+        assert isinstance(actual.data, dask.array.Array)
 
         expected = Variable(v.dims, np.mean(self.d, keepdims=True))
         assert_identical(actual, expected)
 
         actual = v.mean(dim="y", keepdims=True)
-        assert isinstance(actual.data, dask_array_type)
+        assert isinstance(actual.data, dask.array.Array)
 
         expected = Variable(v.dims, np.mean(self.d, axis=1, keepdims=True))
         assert_identical(actual, expected)
@@ -2195,66 +1931,31 @@ class TestVariable(VariableSubclassobjects):
 
         v = Variable(["x", "y"], self.d, _attrs)
 
-        # Test default behavior (keeps attrs for reduction operations)
+        # Test dropped attrs
         vm = v.mean()
-        assert len(vm.attrs) == len(_attrs)
-        assert vm.attrs == _attrs
+        assert len(vm.attrs) == 0
+        assert vm.attrs == {}
 
-        # Test explicitly keeping attrs
+        # Test kept attrs
         vm = v.mean(keep_attrs=True)
         assert len(vm.attrs) == len(_attrs)
         assert vm.attrs == _attrs
-
-        # Test explicitly dropping attrs
-        vm = v.mean(keep_attrs=False)
-        assert len(vm.attrs) == 0
-        assert vm.attrs == {}
 
     def test_binary_ops_keep_attrs(self):
         _attrs = {"units": "test", "long_name": "testing"}
         a = Variable(["x", "y"], np.random.randn(3, 3), _attrs)
         b = Variable(["x", "y"], np.random.randn(3, 3), _attrs)
-        # Test kept attrs (now default)
-        d = a - b  # just one operation
-        assert d.attrs == _attrs
         # Test dropped attrs
-        with set_options(keep_attrs=False):
-            d = a - b
+        d = a - b  # just one operation
         assert d.attrs == {}
-
-    def test_binary_ops_attrs_drop_conflicts(self):
-        # Test that binary operations combine attrs with drop_conflicts behavior
-        attrs_a = {"units": "meters", "long_name": "distance", "source": "sensor_a"}
-        attrs_b = {"units": "feet", "resolution": "high", "source": "sensor_b"}
-        a = Variable(["x"], [1, 2, 3], attrs_a)
-        b = Variable(["x"], [4, 5, 6], attrs_b)
-
-        # With keep_attrs=True (default), should combine attrs dropping conflicts
-        result = a + b
-        # "units" and "source" conflict, so they're dropped
-        # "long_name" only in a, "resolution" only in b, so they're kept
-        assert result.attrs == {"long_name": "distance", "resolution": "high"}
-
-        # Test with identical values for some attrs
-        attrs_c = {"units": "meters", "type": "data", "source": "sensor_c"}
-        c = Variable(["x"], [7, 8, 9], attrs_c)
-        result2 = a + c
-        # "units" has same value, so kept; "source" conflicts, so dropped
-        # "long_name" from a, "type" from c
-        assert result2.attrs == {
-            "units": "meters",
-            "long_name": "distance",
-            "type": "data",
-        }
-
-        # With keep_attrs=False, attrs should be empty
-        with set_options(keep_attrs=False):
-            result3 = a + b
-            assert result3.attrs == {}
+        # Test kept attrs
+        with set_options(keep_attrs=True):
+            d = a - b
+        assert d.attrs == _attrs
 
     def test_count(self):
         expected = Variable([], 3)
-        actual: Variable = Variable(["x"], [1, 2, 3, np.nan]).count()
+        actual = Variable(["x"], [1, 2, 3, np.nan]).count()
         assert_identical(expected, actual)
 
         v = Variable(["x"], np.array(["1", "2", "3", np.nan], dtype=object))
@@ -2343,10 +2044,10 @@ class TestVariable(VariableSubclassobjects):
         )
 
         # vindex with slice
-        v: Variable = Variable(["x", "y", "z"], np.ones((4, 3, 2)))
+        v = Variable(["x", "y", "z"], np.ones((4, 3, 2)))
         ind = Variable(["a"], [0, 1])
         v[dict(x=ind, z=ind)] = 0
-        expected: Variable = Variable(["x", "y", "z"], np.ones((4, 3, 2)))
+        expected = Variable(["x", "y", "z"], np.ones((4, 3, 2)))
         expected[0, :, 0] = 0
         expected[1, :, 1] = 0
         assert_identical(expected, v)
@@ -2480,8 +2181,7 @@ class TestVariable(VariableSubclassobjects):
 
 @requires_dask
 class TestVariableWithDask(VariableSubclassobjects):
-    def cls(self, *args, **kwargs) -> Variable:
-        return Variable(*args, **kwargs).chunk()
+    cls = staticmethod(lambda *args: Variable(*args).chunk())
 
     def test_chunk(self):
         unblocked = Variable(["dim_0", "dim_1"], np.ones((3, 4)))
@@ -2491,7 +2191,7 @@ class TestVariableWithDask(VariableSubclassobjects):
         assert blocked.chunks == ((3,), (4,))
         first_dask_name = blocked.data.name
 
-        blocked = unblocked.chunk(chunks=((2, 1), (2, 2)))  # type: ignore[arg-type]
+        blocked = unblocked.chunk(chunks=((2, 1), (2, 2)))
         assert blocked.chunks == ((2, 1), (2, 2))
         assert blocked.data.name != first_dask_name
 
@@ -2506,8 +2206,10 @@ class TestVariableWithDask(VariableSubclassobjects):
         assert blocked.load().chunks is None
 
         # Check that kwargs are passed
+        import dask.array as da
+
         blocked = unblocked.chunk(name="testname_")
-        assert isinstance(blocked.data, dask_array_type)
+        assert isinstance(blocked.data, da.Array)
         assert "testname_" in blocked.data.name
 
         # test kwargs form of chunks
@@ -2515,20 +2217,20 @@ class TestVariableWithDask(VariableSubclassobjects):
         assert blocked.chunks == ((3,), (3, 1))
         assert blocked.data.name != first_dask_name
 
-    @pytest.mark.skip
+    @pytest.mark.xfail
     def test_0d_object_array_with_list(self):
         super().test_0d_object_array_with_list()
 
-    @pytest.mark.skip
+    @pytest.mark.xfail
     def test_array_interface(self):
         # dask array does not have `argsort`
         super().test_array_interface()
 
-    @pytest.mark.skip
+    @pytest.mark.xfail
     def test_copy_index(self):
         super().test_copy_index()
 
-    @pytest.mark.skip
+    @pytest.mark.xfail
     @pytest.mark.filterwarnings("ignore:elementwise comparison failed.*:FutureWarning")
     def test_eq_all_dtypes(self):
         super().test_eq_all_dtypes()
@@ -2540,7 +2242,9 @@ class TestVariableWithDask(VariableSubclassobjects):
         super().test_getitem_1d_fancy()
 
     def test_getitem_with_mask_nd_indexer(self):
-        v = Variable(["x"], np.arange(3)).chunk({"x": 3})
+        import dask.array as da
+
+        v = Variable(["x"], da.arange(3, chunks=3))
         indexer = Variable(("x", "y"), [[0, -1], [-1, 2]])
         assert_identical(
             v._getitem_with_mask(indexer, fill_value=-1),
@@ -2552,11 +2256,12 @@ class TestVariableWithDask(VariableSubclassobjects):
     @pytest.mark.parametrize("center", [True, False])
     def test_dask_rolling(self, dim, window, center):
         import dask
+        import dask.array as da
 
         dask.config.set(scheduler="single-threaded")
 
         x = Variable(("x", "y"), np.array(np.random.randn(100, 40), dtype=float))
-        dx = x.chunk({"x": (6, 30, 30, 20, 14), "y": 8})
+        dx = Variable(("x", "y"), da.from_array(x, chunks=[(6, 30, 30, 20, 14), 8]))
 
         expected = x.rolling_window(
             dim, window, "window", center=center, fill_value=np.nan
@@ -2565,62 +2270,15 @@ class TestVariableWithDask(VariableSubclassobjects):
             actual = dx.rolling_window(
                 dim, window, "window", center=center, fill_value=np.nan
             )
-        assert isinstance(actual.data, dask_array_type)
+        assert isinstance(actual.data, da.Array)
         assert actual.shape == expected.shape
         assert_equal(actual, expected)
 
-    @pytest.mark.skipif(
-        not has_dask_array_expr,
-        reason="only meaningful with an alternate dask chunk manager",
+    @pytest.mark.xfail(
+        reason="https://github.com/pydata/xarray/issues/6209#issuecomment-1025116203"
     )
-    def test_legacy_dask_array_rejected_by_dask_array_manager(self):
-        import dask.array as da
-
-        x = Variable("x", da.arange(6, chunks=3))
-        with pytest.raises(TypeError, match="Could not find a Chunk Manager"):
-            x.rolling_window("x", 3, "window")
-
-    @pytest.mark.xfail(reason="https://github.com/dask/dask/issues/11585")
     def test_multiindex(self):
         super().test_multiindex()
-
-    @pytest.mark.parametrize(
-        "mode",
-        [
-            "mean",
-            pytest.param(
-                "median",
-                marks=pytest.mark.xfail(reason="median is not implemented by Dask"),
-            ),
-            pytest.param(
-                "reflect", marks=pytest.mark.xfail(reason="dask.array.pad bug")
-            ),
-            "edge",
-            "linear_ramp",
-            "maximum",
-            "minimum",
-            "symmetric",
-            "wrap",
-        ],
-    )
-    @pytest.mark.parametrize("xr_arg, np_arg", _PAD_XR_NP_ARGS)
-    @pytest.mark.filterwarnings(
-        r"ignore:dask.array.pad.+? converts integers to floats."
-    )
-    def test_pad(self, mode, xr_arg, np_arg):
-        super().test_pad(mode, xr_arg, np_arg)
-
-    @pytest.mark.skip(reason="dask doesn't support extension arrays")
-    def test_pandas_period_index(self):
-        super().test_pandas_period_index()
-
-    @pytest.mark.skip(reason="dask doesn't support extension arrays")
-    def test_pandas_datetime64_with_tz(self):
-        super().test_pandas_datetime64_with_tz()
-
-    @pytest.mark.skip(reason="dask doesn't support extension arrays")
-    def test_pandas_categorical_dtype(self):
-        super().test_pandas_categorical_dtype()
 
 
 @requires_sparse
@@ -2635,8 +2293,7 @@ class TestVariableWithSparse:
 
 
 class TestIndexVariable(VariableSubclassobjects):
-    def cls(self, *args, **kwargs) -> IndexVariable:
-        return IndexVariable(*args, **kwargs)
+    cls = staticmethod(IndexVariable)
 
     def test_init(self):
         with pytest.raises(ValueError, match=r"must be 1-dimensional"):
@@ -2649,8 +2306,7 @@ class TestIndexVariable(VariableSubclassobjects):
 
     def test_to_index_multiindex_level(self):
         midx = pd.MultiIndex.from_product([["a", "b"], [1, 2]], names=("one", "two"))
-        with pytest.warns(FutureWarning):
-            ds = Dataset(coords={"x": midx})
+        ds = Dataset(coords={"x": midx})
         assert ds.one.variable.to_index().equals(midx.get_level_values("one"))
 
     def test_multiindex_default_level_names(self):
@@ -2658,7 +2314,7 @@ class TestIndexVariable(VariableSubclassobjects):
         v = IndexVariable(["x"], midx, {"foo": "bar"})
         assert v.to_index().names == ("x_level_0", "x_level_1")
 
-    def test_data(self):  # type: ignore[override]
+    def test_data(self):
         x = IndexVariable("x", np.arange(3.0))
         assert isinstance(x._data, PandasIndexingAdapter)
         assert isinstance(x.data, np.ndarray)
@@ -2718,6 +2374,7 @@ class TestIndexVariable(VariableSubclassobjects):
 
     @pytest.mark.parametrize("dtype", [str, bytes])
     def test_concat_str_dtype(self, dtype):
+
         a = IndexVariable("x", np.array(["a"], dtype=dtype))
         b = IndexVariable("x", np.array(["b"], dtype=dtype))
         expected = IndexVariable("x", np.array(["a", "b"], dtype=dtype))
@@ -2725,6 +2382,11 @@ class TestIndexVariable(VariableSubclassobjects):
         actual = IndexVariable.concat([a, b])
         assert actual.identical(expected)
         assert np.issubdtype(actual.dtype, dtype)
+
+    def test_coordinate_alias(self):
+        with pytest.warns(Warning, match="deprecated"):
+            x = Coordinate("x", [1, 2, 3])
+        assert isinstance(x, IndexVariable)
 
     def test_datetime64(self):
         # GH:1932  Make sure indexing keeps precision
@@ -2791,7 +2453,7 @@ class TestIndexVariable(VariableSubclassobjects):
 
     @pytest.mark.skip
     def test_coarsen_2d(self):
-        super().test_coarsen_2d()  # type: ignore[misc]
+        super().test_coarsen_2d()
 
     def test_to_index_variable_copy(self) -> None:
         # to_index_variable should return a copy
@@ -2803,7 +2465,7 @@ class TestIndexVariable(VariableSubclassobjects):
         assert a.dims == ("x",)
 
 
-class TestAsCompatibleData[T_DuckArray: Any]:
+class TestAsCompatibleData:
     def test_unchanged_types(self):
         types = (np.asarray, PandasIndexingAdapter, LazilyIndexedArray)
         for t in types:
@@ -2812,95 +2474,75 @@ class TestAsCompatibleData[T_DuckArray: Any]:
                 pd.date_range("2000-01-01", periods=3),
                 pd.date_range("2000-01-01", periods=3).values,
             ]:
-                x = t(data)  # type: ignore[arg-type]
+                x = t(data)
                 assert source_ndarray(x) is source_ndarray(as_compatible_data(x))
 
     def test_converted_types(self):
-        for input_array in [
-            [[0, 1, 2]],
-            pd.DataFrame([[0, 1, 2]]),
-            np.float64(1.4),
-            np.str_("abc"),
-        ]:
+        for input_array in [[[0, 1, 2]], pd.DataFrame([[0, 1, 2]])]:
             actual = as_compatible_data(input_array)
             assert_array_equal(np.asarray(input_array), actual)
-            assert np.ndarray is type(actual)
+            assert np.ndarray == type(actual)
             assert np.asarray(input_array).dtype == actual.dtype
 
     def test_masked_array(self):
-        original: Any = np.ma.MaskedArray(np.arange(5))
+        original = np.ma.MaskedArray(np.arange(5))
         expected = np.arange(5)
-        actual: Any = as_compatible_data(original)
+        actual = as_compatible_data(original)
+        assert_array_equal(expected, actual)
+        assert np.dtype(int) == actual.dtype
+
+        original = np.ma.MaskedArray(np.arange(5), mask=4 * [False] + [True])
+        expected = np.arange(5.0)
+        expected[-1] = np.nan
+        actual = as_compatible_data(original)
         assert_array_equal(expected, actual)
         assert np.dtype(float) == actual.dtype
 
-        original1: Any = np.ma.MaskedArray(np.arange(5), mask=4 * [False] + [True])
-        expected1: Any = np.arange(5.0)
-        expected1[-1] = np.nan
-        actual = as_compatible_data(original1)
-        assert_array_equal(expected1, actual)
-        assert np.dtype(float) == actual.dtype
-
-        original2: Any = np.ma.MaskedArray([1.0, 2.0], mask=[True, False])
-        original2.flags.writeable = False
-        expected2: Any = [np.nan, 2.0]
-        actual = as_compatible_data(original2)
-        assert_array_equal(expected2, actual)
-        assert np.dtype(float) == actual.dtype
-
-        # GH2377
-        actual_var: Any = Variable(dims=tuple(), data=np.ma.masked)
-        expected_var = Variable(dims=tuple(), data=np.nan)
-        assert_array_equal(expected_var, actual_var)
-        assert actual_var.dtype == expected_var.dtype
-
     def test_datetime(self):
         expected = np.datetime64("2000-01-01")
-        actual: Any = as_compatible_data(expected)
+        actual = as_compatible_data(expected)
         assert expected == actual
-        assert np.ndarray is type(actual)
-        assert np.dtype("datetime64[s]") == actual.dtype
-
-        expected_dt: Any = np.array([np.datetime64("2000-01-01")])
-        actual = as_compatible_data(expected_dt)
-        assert np.asarray(expected_dt) == actual
-        assert np.ndarray is type(actual)
-        assert np.dtype("datetime64[s]") == actual.dtype
-
-        expected_dt_ns: Any = np.array([np.datetime64("2000-01-01", "ns")])
-        actual = as_compatible_data(expected_dt_ns)
-        assert np.asarray(expected_dt_ns) == actual
-        assert np.ndarray is type(actual)
+        assert np.ndarray == type(actual)
         assert np.dtype("datetime64[ns]") == actual.dtype
-        assert expected_dt_ns is source_ndarray(np.asarray(actual))
 
-        expected = np.datetime64(
-            "2000-01-01",
-            "us" if has_pandas_3 else "ns",
-        )
+        expected = np.array([np.datetime64("2000-01-01")])
+        actual = as_compatible_data(expected)
+        assert np.asarray(expected) == actual
+        assert np.ndarray == type(actual)
+        assert np.dtype("datetime64[ns]") == actual.dtype
+
+        expected = np.array([np.datetime64("2000-01-01", "ns")])
+        actual = as_compatible_data(expected)
+        assert np.asarray(expected) == actual
+        assert np.ndarray == type(actual)
+        assert np.dtype("datetime64[ns]") == actual.dtype
+        assert expected is source_ndarray(np.asarray(actual))
+
+        expected = np.datetime64("2000-01-01", "ns")
         actual = as_compatible_data(datetime(2000, 1, 1))
         assert np.asarray(expected) == actual
-        assert np.ndarray is type(actual)
-        assert expected.dtype == actual.dtype
+        assert np.ndarray == type(actual)
+        assert np.dtype("datetime64[ns]") == actual.dtype
 
+    @requires_pandas_version_two
     def test_tz_datetime(self) -> None:
-        tz = pytz.timezone("America/New_York")
+        tz = pytz.timezone("US/Eastern")
         times_ns = pd.date_range("2000", periods=1, tz=tz)
 
-        times_s = times_ns.astype(pd.DatetimeTZDtype("s", tz))  # type: ignore[arg-type]
+        times_s = times_ns.astype(pd.DatetimeTZDtype("s", tz))
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            actual: T_DuckArray = as_compatible_data(times_s)
+            actual = as_compatible_data(times_s)
         assert actual.array == times_s
-        assert actual.array.dtype == pd.DatetimeTZDtype("s", tz)  # type: ignore[arg-type]
+        assert actual.array.dtype == pd.DatetimeTZDtype("ns", tz)
 
         series = pd.Series(times_s)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            actual2: T_DuckArray = as_compatible_data(series)
+            actual = as_compatible_data(series)
 
-        np.testing.assert_array_equal(actual2, series.to_numpy(dtype="datetime64[s]"))
-        assert actual2.dtype == np.dtype("datetime64[s]")
+        np.testing.assert_array_equal(actual, series.values)
+        assert actual.dtype == np.dtype("datetime64[ns]")
 
     def test_full_like(self) -> None:
         # For more thorough tests, see test_variable.py
@@ -2909,12 +2551,11 @@ class TestAsCompatibleData[T_DuckArray: Any]:
         )
 
         expect = orig.copy(deep=True)
-        # see https://github.com/python/mypy/issues/3004 for why we need to ignore type
-        expect.values = [[2.0, 2.0], [2.0, 2.0]]  # type: ignore[assignment,unused-ignore]
+        expect.values = [[2.0, 2.0], [2.0, 2.0]]
         assert_identical(expect, full_like(orig, 2))
 
         # override dtype
-        expect.values = [[True, True], [True, True]]  # type: ignore[assignment,unused-ignore]
+        expect.values = [[True, True], [True, True]]
         assert expect.dtype == bool
         assert_identical(expect, full_like(orig, True, dtype=bool))
 
@@ -2929,7 +2570,7 @@ class TestAsCompatibleData[T_DuckArray: Any]:
     def test_full_like_dask(self) -> None:
         orig = Variable(
             dims=("x", "y"), data=[[1.5, 2.0], [3.1, 4.3]], attrs={"foo": "bar"}
-        ).chunk(dict(x=(1, 1), y=(2,)))
+        ).chunk(((1, 1), (2,)))
 
         def check(actual, expect_dtype, expect_values):
             assert actual.dtype == expect_dtype
@@ -2971,26 +2612,6 @@ class TestAsCompatibleData[T_DuckArray: Any]:
         assert_identical(ones_like(orig), full_like(orig, 1))
         assert_identical(ones_like(orig, dtype=int), full_like(orig, 1, dtype=int))
 
-    def test_numpy_ndarray_subclass(self):
-        class SubclassedArray(np.ndarray):
-            def __new__(cls, array, foo):
-                obj = np.asarray(array).view(cls)
-                obj.foo = foo  # type: ignore[attr-defined]
-                return obj
-
-        data = SubclassedArray([1, 2, 3], foo="bar")
-        actual: Any = as_compatible_data(data)
-        assert isinstance(actual, SubclassedArray)
-        assert actual.foo == "bar"  # type: ignore[attr-defined]
-        assert_array_equal(data, actual)
-
-    def test_numpy_matrix(self):
-        with pytest.warns(PendingDeprecationWarning):
-            data = np.matrix([[1, 2], [3, 4]])
-        actual: Any = as_compatible_data(data)
-        assert isinstance(actual, np.ndarray)
-        assert_array_equal(data, actual)
-
     def test_unsupported_type(self):
         # Non indexable type
         class CustomArray(NDArrayMixin):
@@ -3013,14 +2634,14 @@ class TestAsCompatibleData[T_DuckArray: Any]:
         orig = Variable(dims=("x"), data=array, attrs={"foo": "bar"})
         assert isinstance(orig._data, CustomIndexable)
 
-        array2: Any = CustomWithValuesAttr(np.arange(3))
-        orig = Variable(dims=(), data=array2)
-        assert isinstance(orig._data.item(), CustomWithValuesAttr)  # type: ignore[union-attr]
+        array = CustomWithValuesAttr(np.arange(3))
+        orig = Variable(dims=(), data=array)
+        assert isinstance(orig._data.item(), CustomWithValuesAttr)
 
 
 def test_raise_no_warning_for_nan_in_binary_ops():
     with assert_no_warnings():
-        _ = Variable("x", [1, 2, np.nan]) > 0
+        Variable("x", [1, 2, np.NaN]) > 0
 
 
 class TestBackendIndexing:
@@ -3029,108 +2650,71 @@ class TestBackendIndexing:
     @pytest.fixture(autouse=True)
     def setUp(self):
         self.d = np.random.random((10, 3)).astype(np.float64)
-        self.cat = PandasExtensionArray(pd.Categorical(["a", "b"] * 5))
 
-    async def check_orthogonal_indexing(self, v, load_async):
-        expected = self.d[[8, 3]][:, [2, 1]]
+    def check_orthogonal_indexing(self, v):
+        assert np.allclose(v.isel(x=[8, 3], y=[2, 1]), self.d[[8, 3]][:, [2, 1]])
 
-        if load_async:
-            result = await v.isel(x=[8, 3], y=[2, 1]).load_async()
-        else:
-            result = v.isel(x=[8, 3], y=[2, 1])
-
-        assert np.allclose(result, expected)
-
-    async def check_vectorized_indexing(self, v, load_async):
+    def check_vectorized_indexing(self, v):
         ind_x = Variable("z", [0, 2])
         ind_y = Variable("z", [2, 1])
-        expected = self.d[ind_x, ind_y]
+        assert np.allclose(v.isel(x=ind_x, y=ind_y), self.d[ind_x, ind_y])
 
-        if load_async:
-            result = await v.isel(x=ind_x, y=ind_y).load_async()
-        else:
-            result = v.isel(x=ind_x, y=ind_y).load()
-
-        assert np.allclose(result, expected)
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("load_async", [True, False])
-    async def test_NumpyIndexingAdapter(self, load_async):
+    def test_NumpyIndexingAdapter(self):
         v = Variable(dims=("x", "y"), data=NumpyIndexingAdapter(self.d))
-        await self.check_orthogonal_indexing(v, load_async)
-        await self.check_vectorized_indexing(v, load_async)
+        self.check_orthogonal_indexing(v)
+        self.check_vectorized_indexing(v)
         # could not doubly wrapping
         with pytest.raises(TypeError, match=r"NumpyIndexingAdapter only wraps "):
             v = Variable(
                 dims=("x", "y"), data=NumpyIndexingAdapter(NumpyIndexingAdapter(self.d))
             )
 
-    def test_extension_array_duck_array(self):
-        lazy = LazilyIndexedArray(self.cat)
-        assert (lazy.get_duck_array().array == self.cat).all()
-
-    def test_extension_array_duck_indexed(self):
-        lazy = Variable(dims=("x"), data=LazilyIndexedArray(self.cat))
-        assert (lazy[[0, 1, 5]] == ["a", "b", "b"]).all()
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("load_async", [True, False])
-    async def test_LazilyIndexedArray(self, load_async):
+    def test_LazilyIndexedArray(self):
         v = Variable(dims=("x", "y"), data=LazilyIndexedArray(self.d))
-        await self.check_orthogonal_indexing(v, load_async)
-        await self.check_vectorized_indexing(v, load_async)
+        self.check_orthogonal_indexing(v)
+        self.check_vectorized_indexing(v)
         # doubly wrapping
         v = Variable(
             dims=("x", "y"),
             data=LazilyIndexedArray(LazilyIndexedArray(self.d)),
         )
-        await self.check_orthogonal_indexing(v, load_async)
+        self.check_orthogonal_indexing(v)
         # hierarchical wrapping
         v = Variable(
             dims=("x", "y"), data=LazilyIndexedArray(NumpyIndexingAdapter(self.d))
         )
-        await self.check_orthogonal_indexing(v, load_async)
+        self.check_orthogonal_indexing(v)
 
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("load_async", [True, False])
-    async def test_CopyOnWriteArray(self, load_async):
+    def test_CopyOnWriteArray(self):
         v = Variable(dims=("x", "y"), data=CopyOnWriteArray(self.d))
-        await self.check_orthogonal_indexing(v, load_async)
-        await self.check_vectorized_indexing(v, load_async)
+        self.check_orthogonal_indexing(v)
+        self.check_vectorized_indexing(v)
         # doubly wrapping
-        v = Variable(dims=("x", "y"), data=CopyOnWriteArray(LazilyIndexedArray(self.d)))  # type: ignore[arg-type]
-        await self.check_orthogonal_indexing(v, load_async)
-        await self.check_vectorized_indexing(v, load_async)
+        v = Variable(dims=("x", "y"), data=CopyOnWriteArray(LazilyIndexedArray(self.d)))
+        self.check_orthogonal_indexing(v)
+        self.check_vectorized_indexing(v)
 
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("load_async", [True, False])
-    async def test_MemoryCachedArray(self, load_async):
+    def test_MemoryCachedArray(self):
         v = Variable(dims=("x", "y"), data=MemoryCachedArray(self.d))
-        await self.check_orthogonal_indexing(v, load_async)
-        await self.check_vectorized_indexing(v, load_async)
+        self.check_orthogonal_indexing(v)
+        self.check_vectorized_indexing(v)
         # doubly wrapping
-        v = Variable(dims=("x", "y"), data=CopyOnWriteArray(MemoryCachedArray(self.d)))  # type: ignore[arg-type]
-        await self.check_orthogonal_indexing(v, load_async)
-        await self.check_vectorized_indexing(v, load_async)
+        v = Variable(dims=("x", "y"), data=CopyOnWriteArray(MemoryCachedArray(self.d)))
+        self.check_orthogonal_indexing(v)
+        self.check_vectorized_indexing(v)
 
     @requires_dask
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("load_async", [True, False])
-    @pytest.mark.skip_with_dask_array
-    async def test_DaskIndexingAdapter(self, load_async):
+    def test_DaskIndexingAdapter(self):
         import dask.array as da
 
-        dask_array = da.asarray(self.d)
-        v = Variable(dims=("x", "y"), data=DaskIndexingAdapter(dask_array))
-        await self.check_orthogonal_indexing(v, load_async)
-        await self.check_vectorized_indexing(v, load_async)
+        da = da.asarray(self.d)
+        v = Variable(dims=("x", "y"), data=DaskIndexingAdapter(da))
+        self.check_orthogonal_indexing(v)
+        self.check_vectorized_indexing(v)
         # doubly wrapping
-        v = Variable(
-            dims=("x", "y"),
-            data=CopyOnWriteArray(DaskIndexingAdapter(dask_array)),  # type: ignore[arg-type]
-        )
-        await self.check_orthogonal_indexing(v, load_async)
-        await self.check_vectorized_indexing(v, load_async)
+        v = Variable(dims=("x", "y"), data=CopyOnWriteArray(DaskIndexingAdapter(da)))
+        self.check_orthogonal_indexing(v)
+        self.check_vectorized_indexing(v)
 
 
 def test_clip(var):
@@ -3187,9 +2771,34 @@ class TestNumpyCoercion:
         assert_identical(v.as_numpy(), Var("x", arr))
         np.testing.assert_equal(v.to_numpy(), arr)
 
+    @requires_sparse
+    def test_from_sparse(self, Var):
+        if Var is IndexVariable:
+            pytest.skip("Can't have 2D IndexVariables")
+
+        import sparse
+
+        arr = np.diagflat([1, 2, 3])
+        sparr = sparse.COO(coords=[[0, 1, 2], [0, 1, 2]], data=[1, 2, 3])
+        v = Variable(["x", "y"], sparr)
+
+        assert_identical(v.as_numpy(), Variable(["x", "y"], arr))
+        np.testing.assert_equal(v.to_numpy(), arr)
+
+    @requires_cupy
+    def test_from_cupy(self, Var):
+        if Var is IndexVariable:
+            pytest.skip("cupy in default indexes is not supported at the moment")
+        import cupy as cp
+
+        arr = np.array([1, 2, 3])
+        v = Var("x", cp.array(arr))
+
+        assert_identical(v.as_numpy(), Var("x", arr))
+        np.testing.assert_equal(v.to_numpy(), arr)
+
     @requires_dask
     @requires_pint
-    @pytest.mark.skip_with_dask_array
     def test_from_pint_wrapping_dask(self, Var):
         import dask
         import pint
@@ -3207,206 +2816,108 @@ class TestNumpyCoercion:
         np.testing.assert_equal(v.to_numpy(), arr)
 
 
-# Not part of TestNumpyCoercion, as these only apply to Variable, not IndexVariable
-@requires_sparse
-def test_numpy_coercion_from_sparse() -> None:
-    # Can't have 2D IndexVariables
-    import sparse
-
-    arr = np.diagflat([1, 2, 3])
-    coords = np.array([[0, 1, 2], [0, 1, 2]])
-    sparr = sparse.COO(coords=coords, data=[1, 2, 3], shape=(3, 3))
-    v = Variable(["x", "y"], sparr)
-
-    assert_identical(v.as_numpy(), Variable(["x", "y"], arr))
-    np.testing.assert_equal(v.to_numpy(), arr)
-
-
-@requires_cupy
-def test_numpy_coercion_from_cupy() -> None:
-    # cupy in default indexes is not supported at the moment
-    import cupy as cp
-
-    arr = np.array([1, 2, 3])
-    v = Variable("x", cp.array(arr))
-
-    assert_identical(v.as_numpy(), Variable("x", arr))
-    np.testing.assert_equal(v.to_numpy(), arr)
-
-
 @pytest.mark.parametrize(
-    ("values", "unit"),
+    ("values", "warns_under_pandas_version_two"),
     [
-        (np.datetime64("2000-01-01", "ns"), "ns"),
-        (np.datetime64("2000-01-01", "s"), "s"),
-        (np.array([np.datetime64("2000-01-01", "ns")]), "ns"),
-        (np.array([np.datetime64("2000-01-01", "s")]), "s"),
-        (pd.date_range("2000", periods=1, unit="ns"), "ns"),
+        (np.datetime64("2000-01-01", "ns"), False),
+        (np.datetime64("2000-01-01", "s"), True),
+        (np.array([np.datetime64("2000-01-01", "ns")]), False),
+        (np.array([np.datetime64("2000-01-01", "s")]), True),
+        (pd.date_range("2000", periods=1), False),
+        (datetime(2000, 1, 1), False),
+        (np.array([datetime(2000, 1, 1)]), False),
+        (pd.date_range("2000", periods=1, tz=pytz.timezone("US/Eastern")), False),
         (
-            datetime(2000, 1, 1),
-            "us" if has_pandas_3 else "ns",
-        ),
-        (
-            np.array([datetime(2000, 1, 1)]),
-            "us" if has_pandas_3 else "ns",
-        ),
-        (
-            pd.date_range(
-                "2000", periods=1, tz=pytz.timezone("America/New_York"), unit="ns"
-            ),
-            "ns",
-        ),
-        (
-            pd.Series(
-                pd.date_range(
-                    "2000", periods=1, tz=pytz.timezone("America/New_York"), unit="ns"
-                )
-            ),
-            "ns",
+            pd.Series(pd.date_range("2000", periods=1, tz=pytz.timezone("US/Eastern"))),
+            False,
         ),
     ],
     ids=lambda x: f"{x}",
 )
-def test_datetime_conversion(values, unit) -> None:
-    # todo: check for redundancy (suggested per review)
-    dims = ["time"] if isinstance(values, np.ndarray | pd.Index | pd.Series) else []
-    var = Variable(dims, values)
-    if var.dtype.kind == "M" and isinstance(var.dtype, np.dtype):
-        assert var.dtype == np.dtype(f"datetime64[{unit}]")
+def test_datetime_conversion_warning(values, warns_under_pandas_version_two) -> None:
+    dims = ["time"] if isinstance(values, (np.ndarray, pd.Index, pd.Series)) else []
+    if warns_under_pandas_version_two and has_pandas_version_two:
+        with pytest.warns(UserWarning, match="non-nanosecond precision datetime"):
+            var = Variable(dims, values)
+    else:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            var = Variable(dims, values)
+
+    if var.dtype.kind == "M":
+        assert var.dtype == np.dtype("datetime64[ns]")
     else:
         # The only case where a non-datetime64 dtype can occur currently is in
         # the case that the variable is backed by a timezone-aware
         # DatetimeIndex, and thus is hidden within the PandasIndexingAdapter class.
-        assert isinstance(var._data, PandasIndexingAdapter)
         assert var._data.array.dtype == pd.DatetimeTZDtype(
-            "ns", pytz.timezone("America/New_York")
+            "ns", pytz.timezone("US/Eastern")
         )
 
 
-tz_ny = pytz.timezone("America/New_York")
-
-
-@pytest.mark.parametrize(
-    ["data", "dtype"],
-    [
-        pytest.param(pd.date_range("2000", periods=1), "datetime64[s]", id="index-sec"),
-        pytest.param(
-            pd.Series(pd.date_range("2000", periods=1)),
-            "datetime64[s]",
-            id="series-sec",
+@requires_pandas_version_two
+def test_pandas_two_only_datetime_conversion_warnings() -> None:
+    # Note these tests rely on pandas features that are only present in pandas
+    # 2.0.0 and above, and so for now cannot be parametrized.
+    cases = [
+        (pd.date_range("2000", periods=1), "datetime64[s]"),
+        (pd.Series(pd.date_range("2000", periods=1)), "datetime64[s]"),
+        (
+            pd.date_range("2000", periods=1, tz=pytz.timezone("US/Eastern")),
+            pd.DatetimeTZDtype("s", pytz.timezone("US/Eastern")),
         ),
-        pytest.param(
-            pd.date_range("2000", periods=1, tz=tz_ny),
-            pd.DatetimeTZDtype("s", tz_ny),  # type: ignore[arg-type]
-            id="index-timezone",
+        (
+            pd.Series(pd.date_range("2000", periods=1, tz=pytz.timezone("US/Eastern"))),
+            pd.DatetimeTZDtype("s", pytz.timezone("US/Eastern")),
         ),
-        pytest.param(
-            pd.Series(pd.date_range("2000", periods=1, tz=tz_ny)),
-            pd.DatetimeTZDtype("s", tz_ny),  # type: ignore[arg-type]
-            id="series-timezone",
-        ),
-    ],
-)
-def test_pandas_two_only_datetime_conversion_warnings(
-    data: pd.DatetimeIndex | pd.Series, dtype: str | pd.DatetimeTZDtype
-) -> None:
-    # todo: check for redundancy (suggested per review)
-    var = Variable(["time"], data.astype(dtype))  # type: ignore[arg-type]
+    ]
+    for data, dtype in cases:
+        with pytest.warns(UserWarning, match="non-nanosecond precision datetime"):
+            var = Variable(["time"], data.astype(dtype))
 
-    # we internally convert series to numpy representations to avoid too much nastiness with extension arrays
-    # when calling data.array e.g., with NumpyExtensionArrays
-    if isinstance(data, pd.Series):
-        assert var.dtype == np.dtype("datetime64[s]")
-    elif var.dtype.kind == "M":
-        assert var.dtype == dtype
+    if var.dtype.kind == "M":
+        assert var.dtype == np.dtype("datetime64[ns]")
     else:
         # The only case where a non-datetime64 dtype can occur currently is in
         # the case that the variable is backed by a timezone-aware
         # DatetimeIndex, and thus is hidden within the PandasIndexingAdapter class.
-        assert isinstance(var._data, PandasIndexingAdapter)
-        assert var._data.array.dtype == pd.DatetimeTZDtype("s", tz_ny)
+        assert var._data.array.dtype == pd.DatetimeTZDtype(
+            "ns", pytz.timezone("US/Eastern")
+        )
 
 
 @pytest.mark.parametrize(
-    ("values", "unit"),
+    ("values", "warns_under_pandas_version_two"),
     [
-        (np.timedelta64(10, "ns"), "ns"),
-        (np.timedelta64(10, "s"), "s"),
-        (np.array([np.timedelta64(10, "ns")]), "ns"),
-        (np.array([np.timedelta64(10, "s")]), "s"),
-        (pd.timedelta_range("1", periods=1), "ns"),
-        (timedelta(days=1), "us" if has_pandas_3 else "ns"),
-        (np.array([timedelta(days=1)]), "us" if has_pandas_3 else "ns"),
-        (pd.timedelta_range("1", periods=1).astype("timedelta64[s]"), "s"),
+        (np.timedelta64(10, "ns"), False),
+        (np.timedelta64(10, "s"), True),
+        (np.array([np.timedelta64(10, "ns")]), False),
+        (np.array([np.timedelta64(10, "s")]), True),
+        (pd.timedelta_range("1", periods=1), False),
+        (timedelta(days=1), False),
+        (np.array([timedelta(days=1)]), False),
     ],
     ids=lambda x: f"{x}",
 )
-def test_timedelta_conversion(values, unit) -> None:
-    # todo: check for redundancy
-    dims = ["time"] if isinstance(values, np.ndarray | pd.Index) else []
-    var = Variable(dims, values)
-    assert var.dtype == np.dtype(f"timedelta64[{unit}]")
+def test_timedelta_conversion_warning(values, warns_under_pandas_version_two) -> None:
+    dims = ["time"] if isinstance(values, (np.ndarray, pd.Index)) else []
+    if warns_under_pandas_version_two and has_pandas_version_two:
+        with pytest.warns(UserWarning, match="non-nanosecond precision timedelta"):
+            var = Variable(dims, values)
+    else:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            var = Variable(dims, values)
+
+    assert var.dtype == np.dtype("timedelta64[ns]")
 
 
-def test_explicitly_indexed_array_preserved() -> None:
-    """Test that methods using ._data preserve ExplicitlyIndexed arrays.
+@requires_pandas_version_two
+def test_pandas_two_only_timedelta_conversion_warning() -> None:
+    # Note this test relies on a pandas feature that is only present in pandas
+    # 2.0.0 and above, and so for now cannot be parametrized.
+    data = pd.timedelta_range("1", periods=1).astype("timedelta64[s]")
+    with pytest.warns(UserWarning, match="non-nanosecond precision timedelta"):
+        var = Variable(["time"], data)
 
-    Regression test for methods that should use ._data instead of .data
-    to avoid loading lazy arrays into memory.
-    """
-    arr = IndexableArray(np.array([1, 2, 3]))
-    var = Variable(["x"], arr)
-    result = var.drop_encoding()
-    assert isinstance(result._data, indexing.ExplicitlyIndexed)
-
-
-@pytest.mark.parametrize("constructor", [Variable, DataArray])
-@pytest.mark.parametrize("dtype", [np.int64, np.float64])
-@pytest.mark.parametrize(
-    "operation, expected",
-    [
-        (operator.gt, [False, True, False]),
-        (operator.ge, [False, True, True]),
-        (operator.lt, [False, False, False]),
-        (operator.le, [False, False, True]),
-        (operator.eq, [False, False, True]),
-        (operator.ne, [True, True, False]),
-    ],
-)
-def test_comparison_with_masked_array(
-    constructor: type[Variable | DataArray],
-    dtype: type[np.int64 | np.float64],
-    operation: Callable,
-    expected: list[bool],
-    use_dask: bool,
-) -> None:
-    array = constructor(dims="x", data=[0, 1, 2])
-    if use_dask:
-        array = array.chunk()
-    masked = np.ma.array([0, 0, 2], mask=[True, False, False], dtype=dtype)
-    with raise_if_dask_computes():
-        actual = operation(array, masked)
-    assert actual.dtype == np.dtype(bool)
-    assert_identical(actual, constructor(dims="x", data=expected))
-    assert_array_equal(masked.data, [0, 0, 2])
-    assert_array_equal(masked.mask, [True, False, False])
-
-
-@pytest.mark.parametrize("mask", [True, False])
-def test_comparison_with_masked_scalar(mask: bool) -> None:
-    array = Variable("x", [0, 1, 2])
-    masked = np.ma.array(1, mask=mask)
-    actual = array >= masked
-    expected = [False, False, False] if mask else [False, True, True]
-    assert actual.dtype == np.dtype(bool)
-    assert_identical(actual, Variable("x", expected))
-
-
-def test_comparison_with_masked_array_broadcast() -> None:
-    array = Variable(("x", "y"), [[0, 1, 2], [2, 1, 0]])
-    masked = np.ma.array([0, 0, 2], mask=[True, False, False])
-    actual = array == masked
-    assert actual.dtype == np.dtype(bool)
-    assert_identical(
-        actual, Variable(("x", "y"), [[False, False, True], [False, False, False]])
-    )
+    assert var.dtype == np.dtype("timedelta64[ns]")

@@ -39,13 +39,14 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from typing import Callable
 
 import numpy as np
 import pytest
 
 import xarray as xr
-from xarray.tests import assert_equal, assert_identical, requires_dask
+
+from . import assert_equal, assert_identical, requires_dask
 
 
 @pytest.fixture(
@@ -57,35 +58,14 @@ def dtype(request):
 
 @requires_dask
 def test_dask() -> None:
-    xarr = xr.DataArray(["a", "b", "c"]).chunk()
+    import dask.array as da
+
+    arr = da.from_array(["a", "b", "c"], chunks=-1)
+    xarr = xr.DataArray(arr)
 
     result = xarr.str.len().compute()
     expected = xr.DataArray([1, 1, 1])
     assert result.dtype == expected.dtype
-    assert_equal(result, expected)
-
-
-@requires_dask
-@pytest.mark.parametrize(
-    "func",
-    [
-        pytest.param(lambda s: s.strip(), id="strip"),
-        pytest.param(lambda s: s.rstrip(" c"), id="rstrip"),
-        pytest.param(lambda s: s.center(9, "*"), id="center"),
-        pytest.param(lambda s: s.zfill(6), id="zfill"),
-        pytest.param(lambda s: s.replace("b", "BB", regex=False), id="replace"),
-        pytest.param(lambda s: s.repeat(2), id="repeat"),
-        pytest.param(lambda s: s.find("b", 1), id="find"),
-        pytest.param(lambda s: s.contains("b", regex=False), id="contains"),
-    ],
-)
-def test_dask_string_results(dtype, func: Callable) -> None:
-    # results used to be truncated to a single character with dask
-    values = xr.DataArray(["  abc ", "Hello World", "ab", ""], dims="x").astype(dtype)
-
-    expected = func(values.str)
-    result = func(values.chunk(x=2).str).compute()
-
     assert_equal(result, expected)
 
 
@@ -160,7 +140,7 @@ def test_contains(dtype) -> None:
     pat_re = re.compile("(/w+)")
     with pytest.raises(
         ValueError,
-        match=r"Must use regular expression matching for regular expression object.",
+        match="Must use regular expression matching for regular expression object.",
     ):
         values.str.contains(pat_re, regex=False)
 
@@ -300,19 +280,23 @@ def test_case_bytes() -> None:
 def test_case_str() -> None:
     # This string includes some unicode characters
     # that are common case management corner cases
-    value = xr.DataArray(["SOme wOrd Ǆ ß ᾛ ΣΣ ﬃ⁵Å Ç Ⅰ"]).astype(np.str_)
+    value = xr.DataArray(["SOme wOrd Ǆ ß ᾛ ΣΣ ﬃ⁵Å Ç Ⅰ"]).astype(np.unicode_)
 
-    exp_capitalized = xr.DataArray(["Some word ǆ ß ᾓ σς ﬃ⁵å ç ⅰ"]).astype(np.str_)
-    exp_lowered = xr.DataArray(["some word ǆ ß ᾓ σς ﬃ⁵å ç ⅰ"]).astype(np.str_)
-    exp_swapped = xr.DataArray(["soME WoRD ǆ SS ᾛ σς FFI⁵å ç ⅰ"]).astype(np.str_)
-    exp_titled = xr.DataArray(["Some Word ǅ Ss ᾛ Σς Ffi⁵Å Ç Ⅰ"]).astype(np.str_)
-    exp_uppered = xr.DataArray(["SOME WORD Ǆ SS ἫΙ ΣΣ FFI⁵Å Ç Ⅰ"]).astype(np.str_)
-    exp_casefolded = xr.DataArray(["some word ǆ ss ἣι σσ ffi⁵å ç ⅰ"]).astype(np.str_)
+    exp_capitalized = xr.DataArray(["Some word ǆ ß ᾓ σς ﬃ⁵å ç ⅰ"]).astype(np.unicode_)
+    exp_lowered = xr.DataArray(["some word ǆ ß ᾓ σς ﬃ⁵å ç ⅰ"]).astype(np.unicode_)
+    exp_swapped = xr.DataArray(["soME WoRD ǆ SS ᾛ σς FFI⁵å ç ⅰ"]).astype(np.unicode_)
+    exp_titled = xr.DataArray(["Some Word ǅ Ss ᾛ Σς Ffi⁵Å Ç Ⅰ"]).astype(np.unicode_)
+    exp_uppered = xr.DataArray(["SOME WORD Ǆ SS ἫΙ ΣΣ FFI⁵Å Ç Ⅰ"]).astype(np.unicode_)
+    exp_casefolded = xr.DataArray(["some word ǆ ss ἣι σσ ffi⁵å ç ⅰ"]).astype(
+        np.unicode_
+    )
 
-    exp_norm_nfc = xr.DataArray(["SOme wOrd Ǆ ß ᾛ ΣΣ ﬃ⁵Å Ç Ⅰ"]).astype(np.str_)
-    exp_norm_nfkc = xr.DataArray(["SOme wOrd DŽ ß ᾛ ΣΣ ffi5Å Ç I"]).astype(np.str_)
-    exp_norm_nfd = xr.DataArray(["SOme wOrd Ǆ ß ᾛ ΣΣ ﬃ⁵Å Ç Ⅰ"]).astype(np.str_)
-    exp_norm_nfkd = xr.DataArray(["SOme wOrd DŽ ß ᾛ ΣΣ ffi5Å Ç I"]).astype(np.str_)
+    exp_norm_nfc = xr.DataArray(["SOme wOrd Ǆ ß ᾛ ΣΣ ﬃ⁵Å Ç Ⅰ"]).astype(np.unicode_)
+    exp_norm_nfkc = xr.DataArray(["SOme wOrd DŽ ß ᾛ ΣΣ ffi5Å Ç I"]).astype(np.unicode_)
+    exp_norm_nfd = xr.DataArray(["SOme wOrd Ǆ ß ᾛ ΣΣ ﬃ⁵Å Ç Ⅰ"]).astype(np.unicode_)
+    exp_norm_nfkd = xr.DataArray(["SOme wOrd DŽ ß ᾛ ΣΣ ffi5Å Ç I"]).astype(
+        np.unicode_
+    )
 
     res_capitalized = value.str.capitalize()
     res_casefolded = value.str.casefold()
@@ -401,74 +385,6 @@ def test_replace(dtype) -> None:
     expected = xr.DataArray(
         ["A", "B", "C", "XX-XX ba", "XX-XX ca", "", "XX-XX BA", "XX-XX ", "XX-XX t"]
     ).astype(dtype)
-    assert result.dtype == expected.dtype
-    assert_equal(result, expected)
-
-
-def test_replace_n_zero(dtype) -> None:
-    # ``n=0`` means "make no replacements", for regex and literal patterns alike
-    values = xr.DataArray(["fooBAD__barBAD"], dims=["x"]).astype(dtype)
-
-    result = values.str.replace("BAD[_]*", "", n=0)
-    assert result.dtype == values.dtype
-    assert_equal(result, values)
-
-    result = values.str.replace("BAD", "", n=0, regex=False)
-    assert result.dtype == values.dtype
-    assert_equal(result, values)
-
-    # ``n`` is broadcast, so a single zero must not spill over to its neighbours
-    n = xr.DataArray([0, 1, -1], dims=["y"])
-    result = values.str.replace("BAD[_]*", "", n=n)
-    expected = xr.DataArray(
-        [["fooBAD__barBAD", "foobarBAD", "foobar"]], dims=["x", "y"]
-    ).astype(dtype)
-    assert result.dtype == expected.dtype
-    assert_equal(result, expected)
-
-
-def test_replace_literal_case_insensitive(dtype) -> None:
-    values = xr.DataArray(["fooBAD.bad__barbAd"], dims=["x"]).astype(dtype)
-
-    result = values.str.replace("bad", "X", case=False, regex=False)
-    expected = xr.DataArray(["fooX.X__barX"], dims=["x"]).astype(dtype)
-    assert result.dtype == expected.dtype
-    assert_equal(result, expected)
-
-    # the pattern is literal, and the replacement is not a regex template
-    result = values.str.replace("D.B", r"", n=1, case=False, regex=False)
-    expected = xr.DataArray([r"fooBAad__barbAd"], dims=["x"]).astype(dtype)
-    assert result.dtype == expected.dtype
-    assert_equal(result, expected)
-
-    result = values.str.replace("bad", "X", n=2, case=False, regex=False)
-    expected = xr.DataArray(["fooX.X__barbAd"], dims=["x"]).astype(dtype)
-    assert_equal(result, expected)
-
-    result = values.str.replace("bad", "X", n=0, case=False, regex=False)
-    assert_equal(result, values)
-
-
-@pytest.mark.parametrize(
-    "values",
-    [
-        pytest.param(np.array(["Foo", "xYz", "fOO.oo"], dtype=object), id="object"),
-        pytest.param(
-            np.array(["Foo", "xYz", "fOO.oo"], dtype=np.dtypes.StringDType()),
-            id="StringDType",
-        ),
-    ],
-)
-def test_case_insensitive_literal_non_unicode_dtype(values) -> None:
-    da = xr.DataArray(values, dims=["x"])
-
-    result = da.str.contains("o.", case=False, regex=False)
-    assert_equal(result, xr.DataArray([False, False, True], dims=["x"]))
-
-    result = da.str.replace("o", "_", case=False, regex=False)
-    expected = xr.DataArray(
-        np.array(["F__", "xYz", "f__.__"], dtype=values.dtype), dims=["x"]
-    )
     assert result.dtype == expected.dtype
     assert_equal(result, expected)
 
@@ -571,17 +487,17 @@ def test_replace_compiled_regex(dtype) -> None:
     pat3 = re.compile(dtype("BAD[_]*"))
 
     with pytest.raises(
-        ValueError, match=r"Flags cannot be set when pat is a compiled regex."
+        ValueError, match="Flags cannot be set when pat is a compiled regex."
     ):
         result = values.str.replace(pat3, "", flags=re.IGNORECASE)
 
     with pytest.raises(
-        ValueError, match=r"Case cannot be set when pat is a compiled regex."
+        ValueError, match="Case cannot be set when pat is a compiled regex."
     ):
         result = values.str.replace(pat3, "", case=False)
 
     with pytest.raises(
-        ValueError, match=r"Case cannot be set when pat is a compiled regex."
+        ValueError, match="Case cannot be set when pat is a compiled regex."
     ):
         result = values.str.replace(pat3, "", case=True)
 
@@ -644,22 +560,22 @@ def test_extract_extractall_findall_empty_raises(dtype) -> None:
 
     value = xr.DataArray([["a"]], dims=["X", "Y"]).astype(dtype)
 
-    with pytest.raises(ValueError, match=r"No capture groups found in pattern."):
+    with pytest.raises(ValueError, match="No capture groups found in pattern."):
         value.str.extract(pat=pat_str, dim="ZZ")
 
-    with pytest.raises(ValueError, match=r"No capture groups found in pattern."):
+    with pytest.raises(ValueError, match="No capture groups found in pattern."):
         value.str.extract(pat=pat_re, dim="ZZ")
 
-    with pytest.raises(ValueError, match=r"No capture groups found in pattern."):
+    with pytest.raises(ValueError, match="No capture groups found in pattern."):
         value.str.extractall(pat=pat_str, group_dim="XX", match_dim="YY")
 
-    with pytest.raises(ValueError, match=r"No capture groups found in pattern."):
+    with pytest.raises(ValueError, match="No capture groups found in pattern."):
         value.str.extractall(pat=pat_re, group_dim="XX", match_dim="YY")
 
-    with pytest.raises(ValueError, match=r"No capture groups found in pattern."):
+    with pytest.raises(ValueError, match="No capture groups found in pattern."):
         value.str.findall(pat=pat_str)
 
-    with pytest.raises(ValueError, match=r"No capture groups found in pattern."):
+    with pytest.raises(ValueError, match="No capture groups found in pattern."):
         value.str.findall(pat=pat_re)
 
 
@@ -671,13 +587,13 @@ def test_extract_multi_None_raises(dtype) -> None:
 
     with pytest.raises(
         ValueError,
-        match=r"Dimension must be specified if more than one capture group is given.",
+        match="Dimension must be specified if more than one capture group is given.",
     ):
         value.str.extract(pat=pat_str, dim=None)
 
     with pytest.raises(
         ValueError,
-        match=r"Dimension must be specified if more than one capture group is given.",
+        match="Dimension must be specified if more than one capture group is given.",
     ):
         value.str.extract(pat=pat_re, dim=None)
 
@@ -689,32 +605,32 @@ def test_extract_extractall_findall_case_re_raises(dtype) -> None:
     value = xr.DataArray([["a"]], dims=["X", "Y"]).astype(dtype)
 
     with pytest.raises(
-        ValueError, match=r"Case cannot be set when pat is a compiled regex."
+        ValueError, match="Case cannot be set when pat is a compiled regex."
     ):
         value.str.extract(pat=pat_re, case=True, dim="ZZ")
 
     with pytest.raises(
-        ValueError, match=r"Case cannot be set when pat is a compiled regex."
+        ValueError, match="Case cannot be set when pat is a compiled regex."
     ):
         value.str.extract(pat=pat_re, case=False, dim="ZZ")
 
     with pytest.raises(
-        ValueError, match=r"Case cannot be set when pat is a compiled regex."
+        ValueError, match="Case cannot be set when pat is a compiled regex."
     ):
         value.str.extractall(pat=pat_re, case=True, group_dim="XX", match_dim="YY")
 
     with pytest.raises(
-        ValueError, match=r"Case cannot be set when pat is a compiled regex."
+        ValueError, match="Case cannot be set when pat is a compiled regex."
     ):
         value.str.extractall(pat=pat_re, case=False, group_dim="XX", match_dim="YY")
 
     with pytest.raises(
-        ValueError, match=r"Case cannot be set when pat is a compiled regex."
+        ValueError, match="Case cannot be set when pat is a compiled regex."
     ):
         value.str.findall(pat=pat_re, case=True)
 
     with pytest.raises(
-        ValueError, match=r"Case cannot be set when pat is a compiled regex."
+        ValueError, match="Case cannot be set when pat is a compiled regex."
     ):
         value.str.findall(pat=pat_re, case=False)
 
@@ -725,39 +641,39 @@ def test_extract_extractall_name_collision_raises(dtype) -> None:
 
     value = xr.DataArray([["a"]], dims=["X", "Y"]).astype(dtype)
 
-    with pytest.raises(KeyError, match=r"Dimension 'X' already present in DataArray."):
+    with pytest.raises(KeyError, match="Dimension 'X' already present in DataArray."):
         value.str.extract(pat=pat_str, dim="X")
 
-    with pytest.raises(KeyError, match=r"Dimension 'X' already present in DataArray."):
+    with pytest.raises(KeyError, match="Dimension 'X' already present in DataArray."):
         value.str.extract(pat=pat_re, dim="X")
 
     with pytest.raises(
-        KeyError, match=r"Group dimension 'X' already present in DataArray."
+        KeyError, match="Group dimension 'X' already present in DataArray."
     ):
         value.str.extractall(pat=pat_str, group_dim="X", match_dim="ZZ")
 
     with pytest.raises(
-        KeyError, match=r"Group dimension 'X' already present in DataArray."
+        KeyError, match="Group dimension 'X' already present in DataArray."
     ):
         value.str.extractall(pat=pat_re, group_dim="X", match_dim="YY")
 
     with pytest.raises(
-        KeyError, match=r"Match dimension 'Y' already present in DataArray."
+        KeyError, match="Match dimension 'Y' already present in DataArray."
     ):
         value.str.extractall(pat=pat_str, group_dim="XX", match_dim="Y")
 
     with pytest.raises(
-        KeyError, match=r"Match dimension 'Y' already present in DataArray."
+        KeyError, match="Match dimension 'Y' already present in DataArray."
     ):
         value.str.extractall(pat=pat_re, group_dim="XX", match_dim="Y")
 
     with pytest.raises(
-        KeyError, match=r"Group dimension 'ZZ' is the same as match dimension 'ZZ'."
+        KeyError, match="Group dimension 'ZZ' is the same as match dimension 'ZZ'."
     ):
         value.str.extractall(pat=pat_str, group_dim="ZZ", match_dim="ZZ")
 
     with pytest.raises(
-        KeyError, match=r"Group dimension 'ZZ' is the same as match dimension 'ZZ'."
+        KeyError, match="Group dimension 'ZZ' is the same as match dimension 'ZZ'."
     ):
         value.str.extractall(pat=pat_re, group_dim="ZZ", match_dim="ZZ")
 
@@ -765,7 +681,7 @@ def test_extract_extractall_name_collision_raises(dtype) -> None:
 def test_extract_single_case(dtype) -> None:
     pat_str = r"(\w+)_Xy_\d*"
     pat_re: str | bytes = (
-        pat_str if dtype == np.str_ else bytes(pat_str, encoding="UTF-8")
+        pat_str if dtype == np.unicode_ else bytes(pat_str, encoding="UTF-8")
     )
     pat_compiled = re.compile(pat_re)
 
@@ -813,7 +729,7 @@ def test_extract_single_case(dtype) -> None:
 def test_extract_single_nocase(dtype) -> None:
     pat_str = r"(\w+)?_Xy_\d*"
     pat_re: str | bytes = (
-        pat_str if dtype == np.str_ else bytes(pat_str, encoding="UTF-8")
+        pat_str if dtype == np.unicode_ else bytes(pat_str, encoding="UTF-8")
     )
     pat_compiled = re.compile(pat_re, flags=re.IGNORECASE)
 
@@ -852,33 +768,10 @@ def test_extract_single_nocase(dtype) -> None:
     assert_equal(res_re_dim, targ_dim)
 
 
-@pytest.mark.parametrize("string_dtype", ["T", "U", "S"])
-@pytest.mark.parametrize("compiled", [False, True])
-def test_extract_multi_string_dtypes(string_dtype, compiled) -> None:
-    value = xr.DataArray(
-        np.array(["!", "alpha_1234", "beta"], dtype=string_dtype), dims="X"
-    )
-    pattern_str = r"([a-z]+)(?:_(\d+))?"
-    pattern = (
-        re.compile(pattern_str.encode() if string_dtype == "S" else pattern_str)
-        if compiled
-        else pattern_str
-    )
-    expected = xr.DataArray(
-        np.array([["", ""], ["alpha", "1234"], ["beta", ""]], dtype=string_dtype),
-        dims=["X", "group"],
-    )
-
-    result = value.str.extract(pattern, dim="group")
-
-    assert result.dtype == expected.dtype
-    assert_equal(result, expected)
-
-
 def test_extract_multi_case(dtype) -> None:
     pat_str = r"(\w+)_Xy_(\d*)"
     pat_re: str | bytes = (
-        pat_str if dtype == np.str_ else bytes(pat_str, encoding="UTF-8")
+        pat_str if dtype == np.unicode_ else bytes(pat_str, encoding="UTF-8")
     )
     pat_compiled = re.compile(pat_re)
 
@@ -918,7 +811,7 @@ def test_extract_multi_case(dtype) -> None:
 def test_extract_multi_nocase(dtype) -> None:
     pat_str = r"(\w+)_Xy_(\d*)"
     pat_re: str | bytes = (
-        pat_str if dtype == np.str_ else bytes(pat_str, encoding="UTF-8")
+        pat_str if dtype == np.unicode_ else bytes(pat_str, encoding="UTF-8")
     )
     pat_compiled = re.compile(pat_re, flags=re.IGNORECASE)
 
@@ -984,7 +877,7 @@ def test_extract_broadcast(dtype) -> None:
 def test_extractall_single_single_case(dtype) -> None:
     pat_str = r"(\w+)_Xy_\d*"
     pat_re: str | bytes = (
-        pat_str if dtype == np.str_ else bytes(pat_str, encoding="UTF-8")
+        pat_str if dtype == np.unicode_ else bytes(pat_str, encoding="UTF-8")
     )
     pat_compiled = re.compile(pat_re)
 
@@ -1016,9 +909,9 @@ def test_extractall_single_single_case(dtype) -> None:
 def test_extractall_single_single_nocase(dtype) -> None:
     pat_str = r"(\w+)_Xy_\d*"
     pat_re: str | bytes = (
-        pat_str if dtype == np.str_ else bytes(pat_str, encoding="UTF-8")
+        pat_str if dtype == np.unicode_ else bytes(pat_str, encoding="UTF-8")
     )
-    pat_compiled = re.compile(pat_re, flags=re.IGNORECASE)
+    pat_compiled = re.compile(pat_re, flags=re.I)
 
     value = xr.DataArray(
         [["a_Xy_0", "ab_xY_10", "abc_Xy_01"], ["abcd_Xy_", "", "abcdef_Xy_101"]],
@@ -1045,7 +938,7 @@ def test_extractall_single_single_nocase(dtype) -> None:
 def test_extractall_single_multi_case(dtype) -> None:
     pat_str = r"(\w+)_Xy_\d*"
     pat_re: str | bytes = (
-        pat_str if dtype == np.str_ else bytes(pat_str, encoding="UTF-8")
+        pat_str if dtype == np.unicode_ else bytes(pat_str, encoding="UTF-8")
     )
     pat_compiled = re.compile(pat_re)
 
@@ -1091,9 +984,9 @@ def test_extractall_single_multi_case(dtype) -> None:
 def test_extractall_single_multi_nocase(dtype) -> None:
     pat_str = r"(\w+)_Xy_\d*"
     pat_re: str | bytes = (
-        pat_str if dtype == np.str_ else bytes(pat_str, encoding="UTF-8")
+        pat_str if dtype == np.unicode_ else bytes(pat_str, encoding="UTF-8")
     )
-    pat_compiled = re.compile(pat_re, flags=re.IGNORECASE)
+    pat_compiled = re.compile(pat_re, flags=re.I)
 
     value = xr.DataArray(
         [
@@ -1138,7 +1031,7 @@ def test_extractall_single_multi_nocase(dtype) -> None:
 def test_extractall_multi_single_case(dtype) -> None:
     pat_str = r"(\w+)_Xy_(\d*)"
     pat_re: str | bytes = (
-        pat_str if dtype == np.str_ else bytes(pat_str, encoding="UTF-8")
+        pat_str if dtype == np.unicode_ else bytes(pat_str, encoding="UTF-8")
     )
     pat_compiled = re.compile(pat_re)
 
@@ -1173,9 +1066,9 @@ def test_extractall_multi_single_case(dtype) -> None:
 def test_extractall_multi_single_nocase(dtype) -> None:
     pat_str = r"(\w+)_Xy_(\d*)"
     pat_re: str | bytes = (
-        pat_str if dtype == np.str_ else bytes(pat_str, encoding="UTF-8")
+        pat_str if dtype == np.unicode_ else bytes(pat_str, encoding="UTF-8")
     )
-    pat_compiled = re.compile(pat_re, flags=re.IGNORECASE)
+    pat_compiled = re.compile(pat_re, flags=re.I)
 
     value = xr.DataArray(
         [["a_Xy_0", "ab_xY_10", "abc_Xy_01"], ["abcd_Xy_", "", "abcdef_Xy_101"]],
@@ -1205,7 +1098,7 @@ def test_extractall_multi_single_nocase(dtype) -> None:
 def test_extractall_multi_multi_case(dtype) -> None:
     pat_str = r"(\w+)_Xy_(\d*)"
     pat_re: str | bytes = (
-        pat_str if dtype == np.str_ else bytes(pat_str, encoding="UTF-8")
+        pat_str if dtype == np.unicode_ else bytes(pat_str, encoding="UTF-8")
     )
     pat_compiled = re.compile(pat_re)
 
@@ -1255,9 +1148,9 @@ def test_extractall_multi_multi_case(dtype) -> None:
 def test_extractall_multi_multi_nocase(dtype) -> None:
     pat_str = r"(\w+)_Xy_(\d*)"
     pat_re: str | bytes = (
-        pat_str if dtype == np.str_ else bytes(pat_str, encoding="UTF-8")
+        pat_str if dtype == np.unicode_ else bytes(pat_str, encoding="UTF-8")
     )
-    pat_compiled = re.compile(pat_re, flags=re.IGNORECASE)
+    pat_compiled = re.compile(pat_re, flags=re.I)
 
     value = xr.DataArray(
         [
@@ -1357,7 +1250,7 @@ def test_findall_single_single_case(dtype) -> None:
 
 def test_findall_single_single_nocase(dtype) -> None:
     pat_str = r"(\w+)_Xy_\d*"
-    pat_re = re.compile(dtype(pat_str), flags=re.IGNORECASE)
+    pat_re = re.compile(dtype(pat_str), flags=re.I)
 
     value = xr.DataArray(
         [["a_Xy_0", "ab_xY_10", "abc_Xy_01"], ["abcd_Xy_", "", "abcdef_Xy_101"]],
@@ -1425,7 +1318,7 @@ def test_findall_single_multi_case(dtype) -> None:
 
 def test_findall_single_multi_nocase(dtype) -> None:
     pat_str = r"(\w+)_Xy_\d*"
-    pat_re = re.compile(dtype(pat_str), flags=re.IGNORECASE)
+    pat_re = re.compile(dtype(pat_str), flags=re.I)
 
     value = xr.DataArray(
         [
@@ -1499,7 +1392,7 @@ def test_findall_multi_single_case(dtype) -> None:
 
 def test_findall_multi_single_nocase(dtype) -> None:
     pat_str = r"(\w+)_Xy_(\d*)"
-    pat_re = re.compile(dtype(pat_str), flags=re.IGNORECASE)
+    pat_re = re.compile(dtype(pat_str), flags=re.I)
 
     value = xr.DataArray(
         [["a_Xy_0", "ab_xY_10", "abc_Xy_01"], ["abcd_Xy_", "", "abcdef_Xy_101"]],
@@ -1575,7 +1468,7 @@ def test_findall_multi_multi_case(dtype) -> None:
 
 def test_findall_multi_multi_nocase(dtype) -> None:
     pat_str = r"(\w+)_Xy_(\d*)"
-    pat_re = re.compile(dtype(pat_str), flags=re.IGNORECASE)
+    pat_re = re.compile(dtype(pat_str), flags=re.I)
 
     value = xr.DataArray(
         [
@@ -2059,7 +1952,8 @@ def test_index(dtype) -> None:
     assert_equal(result_0, expected)
     assert_equal(result_1, expected)
 
-    with pytest.raises(ValueError, match="substring not found"):
+    matchtype = "subsection" if dtype == np.bytes_ else "substring"
+    with pytest.raises(ValueError, match=f"{matchtype} not found"):
         s.str.index("DE")
 
 
@@ -2267,21 +2161,6 @@ def test_zfill_broadcast(dtype) -> None:
     expected = xr.DataArray(["0001", "00022", "aaa", "333", "00045678"]).astype(dtype)
     assert result.dtype == expected.dtype
     assert_equal(result, expected)
-
-
-def test_zfill_sign(dtype) -> None:
-    # like str.zfill, the zeros go after a leading sign
-    values = xr.DataArray(["-12", "+7", "-", "5-"]).astype(dtype)
-    expected = xr.DataArray(["-012", "+007", "-000", "005-"]).astype(dtype)
-
-    result = values.str.zfill(4)
-    assert result.dtype == expected.dtype
-    assert_equal(result, expected)
-
-    # object arrays use the elementwise path
-    result = values.astype(np.object_).str.zfill(4)
-    assert result.dtype == np.object_
-    assert_equal(result, expected.astype(np.object_))
 
 
 def test_slice(dtype) -> None:
@@ -3541,12 +3420,12 @@ def test_cat_multi() -> None:
 
     values_4 = ""
 
-    values_5 = np.array("", dtype=np.str_)
+    values_5 = np.array("", dtype=np.unicode_)
 
     sep = xr.DataArray(
         [" ", ", "],
         dims=["ZZ"],
-    ).astype(np.str_)
+    ).astype(np.unicode_)
 
     expected = xr.DataArray(
         [
@@ -3562,7 +3441,7 @@ def test_cat_multi() -> None:
             ],
         ],
         dims=["X", "Y", "ZZ"],
-    ).astype(np.str_)
+    ).astype(np.unicode_)
 
     res = values_1.str.cat(values_2, values_3, values_4, values_5, sep=sep)
 
@@ -3652,7 +3531,7 @@ def test_join_2d(dtype) -> None:
     assert_identical(res_space_y, targ_space_y)
 
     with pytest.raises(
-        ValueError, match=r"Dimension must be specified for multidimensional arrays."
+        ValueError, match="Dimension must be specified for multidimensional arrays."
     ):
         values.str.join()
 
@@ -3683,7 +3562,7 @@ def test_format_scalar() -> None:
     values = xr.DataArray(
         ["{}.{Y}.{ZZ}", "{},{},{X},{X}", "{X}-{Y}-{ZZ}"],
         dims=["X"],
-    ).astype(np.str_)
+    ).astype(np.unicode_)
 
     pos0 = 1
     pos1 = 1.2
@@ -3696,7 +3575,7 @@ def test_format_scalar() -> None:
     expected = xr.DataArray(
         ["1.X.None", "1,1.2,'test','test'", "'test'-X-None"],
         dims=["X"],
-    ).astype(np.str_)
+    ).astype(np.unicode_)
 
     res = values.str.format(pos0, pos1, pos2, X=X, Y=Y, ZZ=ZZ, W=W)
 
@@ -3708,7 +3587,7 @@ def test_format_broadcast() -> None:
     values = xr.DataArray(
         ["{}.{Y}.{ZZ}", "{},{},{X},{X}", "{X}-{Y}-{ZZ}"],
         dims=["X"],
-    ).astype(np.str_)
+    ).astype(np.unicode_)
 
     pos0 = 1
     pos1 = 1.2
@@ -3730,7 +3609,7 @@ def test_format_broadcast() -> None:
             ["'test'-X-None", "'test'-X-None"],
         ],
         dims=["X", "YY"],
-    ).astype(np.str_)
+    ).astype(np.unicode_)
 
     res = values.str.format(pos0, pos1, pos2, X=X, Y=Y, ZZ=ZZ, W=W)
 
@@ -3742,7 +3621,7 @@ def test_mod_scalar() -> None:
     values = xr.DataArray(
         ["%s.%s.%s", "%s,%s,%s", "%s-%s-%s"],
         dims=["X"],
-    ).astype(np.str_)
+    ).astype(np.unicode_)
 
     pos0 = 1
     pos1 = 1.2
@@ -3751,7 +3630,7 @@ def test_mod_scalar() -> None:
     expected = xr.DataArray(
         ["1.1.2.2.3", "1,1.2,2.3", "1-1.2-2.3"],
         dims=["X"],
-    ).astype(np.str_)
+    ).astype(np.unicode_)
 
     res = values.str % (pos0, pos1, pos2)
 
@@ -3763,7 +3642,7 @@ def test_mod_dict() -> None:
     values = xr.DataArray(
         ["%(a)s.%(a)s.%(b)s", "%(b)s,%(c)s,%(b)s", "%(c)s-%(b)s-%(a)s"],
         dims=["X"],
-    ).astype(np.str_)
+    ).astype(np.unicode_)
 
     a = 1
     b = 1.2
@@ -3772,7 +3651,7 @@ def test_mod_dict() -> None:
     expected = xr.DataArray(
         ["1.1.1.2", "1.2,2.3,1.2", "2.3-1.2-1"],
         dims=["X"],
-    ).astype(np.str_)
+    ).astype(np.unicode_)
 
     res = values.str % {"a": a, "b": b, "c": c}
 
@@ -3784,7 +3663,7 @@ def test_mod_broadcast_single() -> None:
     values = xr.DataArray(
         ["%s_1", "%s_2", "%s_3"],
         dims=["X"],
-    ).astype(np.str_)
+    ).astype(np.unicode_)
 
     pos = xr.DataArray(
         ["2.3", "3.44444"],
@@ -3794,7 +3673,7 @@ def test_mod_broadcast_single() -> None:
     expected = xr.DataArray(
         [["2.3_1", "3.44444_1"], ["2.3_2", "3.44444_2"], ["2.3_3", "3.44444_3"]],
         dims=["X", "YY"],
-    ).astype(np.str_)
+    ).astype(np.unicode_)
 
     res = values.str % pos
 
@@ -3806,7 +3685,7 @@ def test_mod_broadcast_multi() -> None:
     values = xr.DataArray(
         ["%s.%s.%s", "%s,%s,%s", "%s-%s-%s"],
         dims=["X"],
-    ).astype(np.str_)
+    ).astype(np.unicode_)
 
     pos0 = 1
     pos1 = 1.2
@@ -3823,47 +3702,9 @@ def test_mod_broadcast_multi() -> None:
             ["1-1.2-2.3", "1-1.2-3.44444"],
         ],
         dims=["X", "YY"],
-    ).astype(np.str_)
+    ).astype(np.unicode_)
 
     res = values.str % (pos0, pos1, pos2)
 
     assert res.dtype == expected.dtype
     assert_equal(res, expected)
-
-
-@pytest.mark.parametrize(
-    "method, kwargs",
-    [
-        ("center", {"width": 7}),
-        ("ljust", {"width": 6, "fillchar": "."}),
-        ("rjust", {"width": 6}),
-        ("zfill", {"width": 5}),
-        ("pad", {"width": 6, "side": "both", "fillchar": "*"}),
-        ("split", {"dim": "s", "sep": "-"}),
-        ("rsplit", {"dim": "s", "sep": "-", "maxsplit": 1}),
-        ("partition", {"dim": "s", "sep": "-"}),
-        ("rpartition", {"dim": "s", "sep": "-"}),
-    ],
-)
-def test_object_dtype(method: str, kwargs: dict) -> None:
-    # object arrays of str (e.g. from pandas or netCDF variable-length strings)
-    # give the same result as fixed-width str arrays
-    values = ["a-b c", "xy z", "", "ÄÖ-ü-"]
-    obj = xr.DataArray(np.array(values, dtype=np.object_), dims="X")
-    fixed = xr.DataArray(np.array(values, dtype=np.str_), dims="X")
-
-    result = getattr(obj.str, method)(**kwargs)
-    expected = getattr(fixed.str, method)(**kwargs)
-
-    assert result.dtype == np.object_
-    assert_equal(result, expected.astype(np.object_))
-
-
-def test_format_object_dtype() -> None:
-    values = xr.DataArray(np.array(["{}-{}", "{}!"], dtype=np.object_), dims="X")
-    expected = xr.DataArray(np.array(["a-b", "a!"], dtype=np.object_), dims="X")
-
-    result = values.str.format("a", "b")
-
-    assert result.dtype == np.object_
-    assert_equal(result, expected)

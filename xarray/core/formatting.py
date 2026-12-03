@@ -1,49 +1,31 @@
-"""String formatting routines for __repr__."""
-
+"""String formatting routines for __repr__.
+"""
 from __future__ import annotations
 
 import contextlib
 import functools
 import math
-from collections import ChainMap, defaultdict
-from collections.abc import Collection, Hashable, Mapping, Sequence
+from collections import defaultdict
 from datetime import datetime, timedelta
 from itertools import chain, zip_longest
 from reprlib import recursive_repr
-from textwrap import indent
-from typing import TYPE_CHECKING, Any
+from typing import Collection, Hashable
 
 import numpy as np
 import pandas as pd
 from pandas.errors import OutOfBoundsDatetime
 
-from xarray.core.datatree_render import RenderDataTree
-from xarray.core.duck_array_ops import array_all, array_any, array_equiv, astype, ravel
-from xarray.core.extension_array import PandasExtensionArray
-from xarray.core.indexing import (
-    BasicIndexer,
-    ExplicitlyIndexed,
-    MemoryCachedArray,
-)
-from xarray.core.options import OPTIONS, _get_boolean_with_default
-from xarray.core.treenode import group_subtrees
-from xarray.core.utils import is_duck_array
-from xarray.namedarray.pycompat import array_type, to_duck_array
-
-if TYPE_CHECKING:
-    from xarray.core.coordinates import AbstractCoordinates
-    from xarray.core.datatree import DataTree
-    from xarray.core.variable import Variable
-
-UNITS = ("B", "kB", "MB", "GB", "TB", "PB", "EB", "ZB", "YB")
+from .duck_array_ops import array_equiv
+from .indexing import MemoryCachedArray
+from .options import OPTIONS, _get_boolean_with_default
+from .pycompat import array_type
+from .utils import is_duck_array
 
 
 def pretty_print(x, numchars: int):
-    """Format `str(x)` so that it is numchars long.
-
-    Given an object `x`, call `str(x)` and format the returned string so that it
-    is numchars long, padding with trailing spaces or truncating with ellipses as
-    necessary.
+    """Given an object `x`, call `str(x)` and format the returned string so
+    that it is numchars long, padding with trailing spaces or truncating with
+    ellipses as necessary
     """
     s = maybe_truncate(x, numchars)
     return s + " " * max(numchars - len(s), 0)
@@ -77,13 +59,11 @@ def _get_indexer_at_least_n_items(shape, n_desired, from_end):
 
 
 def first_n_items(array, n_desired):
-    """Return the first n_desired items of an array."""
+    """Returns the first n_desired items of an array"""
     # Unfortunately, we can't just do array.flat[:n_desired] here because it
     # might not be a numpy.ndarray. Moreover, access to elements of the array
     # could be very expensive (e.g. if it's only available over DAP), so go out
     # of our way to get them in a single call to __getitem__ using only slices.
-    from xarray.core.variable import Variable
-
     if n_desired < 1:
         raise ValueError("must request at least one item")
 
@@ -93,49 +73,33 @@ def first_n_items(array, n_desired):
 
     if n_desired < array.size:
         indexer = _get_indexer_at_least_n_items(array.shape, n_desired, from_end=False)
-        if isinstance(array, ExplicitlyIndexed):
-            indexer = BasicIndexer(indexer)
         array = array[indexer]
-
-    # We pass variable objects in to handle indexing
-    # with indexer above. It would not work with our
-    # lazy indexing classes at the moment, so we cannot
-    # pass Variable._data
-    if isinstance(array, Variable):
-        array = array._data
-    return ravel(to_duck_array(array))[:n_desired]
+    return np.asarray(array).flat[:n_desired]
 
 
 def last_n_items(array, n_desired):
-    """Return the last n_desired items of an array."""
+    """Returns the last n_desired items of an array"""
     # Unfortunately, we can't just do array.flat[-n_desired:] here because it
     # might not be a numpy.ndarray. Moreover, access to elements of the array
     # could be very expensive (e.g. if it's only available over DAP), so go out
     # of our way to get them in a single call to __getitem__ using only slices.
-    from xarray.core.variable import Variable
-
     if (n_desired == 0) or (array.size == 0):
         return []
 
     if n_desired < array.size:
         indexer = _get_indexer_at_least_n_items(array.shape, n_desired, from_end=True)
-        if isinstance(array, ExplicitlyIndexed):
-            indexer = BasicIndexer(indexer)
         array = array[indexer]
-
-    # We pass variable objects in to handle indexing
-    # with indexer above. It would not work with our
-    # lazy indexing classes at the moment, so we cannot
-    # pass Variable._data
-    if isinstance(array, Variable):
-        array = array._data
-    return ravel(to_duck_array(array))[-n_desired:]
+    return np.asarray(array).flat[-n_desired:]
 
 
 def last_item(array):
-    """Return the last item of an array."""
+    """Returns the last item of an array in a list or an empty list."""
+    if array.size == 0:
+        # work around for https://github.com/numpy/numpy/issues/5195
+        return []
+
     indexer = (slice(-1, None),) * array.ndim
-    return ravel(to_duck_array(array[indexer]))
+    return np.ravel(np.asarray(array[indexer])).tolist()
 
 
 def calc_max_rows_first(max_rows: int) -> int:
@@ -149,10 +113,10 @@ def calc_max_rows_last(max_rows: int) -> int:
 
 
 def format_timestamp(t):
-    """Cast given object to a Timestamp and return a nicely formatted string."""
+    """Cast given object to a Timestamp and return a nicely formatted string"""
+    # Timestamp is only valid for 1678 to 2262
     try:
-        timestamp = pd.Timestamp(t)
-        datetime_str = timestamp.isoformat(sep=" ")
+        datetime_str = str(pd.Timestamp(t))
     except OutOfBoundsDatetime:
         datetime_str = str(t)
 
@@ -169,7 +133,7 @@ def format_timestamp(t):
 
 
 def format_timedelta(t, timedelta_format=None):
-    """Cast given object to a Timestamp and return a nicely formatted string."""
+    """Cast given object to a Timestamp and return a nicely formatted string"""
     timedelta_str = str(pd.Timedelta(t))
     try:
         days_str, time_str = timedelta_str.split(" days ")
@@ -186,40 +150,31 @@ def format_timedelta(t, timedelta_format=None):
 
 
 def format_item(x, timedelta_format=None, quote_strings=True):
-    """Return a succinct summary of an object as a string."""
-    if isinstance(x, PandasExtensionArray):
-        # We want to bypass PandasExtensionArray's repr here
-        # because its __repr__ is PandasExtensionArray(array=[...])
-        # and this function is only for single elements.
-        return str(x.array[0])
-    if isinstance(x, np.datetime64 | datetime):
+    """Returns a succinct summary of an object as a string"""
+    if isinstance(x, (np.datetime64, datetime)):
         return format_timestamp(x)
-    if isinstance(x, np.timedelta64 | timedelta):
+    if isinstance(x, (np.timedelta64, timedelta)):
         return format_timedelta(x, timedelta_format=timedelta_format)
-    elif isinstance(x, str | bytes):
-        if hasattr(x, "dtype"):
-            x = x.item()
+    elif isinstance(x, (str, bytes)):
         return repr(x) if quote_strings else x
-    elif hasattr(x, "dtype") and np.issubdtype(x.dtype, np.floating) and x.shape == ():
+    elif hasattr(x, "dtype") and np.issubdtype(x.dtype, np.floating):
         return f"{x.item():.4}"
     else:
         return str(x)
 
 
 def format_items(x):
-    """Return succinct summaries of all items in a sequence as strings."""
-    x = to_duck_array(x)
+    """Returns a succinct summaries of all items in a sequence as strings"""
+    x = np.asarray(x)
     timedelta_format = "datetime"
-    if not isinstance(x, PandasExtensionArray) and np.issubdtype(
-        x.dtype, np.timedelta64
-    ):
-        x = astype(x, dtype="timedelta64[ns]")
+    if np.issubdtype(x.dtype, np.timedelta64):
+        x = np.asarray(x, dtype="timedelta64[ns]")
         day_part = x[~pd.isnull(x)].astype("timedelta64[D]").astype("timedelta64[ns]")
         time_needed = x[~pd.isnull(x)] != day_part
         day_needed = day_part != np.timedelta64(0, "ns")
-        if array_all(np.logical_not(day_needed)):
+        if np.logical_not(day_needed).all():
             timedelta_format = "time"
-        elif array_all(np.logical_not(time_needed)):
+        elif np.logical_not(time_needed).all():
             timedelta_format = "date"
 
     formatted = [format_item(xi, timedelta_format) for xi in x]
@@ -227,10 +182,8 @@ def format_items(x):
 
 
 def format_array_flat(array, max_width: int):
-    """Return a formatted string of the flattened array, fitting within max_width.
-
-    The string contains as many items of the flattened version of the array as
-    will fit within max_width characters.
+    """Return a formatted string for as many items in the flattened version of
+    array that will fit within max_width characters.
     """
     # every item will take up at least two characters, but we always want to
     # print at least first and last items
@@ -247,7 +200,7 @@ def format_array_flat(array, max_width: int):
 
     cum_len = np.cumsum([len(s) + 1 for s in relevant_items]) - 1
     if (array.size > 2) and (
-        (max_possibly_relevant < array.size) or array_any(cum_len > max_width)
+        (max_possibly_relevant < array.size) or (cum_len > max_width).any()
     ):
         padding = " ... "
         max_len = max(int(np.argmax(cum_len + len(padding) - 1 > max_width)), 2)
@@ -285,10 +238,9 @@ _KNOWN_TYPE_REPRS = {
 
 
 def inline_dask_repr(array):
-    """Return a repr similar to dask.array.DataArray.__repr__.
-
-    Unlike the dask repr, it omits redundant information that's already printed
-    by the repr function of the xarray wrapper.
+    """Similar to dask.array.DataArray.__repr__, but without
+    redundant information that's already printed by the repr
+    function of the xarray wrapper.
     """
     assert isinstance(array, array_type("dask")), array
 
@@ -309,14 +261,16 @@ def inline_sparse_repr(array):
     """Similar to sparse.COO.__repr__, but without the redundant shape/dtype."""
     sparse_array_type = array_type("sparse")
     assert isinstance(array, sparse_array_type), array
-    return f"<{type(array).__name__}: nnz={array.nnz:d}, fill_value={array.fill_value}>"
+    return "<{}: nnz={:d}, fill_value={!s}>".format(
+        type(array).__name__, array.nnz, array.fill_value
+    )
 
 
 def inline_variable_array_repr(var, max_width):
     """Build a one-line summary of a variable's data."""
     if hasattr(var._data, "_repr_inline_"):
         return var._data._repr_inline_(max_width)
-    if getattr(var, "_in_memory", False):
+    if var._in_memory:
         return format_array_flat(var, max_width)
     dask_array_type = array_type("dask")
     if isinstance(var._data, dask_array_type):
@@ -331,11 +285,7 @@ def inline_variable_array_repr(var, max_width):
 
 
 def summarize_variable(
-    name: Hashable,
-    var: Variable,
-    col_width: int | None = None,
-    max_width: int | None = None,
-    is_index: bool = False,
+    name: Hashable, var, col_width: int, max_width: int = None, is_index: bool = False
 ):
     """Summarize a variable in one line, e.g., for the Dataset.__repr__."""
     variable = getattr(var, "variable", var)
@@ -348,22 +298,18 @@ def summarize_variable(
             max_width = max_width_options
 
     marker = "*" if is_index else " "
-    first_col = f"  {marker} {name} "
-    if col_width is not None:
-        first_col = pretty_print(first_col, col_width)
+    first_col = pretty_print(f"  {marker} {name} ", col_width)
 
     if variable.dims:
-        dims_str = ", ".join(map(str, variable.dims))
-        dims_str = f"({dims_str}) "
+        dims_str = "({}) ".format(", ".join(map(str, variable.dims)))
     else:
         dims_str = ""
-
-    front_str = f"{first_col}{dims_str}{variable.dtype} {render_human_readable_nbytes(variable.nbytes)} "
+    front_str = f"{first_col}{dims_str}{variable.dtype} "
 
     values_width = max_width - len(front_str)
     values_str = inline_variable_array_repr(variable, values_width)
 
-    return f"{front_str}{values_str}"
+    return front_str + values_str
 
 
 def summarize_attr(key, value, col_width=None):
@@ -382,7 +328,7 @@ EMPTY_REPR = "    *empty*"
 
 
 def _calculate_col_width(col_items):
-    max_name_length = max((len(str(s)) for s in col_items), default=0)
+    max_name_length = max(len(str(s)) for s in col_items) if col_items else 0
     col_width = max(max_name_length, 7) + 6
     return col_width
 
@@ -448,43 +394,11 @@ attrs_repr = functools.partial(
 )
 
 
-def _coord_sort_key(coord, dims):
-    """Sort key for coordinate ordering.
-
-        Orders by:
-        1. Primary: index of the matching dimension in dataset dims.
-        2. Secondary: dimension coordinates (name == dim) come before non-dimension coordinates
-
-        This groups non-dimension coordinates right after their associated dimension
-    coordinate.
-    """
-    name, var = coord
-
-    # Dimension coordinates come first within their dim section
-    if name in dims:
-        return (dims.index(name), 0)
-
-    # Non-dimension coordinates come second within their dim section
-    # Check the var.dims list in backwards order to put (x, y) after (x) and (y)
-    for d in var.dims[::-1]:
-        if d in dims:
-            return (dims.index(d), 1)
-
-    # Scalar coords or coords with dims not in dataset dims go at the end
-    return (len(dims), 1)
-
-
-def coords_repr(coords: AbstractCoordinates, col_width=None, max_rows=None):
+def coords_repr(coords, col_width=None, max_rows=None):
     if col_width is None:
         col_width = _calculate_col_width(coords)
-    dims = tuple(coords._data.dims)
-    # sort the variables, not the coordinate DataArrays: constructing all of them
-    # is slow, while only the first and last max_rows are displayed
-    dim_ordered_coords = sorted(
-        coords.variables.items(), key=functools.partial(_coord_sort_key, dims=dims)
-    )
     return _mapping_repr(
-        dict(dim_ordered_coords),
+        coords,
         title="Coordinates",
         summarizer=summarize_variable,
         expand_option_name="display_expand_coords",
@@ -494,22 +408,7 @@ def coords_repr(coords: AbstractCoordinates, col_width=None, max_rows=None):
     )
 
 
-def inherited_coords_repr(node: DataTree, col_width=None, max_rows=None):
-    coords = inherited_vars(node._coord_variables)
-    if col_width is None:
-        col_width = _calculate_col_width(coords)
-    return _mapping_repr(
-        coords,
-        title="Inherited coordinates",
-        summarizer=summarize_variable,
-        expand_option_name="display_expand_coords",
-        col_width=col_width,
-        indexes=node._indexes,
-        max_rows=max_rows,
-    )
-
-
-def inline_index_repr(index: pd.Index, max_width: int) -> str:
+def inline_index_repr(index, max_width=None):
     if hasattr(index, "_repr_inline_"):
         repr_ = index._repr_inline_(max_width=max_width)
     else:
@@ -520,37 +419,19 @@ def inline_index_repr(index: pd.Index, max_width: int) -> str:
     return repr_
 
 
-def summarize_index(
-    names: tuple[Hashable, ...],
-    index,
-    col_width: int,
-    max_width: int | None = None,
-) -> str:
+def summarize_index(name: Hashable, index, col_width: int, max_width: int = None):
     if max_width is None:
         max_width = OPTIONS["display_width"]
 
-    def prefixes(length: int) -> list[str]:
-        if length in (0, 1):
-            return [" "]
+    preformatted = pretty_print(f"    {name} ", col_width)
 
-        return ["┌"] + ["│"] * max(length - 2, 0) + ["└"]
-
-    preformatted = [
-        pretty_print(f"  {prefix} {name}", col_width)
-        for prefix, name in zip(prefixes(len(names)), names, strict=True)
-    ]
-
-    head, *tail = preformatted
-    index_width = max_width - len(head)
+    index_width = max_width - len(preformatted)
     repr_ = inline_index_repr(index, max_width=index_width)
-    return "\n".join([head + repr_] + [line.rstrip() for line in tail])
+    return preformatted + repr_
 
 
-def filter_nondefault_indexes(indexes, filter_indexes: bool):
-    from xarray.core.indexes import PandasIndex, PandasMultiIndex
-
-    if not filter_indexes:
-        return indexes
+def nondefault_indexes(indexes):
+    from .indexes import PandasIndex, PandasMultiIndex
 
     default_indexes = (PandasIndex, PandasMultiIndex)
 
@@ -561,12 +442,10 @@ def filter_nondefault_indexes(indexes, filter_indexes: bool):
     }
 
 
-def indexes_repr(indexes, max_rows: int | None = None, title: str = "Indexes") -> str:
-    col_width = _calculate_col_width(chain.from_iterable(indexes))
-
+def indexes_repr(indexes, col_width=None, max_rows=None):
     return _mapping_repr(
         indexes,
-        title,
+        "Indexes",
         summarize_index,
         "display_expand_indexes",
         col_width=col_width,
@@ -585,7 +464,8 @@ def _element_formatter(
     max_rows: int | None = None,
     delimiter: str = ", ",
 ) -> str:
-    """Format elements for better readability.
+    """
+    Formats elements for better readability.
 
     Once it becomes wider than the display width it will create a newline and
     continue indented to col_width.
@@ -633,10 +513,8 @@ def _element_formatter(
     return "".join(out)
 
 
-def dim_summary_limited(
-    sizes: Mapping[Any, int], col_width: int, max_rows: int | None = None
-) -> str:
-    elements = [f"{k}: {v}" for k, v in sizes.items()]
+def dim_summary_limited(obj, col_width: int, max_rows: int | None = None) -> str:
+    elements = [f"{k}: {v}" for k, v in obj.sizes.items()]
     return _element_formatter(elements, col_width, max_rows)
 
 
@@ -663,10 +541,9 @@ def set_numpy_options(*args, **kwargs):
 
 
 def limit_lines(string: str, *, limit: int):
-    """Limit the number of lines of a string.
-
-    If the string is more lines than the limit, this returns the middle lines
-    replaced by an ellipsis.
+    """
+    If the string is more lines than the limit,
+    this returns the middle lines replaced by an ellipsis
     """
     lines = string.splitlines()
     if len(lines) > limit:
@@ -674,14 +551,8 @@ def limit_lines(string: str, *, limit: int):
     return string
 
 
-def short_array_repr(array):
-    from xarray.core.common import AbstractArray
-
-    if isinstance(array, AbstractArray):
-        array = array.data
-    if isinstance(array, pd.api.extensions.ExtensionArray):
-        return repr(array)
-    array = to_duck_array(array)
+def short_numpy_repr(array):
+    array = np.asarray(array)
 
     # default to lower precision so a full (abbreviated) line can fit on
     # one line with the default display_width
@@ -704,27 +575,20 @@ def short_array_repr(array):
 def short_data_repr(array):
     """Format "data" for DataArray and Variable."""
     internal_data = getattr(array, "variable", array)._data
-
     if isinstance(array, np.ndarray):
-        return short_array_repr(array)
+        return short_numpy_repr(array)
     elif is_duck_array(internal_data):
         return limit_lines(repr(array.data), limit=40)
-    elif getattr(array, "_in_memory", None):
-        return short_array_repr(array)
+    elif array._in_memory:
+        return short_numpy_repr(array)
     else:
         # internal xarray array type
         return f"[{array.size} values with dtype={array.dtype}]"
 
 
-def _get_indexes_dict(indexes):
-    return {
-        tuple(index_vars.keys()): idx for idx, index_vars in indexes.group_by_index()
-    }
-
-
 @recursive_repr("<recursive array>")
 def array_repr(arr):
-    from xarray.core.variable import Variable
+    from .variable import Variable
 
     max_rows = OPTIONS["display_max_rows"]
 
@@ -744,12 +608,12 @@ def array_repr(arr):
         data_repr = inline_variable_array_repr(arr.variable, OPTIONS["display_width"])
 
     start = f"<xarray.{type(arr).__name__} {name_str}"
-    dims = dim_summary_limited(arr.sizes, col_width=len(start) + 1, max_rows=max_rows)
-    nbytes_str = render_human_readable_nbytes(arr.nbytes)
+    dims = dim_summary_limited(arr, col_width=len(start) + 1, max_rows=max_rows)
     summary = [
-        f"{start}({dims})> Size: {nbytes_str}",
+        f"{start}({dims})>",
         data_repr,
     ]
+
     if hasattr(arr, "coords"):
         if arr.coords:
             col_width = _calculate_col_width(arr.coords)
@@ -766,13 +630,15 @@ def array_repr(arr):
         display_default_indexes = _get_boolean_with_default(
             "display_default_indexes", False
         )
-
-        xindexes = filter_nondefault_indexes(
-            _get_indexes_dict(arr.xindexes), not display_default_indexes
-        )
+        if display_default_indexes:
+            xindexes = arr.xindexes
+        else:
+            xindexes = nondefault_indexes(arr.xindexes)
 
         if xindexes:
-            summary.append(indexes_repr(xindexes, max_rows=max_rows))
+            summary.append(
+                indexes_repr(xindexes, col_width=col_width, max_rows=max_rows)
+            )
 
     if arr.attrs:
         summary.append(attrs_repr(arr.attrs, max_rows=max_rows))
@@ -782,16 +648,13 @@ def array_repr(arr):
 
 @recursive_repr("<recursive Dataset>")
 def dataset_repr(ds):
-    nbytes_str = render_human_readable_nbytes(ds.nbytes)
-    summary = [f"<xarray.{type(ds).__name__}> Size: {nbytes_str}"]
+    summary = [f"<xarray.{type(ds).__name__}>"]
 
     col_width = _calculate_col_width(ds.variables)
     max_rows = OPTIONS["display_max_rows"]
 
     dims_start = pretty_print("Dimensions:", col_width)
-    dims_values = dim_summary_limited(
-        ds.sizes, col_width=col_width + 1, max_rows=max_rows
-    )
+    dims_values = dim_summary_limited(ds, col_width=col_width + 1, max_rows=max_rows)
     summary.append(f"{dims_start}({dims_values})")
 
     if ds.coords:
@@ -806,11 +669,12 @@ def dataset_repr(ds):
     display_default_indexes = _get_boolean_with_default(
         "display_default_indexes", False
     )
-    xindexes = filter_nondefault_indexes(
-        _get_indexes_dict(ds.xindexes), not display_default_indexes
-    )
+    if display_default_indexes:
+        xindexes = ds.xindexes
+    else:
+        xindexes = nondefault_indexes(ds.xindexes)
     if xindexes:
-        summary.append(indexes_repr(xindexes, max_rows=max_rows))
+        summary.append(indexes_repr(xindexes, col_width=col_width, max_rows=max_rows))
 
     if ds.attrs:
         summary.append(attrs_repr(ds.attrs, max_rows=max_rows))
@@ -818,39 +682,11 @@ def dataset_repr(ds):
     return "\n".join(summary)
 
 
-def dims_and_coords_repr(ds) -> str:
-    """Partial Dataset repr for use inside DataTree inheritance errors."""
-    summary = []
-
-    col_width = _calculate_col_width(ds.coords)
-    max_rows = OPTIONS["display_max_rows"]
-
-    dims_start = pretty_print("Dimensions:", col_width)
-    dims_values = dim_summary_limited(
-        ds.sizes, col_width=col_width + 1, max_rows=max_rows
-    )
-    summary.append(f"{dims_start}({dims_values})")
-
-    if ds.coords:
-        summary.append(coords_repr(ds.coords, col_width=col_width, max_rows=max_rows))
-
-    unindexed_dims_str = unindexed_dims_repr(ds.dims, ds.coords, max_rows=max_rows)
-    if unindexed_dims_str:
-        summary.append(unindexed_dims_str)
-
-    return "\n".join(summary)
-
-
-def diff_name_summary(a, b) -> str:
-    if a.name != b.name:
-        return f"Differing names:\n    {a.name!r} != {b.name!r}"
-    else:
-        return ""
-
-
-def diff_dim_summary(a, b) -> str:
-    if a.sizes != b.sizes:
-        return f"Differing dimensions:\n    ({dim_summary(a)}) != ({dim_summary(b)})"
+def diff_dim_summary(a, b):
+    if a.dims != b.dims:
+        return "Differing dimensions:\n    ({}) != ({})".format(
+            dim_summary(a), dim_summary(b)
+        )
     else:
         return ""
 
@@ -865,12 +701,6 @@ def _diff_mapping_repr(
     a_indexes=None,
     b_indexes=None,
 ):
-    def compare_attr(a, b):
-        if is_duck_array(a) or is_duck_array(b):
-            return array_equiv(a, b)
-        else:
-            return a == b
-
     def extra_items_repr(extra_keys, mapping, ab_side, kwargs):
         extra_repr = [
             summarizer(k, mapping[k], col_width, **kwargs[k]) for k in extra_keys
@@ -899,15 +729,17 @@ def _diff_mapping_repr(
         try:
             # compare xarray variable
             if not callable(compat):
-                compatible = getattr(a_mapping[k].variable, compat)(
-                    b_mapping[k].variable
-                )
+                compatible = getattr(a_mapping[k], compat)(b_mapping[k])
             else:
-                compatible = compat(a_mapping[k].variable, b_mapping[k].variable)
+                compatible = compat(a_mapping[k], b_mapping[k])
             is_variable = True
         except AttributeError:
             # compare attribute value
-            compatible = compare_attr(a_mapping[k], b_mapping[k])
+            if is_duck_array(a_mapping[k]) or is_duck_array(b_mapping[k]):
+                compatible = array_equiv(a_mapping[k], b_mapping[k])
+            else:
+                compatible = a_mapping[k] == b_mapping[k]
+
             is_variable = False
 
         if not compatible:
@@ -918,47 +750,19 @@ def _diff_mapping_repr(
 
             if compat == "identical" and is_variable:
                 attrs_summary = []
-                a_attrs = a_mapping[k].attrs
-                b_attrs = b_mapping[k].attrs
 
-                attrs_to_print = set(a_attrs) ^ set(b_attrs)
-                attrs_to_print.update(
-                    {
-                        k
-                        for k in set(a_attrs) & set(b_attrs)
-                        if not compare_attr(a_attrs[k], b_attrs[k])
-                    }
-                )
                 for m in (a_mapping, b_mapping):
                     attr_s = "\n".join(
-                        "    " + summarize_attr(ak, av)
-                        for ak, av in m[k].attrs.items()
-                        if ak in attrs_to_print
+                        summarize_attr(ak, av) for ak, av in m[k].attrs.items()
                     )
-                    if attr_s:
-                        attr_s = "    Differing variable attributes:\n" + attr_s
                     attrs_summary.append(attr_s)
 
                 temp = [
-                    f"{var_s}\n{attr_s}" if attr_s else var_s
-                    for var_s, attr_s in zip(temp, attrs_summary, strict=True)
+                    "\n".join([var_s, attr_s]) if attr_s else var_s
+                    for var_s, attr_s in zip(temp, attrs_summary)
                 ]
 
-                # TODO: It should be possible recursively use _diff_mapping_repr
-                #       instead of explicitly handling variable attrs specially.
-                #       That would require some refactoring.
-                # newdiff = _diff_mapping_repr(
-                #     {k: v for k,v in a_attrs.items() if k in attrs_to_print},
-                #     {k: v for k,v in b_attrs.items() if k in attrs_to_print},
-                #     compat=compat,
-                #     summarizer=summarize_attr,
-                #     title="Variable Attributes"
-                # )
-                # temp += [newdiff]
-
-            diff_items += [
-                ab_side + s[1:] for ab_side, s in zip(("L", "R"), temp, strict=True)
-            ]
+            diff_items += [ab_side + s[1:] for ab_side, s in zip(("L", "R"), temp)]
 
     if diff_items:
         summary += [f"Differing {title.lower()}:"] + diff_items
@@ -979,8 +783,8 @@ def diff_coords_repr(a, b, compat, col_width=None):
         "Coordinates",
         summarize_variable,
         col_width=col_width,
-        a_indexes=a.xindexes,
-        b_indexes=b.xindexes,
+        a_indexes=a.indexes,
+        b_indexes=b.indexes,
     )
 
 
@@ -1006,339 +810,56 @@ def _compat_to_str(compat):
         return compat
 
 
-def diff_indexes_repr(a_indexes, b_indexes, col_width: int = 20) -> str:
-    """Generate diff representation for indexes."""
-    a_keys = set(a_indexes.keys())
-    b_keys = set(b_indexes.keys())
-
-    summary = []
-
-    if only_a := a_keys - b_keys:
-        summary.append(f"Indexes only on the left object:  {sorted(only_a)}")
-
-    if only_b := b_keys - a_keys:
-        summary.append(f"Indexes only on the right object: {sorted(only_b)}")
-
-    # Check for indexes on the same coordinates but with different types or values
-    common_keys = a_keys & b_keys
-    diff_items = []
-
-    for key in sorted(common_keys):
-        a_idx = a_indexes[key]
-        b_idx = b_indexes[key]
-
-        # Check if indexes differ
-        indexes_equal = False
-        if type(a_idx) is type(b_idx):
-            try:
-                indexes_equal = a_idx.equals(b_idx)
-            except NotImplementedError:
-                # Fall back to variable comparison
-                a_var = a_indexes.variables[key]
-                b_var = b_indexes.variables[key]
-                indexes_equal = a_var.equals(b_var)
-
-        if not indexes_equal:
-            # Format the index values similar to variable diff
-            try:
-                a_repr = inline_index_repr(
-                    a_indexes.to_pandas_indexes()[key], max_width=70
-                )
-                b_repr = inline_index_repr(
-                    b_indexes.to_pandas_indexes()[key], max_width=70
-                )
-            except TypeError:
-                # Custom indexes may not support to_pandas_index()
-                a_repr = repr(a_idx)
-                b_repr = repr(b_idx)
-            diff_items.append(f"L   {key!s:<{col_width}} {a_repr}")
-            diff_items.append(f"R   {key!s:<{col_width}} {b_repr}")
-
-    if diff_items:
-        summary.append("Differing indexes:\n" + "\n".join(diff_items))
-
-    return "\n".join(summary)
-
-
 def diff_array_repr(a, b, compat):
     # used for DataArray, Variable and IndexVariable
     summary = [
-        f"Left and right {type(a).__name__} objects are not {_compat_to_str(compat)}"
+        "Left and right {} objects are not {}".format(
+            type(a).__name__, _compat_to_str(compat)
+        )
     ]
 
-    if dims_diff := diff_dim_summary(a, b):
-        summary.append(dims_diff)
-
+    summary.append(diff_dim_summary(a, b))
     if callable(compat):
         equiv = compat
     else:
         equiv = array_equiv
 
     if not equiv(a.data, b.data):
-        temp = [wrap_indent(short_array_repr(obj), start="    ") for obj in (a, b)]
+        temp = [wrap_indent(short_numpy_repr(obj), start="    ") for obj in (a, b)]
         diff_data_repr = [
             ab_side + "\n" + ab_data_repr
-            for ab_side, ab_data_repr in zip(("L", "R"), temp, strict=True)
+            for ab_side, ab_data_repr in zip(("L", "R"), temp)
         ]
         summary += ["Differing values:"] + diff_data_repr
 
     if hasattr(a, "coords"):
         col_width = _calculate_col_width(set(a.coords) | set(b.coords))
-        if coords_diff := diff_coords_repr(
-            a.coords, b.coords, compat, col_width=col_width
-        ):
-            summary.append(coords_diff)
+        summary.append(
+            diff_coords_repr(a.coords, b.coords, compat, col_width=col_width)
+        )
 
     if compat == "identical":
-        if hasattr(a, "xindexes") and (
-            indexes_diff := diff_indexes_repr(a.xindexes, b.xindexes)
-        ):
-            summary.append(indexes_diff)
-
-        if attrs_diff := diff_attrs_repr(a.attrs, b.attrs, compat):
-            summary.append(attrs_diff)
+        summary.append(diff_attrs_repr(a.attrs, b.attrs, compat))
 
     return "\n".join(summary)
-
-
-def diff_treestructure(a: DataTree, b: DataTree) -> str | None:
-    """Return a summary of why two trees are not isomorphic.
-
-    If they are isomorphic return None.
-    """
-    # .group_subtrees walks nodes in breadth-first-order, in order to produce as
-    # shallow of a diff as possible
-    for path, (node_a, node_b) in group_subtrees(a, b):
-        if node_a.children.keys() != node_b.children.keys():
-            path_str = "root node" if path == "." else f"node {path!r}"
-            child_summary = f"{list(node_a.children)} vs {list(node_b.children)}"
-            diff = f"Children at {path_str} do not match: {child_summary}"
-            return diff
-
-    return None
 
 
 def diff_dataset_repr(a, b, compat):
     summary = [
-        f"Left and right {type(a).__name__} objects are not {_compat_to_str(compat)}"
+        "Left and right {} objects are not {}".format(
+            type(a).__name__, _compat_to_str(compat)
+        )
     ]
 
     col_width = _calculate_col_width(set(list(a.variables) + list(b.variables)))
 
-    if dims_diff := diff_dim_summary(a, b):
-        summary.append(dims_diff)
-    if coords_diff := diff_coords_repr(a.coords, b.coords, compat, col_width=col_width):
-        summary.append(coords_diff)
-    if data_diff := diff_data_vars_repr(
-        a.data_vars, b.data_vars, compat, col_width=col_width
-    ):
-        summary.append(data_diff)
+    summary.append(diff_dim_summary(a, b))
+    summary.append(diff_coords_repr(a.coords, b.coords, compat, col_width=col_width))
+    summary.append(
+        diff_data_vars_repr(a.data_vars, b.data_vars, compat, col_width=col_width)
+    )
 
     if compat == "identical":
-        if indexes_diff := diff_indexes_repr(a.xindexes, b.xindexes):
-            summary.append(indexes_diff)
-
-        if attrs_diff := diff_attrs_repr(a.attrs, b.attrs, compat):
-            summary.append(attrs_diff)
+        summary.append(diff_attrs_repr(a.attrs, b.attrs, compat))
 
     return "\n".join(summary)
-
-
-def diff_nodewise_summary(a: DataTree, b: DataTree, compat):
-    """Iterate over all corresponding nodes, recording differences in their data."""
-    summary = []
-    for path, (node_a, node_b) in group_subtrees(a, b):
-        a_ds, b_ds = node_a.dataset, node_b.dataset
-
-        if not a_ds._all_compat(b_ds, compat):
-            path_str = "root node" if path == "." else f"node {path!r}"
-            dataset_diff = diff_dataset_repr(a_ds, b_ds, compat)
-            data_diff = indent(
-                "\n".join(dataset_diff.split("\n", 1)[1:]), prefix="    "
-            )
-            nodediff = f"Data at {path_str} does not match:\n{data_diff}"
-            summary.append(nodediff)
-
-    return "\n\n".join(summary)
-
-
-def diff_datatree_repr(a: DataTree, b: DataTree, compat):
-    summary = [
-        f"Left and right {type(a).__name__} objects are not {_compat_to_str(compat)}"
-    ]
-
-    if compat == "identical" and (diff_name := diff_name_summary(a, b)):
-        summary.append(diff_name)
-
-    treestructure_diff = diff_treestructure(a, b)
-
-    # If the trees structures are different there is no point comparing each node,
-    # and doing so would raise an error.
-    # TODO we could show any differences in nodes up to the first place that structure differs?
-    if treestructure_diff is not None:
-        summary.append(treestructure_diff)
-    elif compat != "isomorphic":
-        nodewise_diff = diff_nodewise_summary(a, b, compat)
-        summary.append(nodewise_diff)
-
-    return "\n\n".join(summary)
-
-
-def inherited_vars(mapping: ChainMap) -> dict:
-    return {k: v for k, v in mapping.parents.items() if k not in mapping.maps[0]}
-
-
-def _datatree_node_repr(node: DataTree, root: bool) -> str:
-    summary = [f"Group: {node.path}"]
-
-    col_width = _calculate_col_width(node.variables)
-    max_rows = OPTIONS["display_max_rows"]
-
-    inherited_coords = inherited_vars(node._coord_variables)
-
-    # Only show dimensions if also showing a variable or coordinates section.
-    show_dims = (
-        node._node_coord_variables
-        or (root and inherited_coords)
-        or node._data_variables
-    )
-
-    dim_sizes = node.sizes if root else node._node_dims
-
-    if show_dims:
-        # Includes inherited dimensions.
-        dims_start = pretty_print("Dimensions:", col_width)
-        dims_values = dim_summary_limited(
-            dim_sizes, col_width=col_width + 1, max_rows=max_rows
-        )
-        summary.append(f"{dims_start}({dims_values})")
-
-    if node._node_coord_variables:
-        node_coords = node.to_dataset(inherit=False).coords
-        summary.append(coords_repr(node_coords, col_width=col_width, max_rows=max_rows))
-
-    if root and inherited_coords:
-        summary.append(
-            inherited_coords_repr(node, col_width=col_width, max_rows=max_rows)
-        )
-
-    if show_dims:
-        unindexed_dims_str = unindexed_dims_repr(
-            dim_sizes, node.coords, max_rows=max_rows
-        )
-        if unindexed_dims_str:
-            summary.append(unindexed_dims_str)
-
-    if node._data_variables:
-        summary.append(
-            data_vars_repr(node._data_variables, col_width=col_width, max_rows=max_rows)
-        )
-
-    # TODO: only show indexes defined at this node, with a separate section for
-    # inherited indexes (if root=True)
-    display_default_indexes = _get_boolean_with_default(
-        "display_default_indexes", False
-    )
-    xindexes = filter_nondefault_indexes(
-        _get_indexes_dict(node.xindexes), not display_default_indexes
-    )
-    if xindexes:
-        summary.append(indexes_repr(xindexes, max_rows=max_rows))
-
-    if node.attrs:
-        summary.append(attrs_repr(node.attrs, max_rows=max_rows))
-
-    return "\n".join(summary)
-
-
-def datatree_repr(dt: DataTree) -> str:
-    """Return a printable representation of the structure of this entire tree."""
-    max_children = OPTIONS["display_max_children"]
-
-    renderer = RenderDataTree(dt, maxchildren=max_children)
-
-    name_info = "" if dt.name is None else f" {dt.name!r}"
-    header = f"<xarray.DataTree{name_info}>"
-
-    lines = [header]
-    root = True
-
-    for pre, fill, node in renderer:
-        if isinstance(node, str):
-            lines.append(f"{fill}{node}")
-            continue
-
-        node_repr = _datatree_node_repr(node, root=root)
-        root = False  # only the first node is the root
-
-        # TODO: figure out if we can restructure this logic to move child groups
-        # up higher in the repr, directly below the <xarray.DataTree> header.
-        # This would be more consistent with the HTML repr.
-        raw_repr_lines = node_repr.splitlines()
-
-        node_line = f"{pre}{raw_repr_lines[0]}"
-        lines.append(node_line)
-
-        for line in raw_repr_lines[1:]:
-            if len(node.children) > 0:
-                lines.append(f"{fill}{renderer.style.vertical}{line}")
-            else:
-                lines.append(f"{fill}{' ' * len(renderer.style.vertical)}{line}")
-
-    return "\n".join(lines)
-
-
-def shorten_list_repr(items: Sequence, max_items: int) -> str:
-    if len(items) <= max_items:
-        return repr(items)
-    else:
-        first_half = repr(items[: max_items // 2])[
-            1:-1
-        ]  # Convert to string and remove brackets
-        second_half = repr(items[-max_items // 2 :])[
-            1:-1
-        ]  # Convert to string and remove brackets
-        return f"[{first_half}, ..., {second_half}]"
-
-
-def render_human_readable_nbytes(
-    nbytes: int,
-    /,
-    *,
-    attempt_constant_width: bool = False,
-) -> str:
-    """Render simple human-readable byte count representation.
-
-    This is only a quick representation that should not be relied upon for precise needs.
-
-    To get the exact byte count, please use the ``nbytes`` attribute directly.
-
-    Parameters
-    ----------
-    nbytes
-        Byte count
-    attempt_constant_width
-        For reasonable nbytes sizes, tries to render a fixed-width representation.
-
-    Returns
-    -------
-        Human-readable representation of the byte count
-    """
-    dividend = float(nbytes)
-    divisor = 1000.0
-    last_unit_available = UNITS[-1]
-
-    for unit in UNITS:
-        if dividend < divisor or unit == last_unit_available:
-            break
-        dividend /= divisor
-
-    dividend_str = f"{dividend:.0f}"
-    unit_str = f"{unit}"
-
-    if attempt_constant_width:
-        dividend_str = dividend_str.rjust(3)
-        unit_str = unit_str.ljust(2)
-
-    string = f"{dividend_str}{unit_str}"
-    return string

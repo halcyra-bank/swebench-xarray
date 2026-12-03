@@ -1,52 +1,41 @@
 from __future__ import annotations
 
-import contextlib
 import functools
 import operator
-from typing import Any
 
 import numpy as np
+import pandas as pd
 import pytest
+from packaging import version
 
 import xarray as xr
 from xarray.core import dtypes, duck_array_ops
-from xarray.tests import (
+
+from . import (
     assert_allclose,
     assert_duckarray_allclose,
     assert_equal,
     assert_identical,
     requires_dask,
     requires_matplotlib,
-    requires_numbagg,
 )
-from xarray.tests.test_plot import PlotTestCase
-from xarray.tests.test_variable import _PAD_XR_NP_ARGS
+from .test_plot import PlotTestCase
+from .test_variable import _PAD_XR_NP_ARGS
 
-with contextlib.suppress(ImportError):
+try:
     import matplotlib.pyplot as plt
+except ImportError:
+    pass
 
 
 pint = pytest.importorskip("pint")
 DimensionalityError = pint.errors.DimensionalityError
 
 
-def create_nan_array(values, dtype):
-    """Create array with NaN values, handling cast warnings for int dtypes."""
-    import warnings
-
-    # When casting float arrays with NaN to integer, NumPy raises a warning
-    # This is expected behavior when dtype is int
-    with warnings.catch_warnings():
-        if np.issubdtype(dtype, np.integer):
-            warnings.filterwarnings("ignore", "invalid value encountered in cast")
-        return np.array(values).astype(dtype)
-
-
 # make sure scalars are converted to 0d arrays so quantities can
 # always be treated like ndarrays
 unit_registry = pint.UnitRegistry(force_ndarray_like=True)
 Quantity = unit_registry.Quantity
-no_unit_values = ("none", None)
 
 
 pytestmark = [
@@ -56,7 +45,7 @@ pytestmark = [
 
 def is_compatible(unit1, unit2):
     def dimensionality(obj):
-        if isinstance(obj, unit_registry.Quantity | unit_registry.Unit):
+        if isinstance(obj, (unit_registry.Quantity, unit_registry.Unit)):
             unit_like = obj
         else:
             unit_like = unit_registry.dimensionless
@@ -87,7 +76,7 @@ def zip_mappings(*mappings):
 
 
 def array_extract_units(obj):
-    if isinstance(obj, xr.Variable | xr.DataArray | xr.Dataset):
+    if isinstance(obj, (xr.Variable, xr.DataArray, xr.Dataset)):
         obj = obj.data
 
     try:
@@ -104,13 +93,17 @@ def array_strip_units(array):
 
 
 def array_attach_units(data, unit):
-    if isinstance(data, Quantity) and data.units != unit:
+    if isinstance(data, Quantity):
         raise ValueError(f"cannot attach unit {unit} to quantity {data}")
 
-    if unit in no_unit_values or (isinstance(unit, int) and unit == 1):
-        return data
+    try:
+        quantity = data * unit
+    except np.core._exceptions.UFuncTypeError:
+        if isinstance(unit, unit_registry.Unit):
+            raise
 
-    quantity = unit_registry.Quantity(data, unit)
+        quantity = data
+
     return quantity
 
 
@@ -167,15 +160,15 @@ def strip_units(obj):
             for name, value in obj.coords.items()
         }
 
-        new_obj = xr.DataArray(  # type: ignore[assignment]
+        new_obj = xr.DataArray(
             name=strip_units(obj.name), data=data, coords=coords, dims=obj.dims
         )
     elif isinstance(obj, xr.Variable):
         data = array_strip_units(obj.data)
-        new_obj = obj.copy(data=data)  # type: ignore[assignment]
+        new_obj = obj.copy(data=data)
     elif isinstance(obj, unit_registry.Quantity):
         new_obj = obj.magnitude
-    elif isinstance(obj, list | tuple):
+    elif isinstance(obj, (list, tuple)):
         return type(obj)(strip_units(elem) for elem in obj)
     else:
         new_obj = obj
@@ -184,7 +177,7 @@ def strip_units(obj):
 
 
 def attach_units(obj, units):
-    if not isinstance(obj, xr.DataArray | xr.Dataset | xr.Variable):
+    if not isinstance(obj, (xr.DataArray, xr.Dataset, xr.Variable)):
         units = units.get("data", None) or units.get(None, None) or 1
         return array_attach_units(obj, units)
 
@@ -215,14 +208,14 @@ def attach_units(obj, units):
         dims = obj.dims
         attrs = obj.attrs
 
-        new_obj = xr.DataArray(  # type: ignore[assignment]
+        new_obj = xr.DataArray(
             name=obj.name, data=data, coords=coords, attrs=attrs, dims=dims
         )
     else:
         data_units = units.get("data", None) or units.get(None, None) or 1
 
         data = array_attach_units(obj.data, data_units)
-        new_obj = obj.copy(data=data)  # type: ignore[assignment]
+        new_obj = obj.copy(data=data)
 
     return new_obj
 
@@ -247,7 +240,9 @@ def convert_units(obj, to):
     elif isinstance(obj, xr.DataArray):
         name = obj.name
 
-        new_units = to.get(name) or to.get("data") or to.get(None) or None
+        new_units = (
+            to.get(name, None) or to.get("data", None) or to.get(None, None) or None
+        )
         data = convert_units(obj.variable, {None: new_units})
 
         coords = {
@@ -256,12 +251,12 @@ def convert_units(obj, to):
             if name != obj.name
         }
 
-        new_obj = xr.DataArray(  # type: ignore[assignment]
+        new_obj = xr.DataArray(
             name=name, data=data, coords=coords, attrs=obj.attrs, dims=obj.dims
         )
     elif isinstance(obj, xr.Variable):
         new_data = convert_units(obj.data, to)
-        new_obj = obj.copy(data=new_data)  # type: ignore[assignment]
+        new_obj = obj.copy(data=new_data)
     elif isinstance(obj, unit_registry.Quantity):
         units = to.get(None)
         new_obj = obj.to(units) if units is not None else obj
@@ -292,7 +287,7 @@ def merge_args(default_args, new_args):
 
 
 class method:
-    """Wrapper class to help with passing methods via parametrize.
+    """wrapper class to help with passing methods via parametrize
 
     This is works a bit similar to using `partial(Class.method, arg, kwarg)`
     """
@@ -309,13 +304,11 @@ class method:
         all_args = merge_args(self.args, args)
         all_kwargs = {**self.kwargs, **kwargs}
 
-        from xarray.core.groupby import GroupBy
-
         xarray_classes = (
             xr.Variable,
             xr.DataArray,
             xr.Dataset,
-            GroupBy,
+            xr.core.groupby.GroupBy,
         )
 
         if not isinstance(obj, xarray_classes):
@@ -330,14 +323,12 @@ class method:
             if self.fallback is not None:
                 func = partial(self.fallback, obj)
             else:
-                func_attr = getattr(obj, self.name, None)
+                func = getattr(obj, self.name, None)
 
-                if func_attr is None or not callable(func_attr):
+                if func is None or not callable(func):
                     # fall back to module level numpy functions
                     numpy_func = getattr(np, self.name)
                     func = partial(numpy_func, obj)
-                else:
-                    func = func_attr
         else:
             func = getattr(obj, self.name)
 
@@ -348,7 +339,7 @@ class method:
 
 
 class function:
-    """Wrapper class for numpy functions.
+    """wrapper class for numpy functions
 
     Same as method, but the name is used for referencing numpy functions
     """
@@ -398,7 +389,7 @@ def test_apply_ufunc_dataarray(variant, dtype):
         "dims": (1, unit_registry.m, 1),
         "coords": (1, 1, unit_registry.m),
     }
-    data_unit, dim_unit, coord_unit = variants[variant]
+    data_unit, dim_unit, coord_unit = variants.get(variant)
     func = functools.partial(
         xr.apply_ufunc, np.mean, input_core_dims=[["x"]], kwargs={"axis": -1}
     )
@@ -431,7 +422,8 @@ def test_apply_ufunc_dataset(variant, dtype):
         "dims": (1, unit_registry.m, 1),
         "coords": (1, 1, unit_registry.s),
     }
-    data_unit, dim_unit, coord_unit = variants[variant]
+    data_unit, dim_unit, coord_unit = variants.get(variant)
+
     func = functools.partial(
         xr.apply_ufunc, np.mean, input_core_dims=[["x"]], kwargs={"axis": -1}
     )
@@ -504,7 +496,7 @@ def test_align_dataarray(value, variant, unit, error, dtype):
         (data_unit1, data_unit2),
         (dim_unit1, dim_unit2),
         (coord_unit1, coord_unit2),
-    ) = variants[variant]
+    ) = variants.get(variant)
 
     array1 = np.linspace(0, 10, 2 * 5).reshape(2, 5).astype(dtype) * data_unit1
     array2 = np.linspace(0, 8, 2 * 5).reshape(2, 5).astype(dtype) * data_unit2
@@ -608,7 +600,7 @@ def test_align_dataset(value, unit, variant, error, dtype):
         (data_unit1, data_unit2),
         (dim_unit1, dim_unit2),
         (coord_unit1, coord_unit2),
-    ) = variants[variant]
+    ) = variants.get(variant)
 
     array1 = np.linspace(0, 10, 2 * 5).reshape(2, 5).astype(dtype) * data_unit1
     array2 = np.linspace(0, 10, 2 * 5).reshape(2, 5).astype(dtype) * data_unit2
@@ -745,9 +737,6 @@ def test_broadcast_dataset(dtype):
         "coords",
     ),
 )
-@pytest.mark.filterwarnings(
-    "ignore:.*the default value for coords will change:FutureWarning"
-)
 def test_combine_by_coords(variant, unit, error, dtype):
     original_unit = unit_registry.m
 
@@ -760,7 +749,7 @@ def test_combine_by_coords(variant, unit, error, dtype):
         (data_unit1, data_unit2),
         (dim_unit1, dim_unit2),
         (coord_unit1, coord_unit2),
-    ) = variants[variant]
+    ) = variants.get(variant)
 
     array1 = np.zeros(shape=(2, 3), dtype=dtype) * data_unit1
     array2 = np.zeros(shape=(2, 3), dtype=dtype) * data_unit1
@@ -785,7 +774,7 @@ def test_combine_by_coords(variant, unit, error, dtype):
 
     if error is not None:
         with pytest.raises(error):
-            xr.combine_by_coords([ds, other], coords="different", compat="no_conflicts")
+            xr.combine_by_coords([ds, other])
 
         return
 
@@ -837,7 +826,7 @@ def test_combine_nested(variant, unit, error, dtype):
         (data_unit1, data_unit2),
         (dim_unit1, dim_unit2),
         (coord_unit1, coord_unit2),
-    ) = variants[variant]
+    ) = variants.get(variant)
 
     array1 = np.zeros(shape=(2, 3), dtype=dtype) * data_unit1
     array2 = np.zeros(shape=(2, 3), dtype=dtype) * data_unit1
@@ -863,14 +852,8 @@ def test_combine_nested(variant, unit, error, dtype):
     )
     ds3 = xr.Dataset(
         data_vars={
-            "a": (
-                ("y", "x"),
-                np.full_like(array1, fill_value=np.nan, dtype=np.float64) * data_unit2,
-            ),
-            "b": (
-                ("y", "x"),
-                np.full_like(array2, fill_value=np.nan, dtype=np.float64) * data_unit2,
-            ),
+            "a": (("y", "x"), np.full_like(array1, fill_value=np.nan) * data_unit2),
+            "b": (("y", "x"), np.full_like(array2, fill_value=np.nan) * data_unit2),
         },
         coords={
             "x": np.arange(3, 6) * dim_unit2,
@@ -890,7 +873,7 @@ def test_combine_nested(variant, unit, error, dtype):
         },
     )
 
-    func = function(xr.combine_nested, concat_dim=["x", "y"], join="outer")
+    func = function(xr.combine_nested, concat_dim=["x", "y"])
     if error is not None:
         with pytest.raises(error):
             func([[ds1, ds2], [ds3, ds4]])
@@ -949,7 +932,7 @@ def test_concat_dataarray(variant, unit, error, dtype):
         (data_unit1, data_unit2),
         (dim_unit1, dim_unit2),
         (coord_unit1, coord_unit2),
-    ) = variants[variant]
+    ) = variants.get(variant)
 
     array1 = np.linspace(0, 5, 10).astype(dtype) * data_unit1
     array2 = np.linspace(-5, 0, 5).astype(dtype) * data_unit2
@@ -1017,7 +1000,7 @@ def test_concat_dataset(variant, unit, error, dtype):
         (data_unit1, data_unit2),
         (dim_unit1, dim_unit2),
         (coord_unit1, coord_unit2),
-    ) = variants[variant]
+    ) = variants.get(variant)
 
     array1 = np.linspace(0, 5, 10).astype(dtype) * data_unit1
     array2 = np.linspace(-5, 0, 5).astype(dtype) * data_unit2
@@ -1083,7 +1066,7 @@ def test_merge_dataarray(variant, unit, error, dtype):
         (data_unit1, data_unit2),
         (dim_unit1, dim_unit2),
         (coord_unit1, coord_unit2),
-    ) = variants[variant]
+    ) = variants.get(variant)
 
     array1 = np.linspace(0, 1, 2 * 3).reshape(2, 3).astype(dtype) * data_unit1
     x1 = np.arange(2) * dim_unit1
@@ -1122,10 +1105,9 @@ def test_merge_dataarray(variant, unit, error, dtype):
         dims=("y", "z"),
     )
 
-    func = function(xr.merge, compat="no_conflicts", join="outer")
     if error is not None:
         with pytest.raises(error):
-            func([arr1, arr2, arr3])
+            xr.merge([arr1, arr2, arr3])
 
         return
 
@@ -1141,13 +1123,13 @@ def test_merge_dataarray(variant, unit, error, dtype):
     convert_and_strip = lambda arr: strip_units(convert_units(arr, units))
 
     expected = attach_units(
-        func(
+        xr.merge(
             [convert_and_strip(arr1), convert_and_strip(arr2), convert_and_strip(arr3)]
         ),
         units,
     )
 
-    actual = func([arr1, arr2, arr3])
+    actual = xr.merge([arr1, arr2, arr3])
 
     assert_units_equal(expected, actual)
     assert_allclose(expected, actual)
@@ -1188,7 +1170,7 @@ def test_merge_dataset(variant, unit, error, dtype):
         (data_unit1, data_unit2),
         (dim_unit1, dim_unit2),
         (coord_unit1, coord_unit2),
-    ) = variants[variant]
+    ) = variants.get(variant)
 
     array1 = np.zeros(shape=(2, 3), dtype=dtype) * data_unit1
     array2 = np.zeros(shape=(2, 3), dtype=dtype) * data_unit1
@@ -1214,14 +1196,8 @@ def test_merge_dataset(variant, unit, error, dtype):
     )
     ds3 = xr.Dataset(
         data_vars={
-            "a": (
-                ("y", "x"),
-                np.full_like(array1, np.nan, dtype=np.float64) * data_unit2,
-            ),
-            "b": (
-                ("y", "x"),
-                np.full_like(array2, np.nan, dtype=np.float64) * data_unit2,
-            ),
+            "a": (("y", "x"), np.full_like(array1, np.nan) * data_unit2),
+            "b": (("y", "x"), np.full_like(array2, np.nan) * data_unit2),
         },
         coords={
             "x": np.arange(3, 6) * dim_unit2,
@@ -1230,7 +1206,7 @@ def test_merge_dataset(variant, unit, error, dtype):
         },
     )
 
-    func = function(xr.merge, compat="no_conflicts", join="outer")
+    func = function(xr.merge)
     if error is not None:
         with pytest.raises(error):
             func([ds1, ds2, ds3])
@@ -1268,7 +1244,8 @@ def test_replication_dataarray(func, variant, dtype):
         "dims": (1, unit, 1),
         "coords": (1, 1, unit),
     }
-    data_unit, dim_unit, coord_unit = variants[variant]
+    data_unit, dim_unit, coord_unit = variants.get(variant)
+
     array = np.linspace(0, 10, 20).astype(dtype) * data_unit
     x = np.arange(20) * dim_unit
     u = np.linspace(0, 1, 20) * coord_unit
@@ -1303,7 +1280,7 @@ def test_replication_dataset(func, variant, dtype):
         "dims": ((1, 1), unit, 1),
         "coords": ((1, 1), 1, unit),
     }
-    (data_unit1, data_unit2), dim_unit, coord_unit = variants[variant]
+    (data_unit1, data_unit2), dim_unit, coord_unit = variants.get(variant)
 
     array1 = np.linspace(0, 10, 20).astype(dtype) * data_unit1
     array2 = np.linspace(5, 10, 10).astype(dtype) * data_unit2
@@ -1352,7 +1329,8 @@ def test_replication_full_like_dataarray(variant, dtype):
         "dims": (1, unit, 1),
         "coords": (1, 1, unit),
     }
-    data_unit, dim_unit, coord_unit = variants[variant]
+    data_unit, dim_unit, coord_unit = variants.get(variant)
+
     array = np.linspace(0, 5, 10) * data_unit
     x = np.arange(10) * dim_unit
     u = np.linspace(0, 1, 10) * coord_unit
@@ -1392,7 +1370,7 @@ def test_replication_full_like_dataset(variant, dtype):
         "dims": ((1, 1), unit, 1),
         "coords": ((1, 1), 1, unit),
     }
-    (data_unit1, data_unit2), dim_unit, coord_unit = variants[variant]
+    (data_unit1, data_unit2), dim_unit, coord_unit = variants.get(variant)
 
     array1 = np.linspace(0, 10, 20).astype(dtype) * data_unit1
     array2 = np.linspace(5, 10, 10).astype(dtype) * data_unit2
@@ -1410,7 +1388,7 @@ def test_replication_full_like_dataset(variant, dtype):
 
     units = {
         **extract_units(ds),
-        **dict.fromkeys(ds.data_vars, unit_registry.degK),
+        **{name: unit_registry.degK for name in ds.data_vars},
     }
     expected = attach_units(
         xr.full_like(strip_units(ds), fill_value=strip_units(fill_value)), units
@@ -1521,11 +1499,10 @@ def test_dot_dataarray(dtype):
     data_array = xr.DataArray(data=array1, dims=("x", "y"))
     other = xr.DataArray(data=array2, dims=("y", "z"))
 
-    with xr.set_options(use_opt_einsum=False):
-        expected = attach_units(
-            xr.dot(strip_units(data_array), strip_units(other)), {None: unit_registry.m}
-        )
-        actual = xr.dot(data_array, other)
+    expected = attach_units(
+        xr.dot(strip_units(data_array), strip_units(other)), {None: unit_registry.m}
+    )
+    actual = xr.dot(data_array, other)
 
     assert_units_equal(expected, actual)
     assert_identical(expected, actual)
@@ -1554,6 +1531,13 @@ class TestVariable:
         ids=repr,
     )
     def test_aggregation(self, func, dtype):
+        if (
+            func.name == "prod"
+            and dtype.kind == "f"
+            and version.parse(pint.__version__) < version.parse("0.19")
+        ):
+            pytest.xfail(reason="nanprod is not by older `pint` versions")
+
         array = np.linspace(0, 1, 10).astype(dtype) * (
             unit_registry.m if func.name != "cumprod" else unit_registry.dimensionless
         )
@@ -1605,11 +1589,11 @@ class TestVariable:
         variable = xr.Variable("x", array)
 
         args = [
-            item * unit if isinstance(item, int | float | list) else item
+            item * unit if isinstance(item, (int, float, list)) else item
             for item in func.args
         ]
         kwargs = {
-            key: value * unit if isinstance(value, int | float | list) else value
+            key: value * unit if isinstance(value, (int, float, list)) else value
             for key, value in func.kwargs.items()
         }
 
@@ -1656,19 +1640,15 @@ class TestVariable:
         variable = xr.Variable("x", array)
 
         args = [
-            (
-                item * unit
-                if isinstance(item, int | float | list) and func.name != "item"
-                else item
-            )
+            item * unit
+            if isinstance(item, (int, float, list)) and func.name != "item"
+            else item
             for item in func.args
         ]
         kwargs = {
-            key: (
-                value * unit
-                if isinstance(value, int | float | list) and func.name != "item"
-                else value
-            )
+            key: value * unit
+            if isinstance(value, (int, float, list)) and func.name != "item"
+            else value
             for key, value in func.kwargs.items()
         }
 
@@ -1679,19 +1659,15 @@ class TestVariable:
             return
 
         converted_args = [
-            (
-                strip_units(convert_units(item, {None: unit_registry.m}))
-                if func.name != "item"
-                else item
-            )
+            strip_units(convert_units(item, {None: unit_registry.m}))
+            if func.name != "item"
+            else item
             for item in args
         ]
         converted_kwargs = {
-            key: (
-                strip_units(convert_units(value, {None: unit_registry.m}))
-                if func.name != "item"
-                else value
-            )
+            key: strip_units(convert_units(value, {None: unit_registry.m}))
+            if func.name != "item"
+            else value
             for key, value in kwargs.items()
         }
 
@@ -1868,6 +1844,7 @@ class TestVariable:
 
         assert expected == actual
 
+    @pytest.mark.parametrize("dask", [False, pytest.param(True, marks=[requires_dask])])
     @pytest.mark.parametrize(
         ["variable", "indexers"],
         (
@@ -1893,9 +1870,9 @@ class TestVariable:
             ),
         ),
     )
-    def test_isel(self, variable, indexers, use_dask, dtype):
-        if use_dask:
-            variable = variable.chunk(dict.fromkeys(variable.dims, 2))
+    def test_isel(self, variable, indexers, dask, dtype):
+        if dask:
+            variable = variable.chunk({dim: 2 for dim in variable.dims})
         quantified = xr.Variable(
             variable.dims, variable.data.astype(dtype) * unit_registry.s
         )
@@ -2002,11 +1979,9 @@ class TestVariable:
                 strip_units(
                     convert_units(
                         other,
-                        (
-                            {None: base_unit}
-                            if is_compatible(base_unit, unit)
-                            else {None: None}
-                        ),
+                        {None: base_unit}
+                        if is_compatible(base_unit, unit)
+                        else {None: None},
                     )
                 ),
             ),
@@ -2021,7 +1996,7 @@ class TestVariable:
     def test_squeeze(self, dim, dtype):
         shape = (2, 1, 3, 1, 1, 2)
         names = list("abcdef")
-        dim_lengths = dict(zip(names, shape, strict=True))
+        dim_lengths = dict(zip(names, shape))
         array = np.ones(shape=shape) * unit_registry.m
         variable = xr.Variable(names, array)
 
@@ -2034,7 +2009,6 @@ class TestVariable:
         assert_units_equal(expected, actual)
         assert_identical(expected, actual)
 
-    @pytest.mark.parametrize("compute_backend", ["numbagg", None], indirect=True)
     @pytest.mark.parametrize(
         "func",
         (
@@ -2056,7 +2030,7 @@ class TestVariable:
         ),
         ids=repr,
     )
-    def test_computation(self, func, dtype, compute_backend):
+    def test_computation(self, func, dtype):
         base_unit = unit_registry.m
         array = np.linspace(0, 5, 5 * 10).reshape(5, 10).astype(dtype) * base_unit
         variable = xr.Variable(("x", "y"), array)
@@ -2089,7 +2063,7 @@ class TestVariable:
 
         if error is not None:
             with pytest.raises(error):
-                variable.searchsorted(value)  # type: ignore[attr-defined]
+                variable.searchsorted(value)
 
             return
 
@@ -2097,7 +2071,7 @@ class TestVariable:
             strip_units(convert_units(value, {None: base_unit}))
         )
 
-        actual = variable.searchsorted(value)  # type: ignore[attr-defined]
+        actual = variable.searchsorted(value)
 
         assert_units_equal(expected, actual)
         np.testing.assert_allclose(expected, actual)
@@ -2323,7 +2297,7 @@ class TestDataArray:
             "without_coords": {},
         }
 
-        kwargs = {"data": array, "dims": "x", "coords": variants[variant]}
+        kwargs = {"data": array, "dims": "x", "coords": variants.get(variant)}
         data_array = xr.DataArray(**kwargs)
 
         assert isinstance(data_array.data, Quantity)
@@ -2359,7 +2333,7 @@ class TestDataArray:
             "without_coords": {},
         }
 
-        kwargs = {"data": array, "dims": "x", "coords": variants[variant]}
+        kwargs = {"data": array, "dims": "x", "coords": variants.get(variant)}
         data_array = xr.DataArray(**kwargs)
 
         # FIXME: this just checks that the repr does not raise
@@ -2418,6 +2392,13 @@ class TestDataArray:
         ids=repr,
     )
     def test_aggregation(self, func, dtype):
+        if (
+            func.name == "prod"
+            and dtype.kind == "f"
+            and version.parse(pint.__version__) < version.parse("0.19")
+        ):
+            pytest.xfail(reason="nanprod is not by older `pint` versions")
+
         array = np.arange(10).astype(dtype) * (
             unit_registry.m if func.name != "cumprod" else unit_registry.dimensionless
         )
@@ -2469,9 +2450,8 @@ class TestDataArray:
         data_array = xr.DataArray(data=array)
 
         units = extract_units(func(array))
-        with xr.set_options(use_opt_einsum=False):
-            expected = attach_units(func(strip_units(data_array)), units)
-            actual = func(data_array)
+        expected = attach_units(func(strip_units(data_array)), units)
+        actual = func(data_array)
 
         assert_units_equal(expected, actual)
         assert_identical(expected, actual)
@@ -2556,6 +2536,7 @@ class TestDataArray:
         assert_units_equal(expected, actual)
         assert_identical(expected, actual)
 
+    @pytest.mark.xfail(reason="needs the type register system for __array_ufunc__")
     @pytest.mark.parametrize(
         "unit,error",
         (
@@ -2675,7 +2656,7 @@ class TestDataArray:
         data_array = xr.DataArray(data=array)
 
         scalar_types = (int, float)
-        args = [value * unit for value in func.args]
+        args = list(value * unit for value in func.args)
         kwargs = {
             key: (value * unit if isinstance(value, scalar_types) else value)
             for key, value in func.kwargs.items()
@@ -2733,7 +2714,7 @@ class TestDataArray:
         data_array = xr.DataArray(data=array)
 
         scalar_types = (int, float)
-        args = [value * unit for value in func.args]
+        args = list(value * unit for value in func.args)
         kwargs = {
             key: (value * unit if isinstance(value, scalar_types) else value)
             for key, value in func.kwargs.items()
@@ -2787,7 +2768,7 @@ class TestDataArray:
     @pytest.mark.parametrize("func", (method("ffill"), method("bfill")), ids=repr)
     def test_missing_value_filling(self, func, dtype):
         array = (
-            create_nan_array([1.4, np.nan, 2.3, np.nan, np.nan, 9.1], dtype)
+            np.array([1.4, np.nan, 2.3, np.nan, np.nan, 9.1]).astype(dtype)
             * unit_registry.degK
         )
         x = np.arange(len(array))
@@ -2824,7 +2805,7 @@ class TestDataArray:
     def test_fillna(self, fill_value, unit, error, dtype):
         original_unit = unit_registry.m
         array = (
-            create_nan_array([1.4, np.nan, 2.3, np.nan, np.nan, 9.1], dtype)
+            np.array([1.4, np.nan, 2.3, np.nan, np.nan, 9.1]).astype(dtype)
             * original_unit
         )
         data_array = xr.DataArray(data=array)
@@ -2852,7 +2833,7 @@ class TestDataArray:
 
     def test_dropna(self, dtype):
         array = (
-            create_nan_array([1.4, np.nan, 2.3, np.nan, np.nan, 9.1], dtype)
+            np.array([1.4, np.nan, 2.3, np.nan, np.nan, 9.1]).astype(dtype)
             * unit_registry.m
         )
         x = np.arange(len(array))
@@ -2877,12 +2858,12 @@ class TestDataArray:
     )
     def test_isin(self, unit, dtype):
         array = (
-            create_nan_array([1.4, np.nan, 2.3, np.nan, np.nan, 9.1], dtype)
+            np.array([1.4, np.nan, 2.3, np.nan, np.nan, 9.1]).astype(dtype)
             * unit_registry.m
         )
         data_array = xr.DataArray(data=array, dims="x")
 
-        raw_values = create_nan_array([1.4, np.nan, 2.3], dtype)
+        raw_values = np.array([1.4, np.nan, 2.3]).astype(dtype)
         values = raw_values * unit
 
         units = {None: unit_registry.m if array.check(unit) else None}
@@ -2923,7 +2904,7 @@ class TestDataArray:
             "replacing_array": {"cond": condition, "other": other},
             "dropping": {"cond": condition, "drop": True},
         }
-        kwargs = variant_kwargs[variant]
+        kwargs = variant_kwargs.get(variant)
         kwargs_without_units = {
             key: strip_units(
                 convert_units(
@@ -3065,7 +3046,7 @@ class TestDataArray:
             "dims": (1, unit, 1),
             "coords": (1, 1, unit),
         }
-        data_unit, dim_unit, coord_unit = variations[variation]
+        data_unit, dim_unit, coord_unit = variations.get(variation)
 
         data_array = xr.DataArray(data=array, coords={"x": x, "y": ("x", y)}, dims="x")
 
@@ -3122,7 +3103,7 @@ class TestDataArray:
             (data_unit1, data_unit2),
             (dim_unit1, dim_unit2),
             (coord_unit1, coord_unit2),
-        ) = variants[variant]
+        ) = variants.get(variant)
 
         array1 = np.linspace(1, 2, 2 * 1).reshape(2, 1).astype(dtype) * data_unit1
         array2 = np.linspace(0, 1, 2 * 3).reshape(2, 3).astype(dtype) * data_unit2
@@ -3234,7 +3215,8 @@ class TestDataArray:
             "dims": (1, unit, 1),
             "coords": (1, 1, unit),
         }
-        data_unit, dim_unit, coord_unit = variants[variant]
+        data_unit, dim_unit, coord_unit = variants.get(variant)
+
         quantity = np.linspace(0, 10, 5 * 10).reshape(5, 10).astype(dtype) * data_unit
         x = np.arange(quantity.shape[0]) * dim_unit
         y = np.arange(quantity.shape[1]) * dim_unit
@@ -3331,7 +3313,7 @@ class TestDataArray:
         values = raw_values * unit
 
         if error is not None and not (
-            isinstance(raw_values, int | float) and x.check(unit)
+            isinstance(raw_values, (int, float)) and x.check(unit)
         ):
             with pytest.raises(error):
                 data_array.sel(x=values)
@@ -3376,7 +3358,7 @@ class TestDataArray:
         values = raw_values * unit
 
         if error is not None and not (
-            isinstance(raw_values, int | float) and x.check(unit)
+            isinstance(raw_values, (int, float)) and x.check(unit)
         ):
             with pytest.raises(error):
                 data_array.loc[{"x": values}]
@@ -3421,7 +3403,7 @@ class TestDataArray:
         values = raw_values * unit
 
         if error is not None and not (
-            isinstance(raw_values, int | float) and x.check(unit)
+            isinstance(raw_values, (int, float)) and x.check(unit)
         ):
             with pytest.raises(error):
                 data_array.drop_sel(x=values)
@@ -3452,7 +3434,7 @@ class TestDataArray:
     )
     def test_squeeze(self, shape, dim, dtype):
         names = "xyzt"
-        dim_lengths = dict(zip(names, shape, strict=False))
+        dim_lengths = dict(zip(names, shape))
         names = "xyzt"
         array = np.arange(10 * 20).astype(dtype).reshape(shape) * unit_registry.J
         data_array = xr.DataArray(data=array, dims=tuple(names[: len(shape)]))
@@ -3502,7 +3484,7 @@ class TestDataArray:
             "data": (unit_registry.m, 1),
             "coords": (1, unit_registry.m),
         }
-        data_unit, coord_unit = variants[variant]
+        data_unit, coord_unit = variants.get(variant)
 
         array = np.linspace(1, 2, 10).astype(dtype) * data_unit
         y = np.arange(10) * coord_unit
@@ -3577,7 +3559,7 @@ class TestDataArray:
             "data": (unit_registry.m, 1),
             "coords": (1, unit_registry.m),
         }
-        data_unit, coord_unit = variants[variant]
+        data_unit, coord_unit = variants.get(variant)
 
         array = np.linspace(1, 2, 10).astype(dtype) * data_unit
         coord = np.arange(10) * coord_unit
@@ -3660,15 +3642,10 @@ class TestDataArray:
         actual = func(stacked)
 
         assert_units_equal(expected, actual)
-        # TODO: strip_units/attach_units reconstruct DataArrays from scratch,
-        # losing index structure (e.g., MultiIndex from stack becomes regular Index).
-        # Fix these utilities to preserve indexes, then remove check_indexes=False.
         if func.name == "reset_index":
-            assert_identical(
-                expected, actual, check_default_indexes=False, check_indexes=False
-            )
+            assert_identical(expected, actual, check_default_indexes=False)
         else:
-            assert_identical(expected, actual, check_indexes=False)
+            assert_identical(expected, actual)
 
     @pytest.mark.skip(reason="indexes don't support units")
     def test_to_unstacked_dataset(self, dtype):
@@ -3687,10 +3664,7 @@ class TestDataArray:
 
         expected = attach_units(
             func(strip_units(data_array)),
-            {
-                "y": y.units,
-                **dict(zip(x.magnitude, [array.units] * len(y), strict=True)),
-            },
+            {"y": y.units, **dict(zip(x.magnitude, [array.units] * len(y)))},
         ).rename({elem.magnitude: elem for elem in x})
         actual = func(data_array)
 
@@ -3734,10 +3708,7 @@ class TestDataArray:
         actual = func(data_array)
 
         assert_units_equal(expected, actual)
-        # TODO: strip_units/attach_units reconstruct DataArrays from scratch,
-        # losing index structure (e.g., MultiIndex from stack becomes regular Index).
-        # Fix these utilities to preserve indexes, then remove check_indexes=False.
-        assert_identical(expected, actual, check_indexes=False)
+        assert_identical(expected, actual)
 
     @pytest.mark.parametrize(
         "variant",
@@ -3765,7 +3736,7 @@ class TestDataArray:
             "dims": ("x", unit, 1),
             "coords": ("u", 1, unit),
         }
-        coord, dim_unit, coord_unit = variants[variant]
+        coord, dim_unit, coord_unit = variants.get(variant)
 
         array = np.linspace(0, 10, 5 * 10).reshape(5, 10).astype(dtype) * data_unit
 
@@ -3798,7 +3769,6 @@ class TestDataArray:
         assert_units_equal(expected, actual)
         assert_identical(expected, actual)
 
-    @pytest.mark.parametrize("compute_backend", ["numbagg", None], indirect=True)
     @pytest.mark.parametrize(
         "variant",
         (
@@ -3819,7 +3789,7 @@ class TestDataArray:
         ),
         ids=repr,
     )
-    def test_computation(self, func, variant, dtype, compute_backend):
+    def test_computation(self, func, variant, dtype):
         unit = unit_registry.m
 
         variants = {
@@ -3827,7 +3797,8 @@ class TestDataArray:
             "dims": (1, unit, 1),
             "coords": (1, 1, unit),
         }
-        data_unit, dim_unit, coord_unit = variants[variant]
+        data_unit, dim_unit, coord_unit = variants.get(variant)
+
         array = np.linspace(0, 10, 5 * 10).reshape(5, 10).astype(dtype) * data_unit
 
         x = np.arange(array.shape[0]) * dim_unit
@@ -3841,12 +3812,11 @@ class TestDataArray:
 
         # we want to make sure the output unit is correct
         units = extract_units(data_array)
-        if not isinstance(func, function | method):
+        if not isinstance(func, (function, method)):
             units.update(extract_units(func(array.reshape(-1))))
 
-        with xr.set_options(use_opt_einsum=False):
-            expected = attach_units(func(strip_units(data_array)), units)
-            actual = func(data_array)
+        expected = attach_units(func(strip_units(data_array)), units)
+        actual = func(data_array)
 
         assert_units_equal(expected, actual)
         assert_identical(expected, actual)
@@ -3867,21 +3837,23 @@ class TestDataArray:
             method("groupby", "x"),
             method("groupby_bins", "y", bins=4),
             method("coarsen", y=2),
-            method("rolling", y=3),
-            pytest.param(method("rolling_exp", y=3), marks=requires_numbagg),
+            pytest.param(
+                method("rolling", y=3),
+                marks=pytest.mark.xfail(
+                    reason="numpy.lib.stride_tricks.as_strided converts to ndarray"
+                ),
+            ),
+            pytest.param(
+                method("rolling_exp", y=3),
+                marks=pytest.mark.xfail(
+                    reason="numbagg functions are not supported by pint"
+                ),
+            ),
             method("weighted", xr.DataArray(data=np.linspace(0, 1, 10), dims="y")),
         ),
         ids=repr,
     )
     def test_computation_objects(self, func, variant, dtype):
-        if variant == "data":
-            if func.name == "rolling_exp":
-                pytest.xfail(reason="numbagg functions are not supported by pint")
-            elif func.name == "rolling":
-                pytest.xfail(
-                    reason="numpy.lib.stride_tricks.as_strided converts to ndarray"
-                )
-
         unit = unit_registry.m
 
         variants = {
@@ -3889,7 +3861,8 @@ class TestDataArray:
             "dims": (1, unit, 1),
             "coords": (1, 1, unit),
         }
-        data_unit, dim_unit, coord_unit = variants[variant]
+        data_unit, dim_unit, coord_unit = variants.get(variant)
+
         array = np.linspace(0, 10, 5 * 10).reshape(5, 10).astype(dtype) * data_unit
 
         x = np.array([0, 0, 1, 2, 2]) * dim_unit
@@ -3911,11 +3884,11 @@ class TestDataArray:
     def test_resample(self, dtype):
         array = np.linspace(0, 5, 10).astype(dtype) * unit_registry.m
 
-        time = xr.date_range("10-09-2010", periods=len(array), freq="YE")
+        time = pd.date_range("10-09-2010", periods=len(array), freq="1y")
         data_array = xr.DataArray(data=array, coords={"time": time}, dims="time")
         units = extract_units(data_array)
 
-        func = method("resample", time="6ME")
+        func = method("resample", time="6m")
 
         expected = attach_units(func(strip_units(data_array)).mean(), units)
         actual = func(data_array).mean()
@@ -3923,7 +3896,6 @@ class TestDataArray:
         assert_units_equal(expected, actual)
         assert_identical(expected, actual)
 
-    @pytest.mark.parametrize("compute_backend", ["numbagg", None], indirect=True)
     @pytest.mark.parametrize(
         "variant",
         (
@@ -3944,7 +3916,7 @@ class TestDataArray:
         ),
         ids=repr,
     )
-    def test_grouped_operations(self, func, variant, dtype, compute_backend):
+    def test_grouped_operations(self, func, variant, dtype):
         unit = unit_registry.m
 
         variants = {
@@ -3952,7 +3924,7 @@ class TestDataArray:
             "dims": (1, unit, 1),
             "coords": (1, 1, unit),
         }
-        data_unit, dim_unit, coord_unit = variants[variant]
+        data_unit, dim_unit, coord_unit = variants.get(variant)
         array = np.linspace(0, 10, 5 * 10).reshape(5, 10).astype(dtype) * data_unit
 
         x = np.arange(array.shape[0]) * dim_unit
@@ -3963,7 +3935,7 @@ class TestDataArray:
         data_array = xr.DataArray(
             data=array, coords={"x": x, "y": y, "u": ("x", u)}, dims=("x", "y")
         )
-        units = {**extract_units(data_array), "z": unit_registry.s, "q": None}
+        units = {**extract_units(data_array), **{"z": unit_registry.s, "q": None}}
 
         stripped_kwargs = {
             key: (
@@ -3974,12 +3946,9 @@ class TestDataArray:
             for key, value in func.kwargs.items()
         }
         expected = attach_units(
-            func(
-                strip_units(data_array).groupby("y", squeeze=False), **stripped_kwargs
-            ),
-            units,
+            func(strip_units(data_array).groupby("y"), **stripped_kwargs), units
         )
-        actual = func(data_array.groupby("y", squeeze=False))
+        actual = func(data_array.groupby("y"))
 
         assert_units_equal(expected, actual)
         assert_identical(expected, actual)
@@ -4036,7 +4005,7 @@ class TestDataset:
                 {"x": values_b, "y": ("x", coord_b)},
             ),
         }
-        coords_a, coords_b = variants[shared]
+        coords_a, coords_b = variants.get(shared)
 
         dims_a, dims_b = ("x", "y") if shared == "nothing" else ("x", "x")
 
@@ -4094,7 +4063,7 @@ class TestDataset:
 
         ds = xr.Dataset(
             data_vars={"a": ("x", array1), "b": ("x", array2)},
-            coords=variants[variant],
+            coords=variants.get(variant),
         )
 
         # FIXME: this just checks that the repr does not raise
@@ -4122,6 +4091,13 @@ class TestDataset:
         ids=repr,
     )
     def test_aggregation(self, func, dtype):
+        if (
+            func.name == "prod"
+            and dtype.kind == "f"
+            and version.parse(pint.__version__) < version.parse("0.19")
+        ):
+            pytest.xfail(reason="nanprod is not by older `pint` versions")
+
         unit_a, unit_b = (
             (unit_registry.Pa, unit_registry.degK)
             if func.name != "cumprod"
@@ -4278,11 +4254,11 @@ class TestDataset:
     @pytest.mark.parametrize("func", (method("ffill"), method("bfill")), ids=repr)
     def test_missing_value_filling(self, func, dtype):
         array1 = (
-            create_nan_array([1.4, np.nan, 2.3, np.nan, np.nan, 9.1], dtype)
+            np.array([1.4, np.nan, 2.3, np.nan, np.nan, 9.1]).astype(dtype)
             * unit_registry.degK
         )
         array2 = (
-            create_nan_array([4.3, 9.8, 7.5, np.nan, 8.2, np.nan], dtype)
+            np.array([4.3, 9.8, 7.5, np.nan, 8.2, np.nan]).astype(dtype)
             * unit_registry.Pa
         )
 
@@ -4321,11 +4297,11 @@ class TestDataset:
     )
     def test_fillna(self, fill_value, unit, error, dtype):
         array1 = (
-            create_nan_array([1.4, np.nan, 2.3, np.nan, np.nan, 9.1], dtype)
+            np.array([1.4, np.nan, 2.3, np.nan, np.nan, 9.1]).astype(dtype)
             * unit_registry.m
         )
         array2 = (
-            create_nan_array([4.3, 9.8, 7.5, np.nan, 8.2, np.nan], dtype)
+            np.array([4.3, 9.8, 7.5, np.nan, 8.2, np.nan]).astype(dtype)
             * unit_registry.m
         )
         ds = xr.Dataset({"a": ("x", array1), "b": ("x", array2)})
@@ -4351,11 +4327,11 @@ class TestDataset:
 
     def test_dropna(self, dtype):
         array1 = (
-            create_nan_array([1.4, np.nan, 2.3, np.nan, np.nan, 9.1], dtype)
+            np.array([1.4, np.nan, 2.3, np.nan, np.nan, 9.1]).astype(dtype)
             * unit_registry.degK
         )
         array2 = (
-            create_nan_array([4.3, 9.8, 7.5, np.nan, 8.2, np.nan], dtype)
+            np.array([4.3, 9.8, 7.5, np.nan, 8.2, np.nan]).astype(dtype)
             * unit_registry.Pa
         )
         ds = xr.Dataset({"a": ("x", array1), "b": ("x", array2)})
@@ -4379,16 +4355,16 @@ class TestDataset:
     )
     def test_isin(self, unit, dtype):
         array1 = (
-            create_nan_array([1.4, np.nan, 2.3, np.nan, np.nan, 9.1], dtype)
+            np.array([1.4, np.nan, 2.3, np.nan, np.nan, 9.1]).astype(dtype)
             * unit_registry.m
         )
         array2 = (
-            create_nan_array([4.3, 9.8, 7.5, np.nan, 8.2, np.nan], dtype)
+            np.array([4.3, 9.8, 7.5, np.nan, 8.2, np.nan]).astype(dtype)
             * unit_registry.m
         )
         ds = xr.Dataset({"a": ("x", array1), "b": ("x", array2)})
 
-        raw_values = create_nan_array([1.4, np.nan, 2.3], dtype)
+        raw_values = np.array([1.4, np.nan, 2.3]).astype(dtype)
         values = raw_values * unit
 
         converted_values = (
@@ -4440,7 +4416,7 @@ class TestDataset:
             "replacing_array": {"cond": condition, "other": other},
             "dropping": {"cond": condition, "drop": True},
         }
-        kwargs = variant_kwargs[variant]
+        kwargs = variant_kwargs.get(variant)
         if variant not in ("masking", "dropping") and error is not None:
             with pytest.raises(error):
                 ds.where(**kwargs)
@@ -4464,11 +4440,11 @@ class TestDataset:
     @pytest.mark.xfail(reason="interpolate_na uses numpy.vectorize")
     def test_interpolate_na(self, dtype):
         array1 = (
-            create_nan_array([1.4, np.nan, 2.3, np.nan, np.nan, 9.1], dtype)
+            np.array([1.4, np.nan, 2.3, np.nan, np.nan, 9.1]).astype(dtype)
             * unit_registry.degK
         )
         array2 = (
-            create_nan_array([4.3, 9.8, 7.5, np.nan, 8.2, np.nan], dtype)
+            np.array([4.3, 9.8, 7.5, np.nan, 8.2, np.nan]).astype(dtype)
             * unit_registry.Pa
         )
         ds = xr.Dataset({"a": ("x", array1), "b": ("x", array2)})
@@ -4510,13 +4486,13 @@ class TestDataset:
             "data": (unit_registry.m, unit, 1, 1),
             "dims": (1, 1, unit_registry.m, unit),
         }
-        data_unit, other_data_unit, dims_unit, other_dims_unit = variants[variant]
+        data_unit, other_data_unit, dims_unit, other_dims_unit = variants.get(variant)
 
         array1 = (
-            create_nan_array([1.4, np.nan, 2.3, np.nan, np.nan, 9.1], dtype) * data_unit
+            np.array([1.4, np.nan, 2.3, np.nan, np.nan, 9.1]).astype(dtype) * data_unit
         )
         array2 = (
-            create_nan_array([4.3, 9.8, 7.5, np.nan, 8.2, np.nan], dtype) * data_unit
+            np.array([4.3, 9.8, 7.5, np.nan, 8.2, np.nan]).astype(dtype) * data_unit
         )
         x = np.arange(len(array1)) * dims_unit
         ds = xr.Dataset(
@@ -4590,7 +4566,8 @@ class TestDataset:
             "dims": (1, unit_registry.m, 1),
             "coords": (1, 1, unit_registry.m),
         }
-        data_unit, dim_unit, coord_unit = variants[variant]
+        data_unit, dim_unit, coord_unit = variants.get(variant)
+
         a = array1 * data_unit
         b = array2 * data_unit
         x = coord * dim_unit
@@ -4607,7 +4584,7 @@ class TestDataset:
             "dims": (1, unit, 1),
             "coords": (1, 1, unit),
         }
-        other_data_unit, other_dim_unit, other_coord_unit = other_variants[variant]
+        other_data_unit, other_dim_unit, other_coord_unit = other_variants.get(variant)
 
         other_units = {
             "a": other_data_unit,
@@ -4665,7 +4642,7 @@ class TestDataset:
             "data": ((unit_registry.m, unit), (1, 1)),
             "dims": ((1, 1), (unit_registry.m, unit)),
         }
-        (data_unit1, data_unit2), (dim_unit1, dim_unit2) = variants[variant]
+        (data_unit1, data_unit2), (dim_unit1, dim_unit2) = variants.get(variant)
 
         array1 = np.linspace(1, 2, 2 * 1).reshape(2, 1).astype(dtype) * data_unit1
         array2 = np.linspace(0, 1, 2 * 3).reshape(2, 3).astype(dtype) * data_unit2
@@ -4757,7 +4734,7 @@ class TestDataset:
             "data": (unit_registry.m, 1),
             "dims": (1, unit_registry.m),
         }
-        data_unit, dim_unit = variants[variant]
+        data_unit, dim_unit = variants.get(variant)
 
         array1 = np.linspace(0, 10, 5 * 10).reshape(5, 10).astype(dtype) * data_unit
         array2 = (
@@ -5062,7 +5039,7 @@ class TestDataset:
             "dims": ((1, 1), unit_registry.m, 1),
             "coords": ((1, 1), 1, unit_registry.m),
         }
-        (unit_a, unit_b), dim_unit, coord_unit = variants[variant]
+        (unit_a, unit_b), dim_unit, coord_unit = variants.get(variant)
 
         array1 = np.linspace(1, 2, 10 * 5).reshape(10, 5) * unit_a
         array2 = np.linspace(1, 2, 10 * 8).reshape(10, 8) * unit_b
@@ -5103,7 +5080,7 @@ class TestDataset:
     )
     def test_squeeze(self, shape, dim, dtype):
         names = "xyzt"
-        dim_lengths = dict(zip(names, shape, strict=False))
+        dim_lengths = dict(zip(names, shape))
         array1 = (
             np.linspace(0, 1, 10 * 20).astype(dtype).reshape(shape) * unit_registry.degK
         )
@@ -5144,7 +5121,7 @@ class TestDataset:
             "data": (unit_registry.m, 1),
             "coords": (1, unit_registry.m),
         }
-        data_unit, coord_unit = variants[variant]
+        data_unit, coord_unit = variants.get(variant)
 
         array1 = np.linspace(-1, 0, 10).astype(dtype) * data_unit
         array2 = np.linspace(0, 1, 10).astype(dtype) * data_unit
@@ -5217,7 +5194,7 @@ class TestDataset:
             "data": (unit_registry.m, 1),
             "coords": (1, unit_registry.m),
         }
-        data_unit, coord_unit = variants[variant]
+        data_unit, coord_unit = variants.get(variant)
 
         array1 = np.linspace(-1, 0, 10).astype(dtype) * data_unit
         array2 = np.linspace(0, 1, 10).astype(dtype) * data_unit
@@ -5280,7 +5257,6 @@ class TestDataset:
         assert_units_equal(expected, actual)
         assert_equal(expected, actual)
 
-    @pytest.mark.parametrize("compute_backend", ["numbagg", None], indirect=True)
     @pytest.mark.parametrize(
         "func",
         (
@@ -5303,13 +5279,13 @@ class TestDataset:
             "coords",
         ),
     )
-    def test_computation(self, func, variant, dtype, compute_backend):
+    def test_computation(self, func, variant, dtype):
         variants = {
             "data": ((unit_registry.degK, unit_registry.Pa), 1, 1),
             "dims": ((1, 1), unit_registry.m, 1),
             "coords": ((1, 1), 1, unit_registry.m),
         }
-        (unit1, unit2), dim_unit, coord_unit = variants[variant]
+        (unit1, unit2), dim_unit, coord_unit = variants.get(variant)
 
         array1 = np.linspace(-5, 5, 4 * 5).reshape(4, 5).astype(dtype) * unit1
         array2 = np.linspace(10, 20, 4 * 3).reshape(4, 3).astype(dtype) * unit2
@@ -5368,7 +5344,7 @@ class TestDataset:
             "dims": ((1, 1), unit_registry.m, 1),
             "coords": ((1, 1), 1, unit_registry.m),
         }
-        (unit1, unit2), dim_unit, coord_unit = variants[variant]
+        (unit1, unit2), dim_unit, coord_unit = variants.get(variant)
 
         array1 = np.linspace(-5, 5, 4 * 5).reshape(4, 5).astype(dtype) * unit1
         array2 = np.linspace(10, 20, 4 * 3).reshape(4, 3).astype(dtype) * unit2
@@ -5386,7 +5362,7 @@ class TestDataset:
         # Doesn't work with flox because pint doesn't implement
         # ufunc.reduceat or np.bincount
         #  kwargs = {"engine": "numpy"} if "groupby" in func.name else {}
-        kwargs: dict[str, Any] = {}
+        kwargs = {}
         expected = attach_units(func(strip_units(ds)).mean(*args, **kwargs), units)
         actual = func(ds).mean(*args, **kwargs)
 
@@ -5410,12 +5386,12 @@ class TestDataset:
             "dims": ((1, 1), unit_registry.m, 1),
             "coords": ((1, 1), 1, unit_registry.m),
         }
-        (unit1, unit2), dim_unit, coord_unit = variants[variant]
+        (unit1, unit2), dim_unit, coord_unit = variants.get(variant)
 
         array1 = np.linspace(-5, 5, 10 * 5).reshape(10, 5).astype(dtype) * unit1
         array2 = np.linspace(10, 20, 10 * 8).reshape(10, 8).astype(dtype) * unit2
 
-        t = xr.date_range("10-09-2010", periods=array1.shape[0], freq="YE")
+        t = pd.date_range("10-09-2010", periods=array1.shape[0], freq="1y")
         y = np.arange(5) * dim_unit
         z = np.arange(8) * dim_unit
 
@@ -5427,7 +5403,7 @@ class TestDataset:
         )
         units = extract_units(ds)
 
-        func = method("resample", time="6ME")
+        func = method("resample", time="6m")
 
         expected = attach_units(func(strip_units(ds)).mean(), units)
         actual = func(ds).mean()
@@ -5435,7 +5411,6 @@ class TestDataset:
         assert_units_equal(expected, actual)
         assert_equal(expected, actual)
 
-    @pytest.mark.parametrize("compute_backend", ["numbagg", None], indirect=True)
     @pytest.mark.parametrize(
         "func",
         (
@@ -5457,13 +5432,13 @@ class TestDataset:
             "coords",
         ),
     )
-    def test_grouped_operations(self, func, variant, dtype, compute_backend):
+    def test_grouped_operations(self, func, variant, dtype):
         variants = {
             "data": ((unit_registry.degK, unit_registry.Pa), 1, 1),
             "dims": ((1, 1), unit_registry.m, 1),
             "coords": ((1, 1), 1, unit_registry.m),
         }
-        (unit1, unit2), dim_unit, coord_unit = variants[variant]
+        (unit1, unit2), dim_unit, coord_unit = variants.get(variant)
 
         array1 = np.linspace(-5, 5, 5 * 4).reshape(5, 4).astype(dtype) * unit1
         array2 = np.linspace(10, 20, 5 * 4 * 3).reshape(5, 4, 3).astype(dtype) * unit2
@@ -5485,9 +5460,9 @@ class TestDataset:
             name: strip_units(value) for name, value in func.kwargs.items()
         }
         expected = attach_units(
-            func(strip_units(ds).groupby("y", squeeze=False), **stripped_kwargs), units
+            func(strip_units(ds).groupby("y"), **stripped_kwargs), units
         )
-        actual = func(ds.groupby("y", squeeze=False))
+        actual = func(ds.groupby("y"))
 
         assert_units_equal(expected, actual)
         assert_equal(expected, actual)
@@ -5537,7 +5512,7 @@ class TestDataset:
             "dims": ((1, 1, 1), unit_registry.m, 1),
             "coords": ((1, 1, 1), 1, unit_registry.m),
         }
-        (unit1, unit2, unit3), dim_unit, coord_unit = variants[variant]
+        (unit1, unit2, unit3), dim_unit, coord_unit = variants.get(variant)
 
         array1 = np.linspace(-5, 5, 5 * 4).reshape(5, 4).astype(dtype) * unit1
         array2 = np.linspace(10, 20, 5 * 4 * 3).reshape(5, 4, 3).astype(dtype) * unit2
@@ -5601,9 +5576,6 @@ class TestDataset:
             "coords",
         ),
     )
-    @pytest.mark.filterwarnings(
-        "ignore:.*the default value for compat will change:FutureWarning"
-    )
     def test_merge(self, variant, unit, error, dtype):
         left_variants = {
             "data": (unit_registry.m, 1, 1),
@@ -5611,14 +5583,14 @@ class TestDataset:
             "coords": (1, 1, unit_registry.m),
         }
 
-        left_data_unit, left_dim_unit, left_coord_unit = left_variants[variant]
+        left_data_unit, left_dim_unit, left_coord_unit = left_variants.get(variant)
 
         right_variants = {
             "data": (unit, 1, 1),
             "dims": (1, unit, 1),
             "coords": (1, 1, unit),
         }
-        right_data_unit, right_dim_unit, right_coord_unit = right_variants[variant]
+        right_data_unit, right_dim_unit, right_coord_unit = right_variants.get(variant)
 
         left_array = np.arange(10).astype(dtype) * left_data_unit
         right_array = np.arange(-5, 5).astype(dtype) * right_data_unit
@@ -5642,15 +5614,13 @@ class TestDataset:
 
         if error is not None:
             with pytest.raises(error):
-                left.merge(right, compat="no_conflicts", join="outer")
+                left.merge(right)
 
             return
 
         converted = convert_units(right, units)
-        expected = attach_units(
-            strip_units(left).merge(strip_units(converted), join="outer"), units
-        )
-        actual = left.merge(right, join="outer")
+        expected = attach_units(strip_units(left).merge(strip_units(converted)), units)
+        actual = left.merge(right)
 
         assert_units_equal(expected, actual)
         assert_equal(expected, actual)
@@ -5662,16 +5632,16 @@ class TestPintWrappingDask:
         import dask.array
 
         d = dask.array.array([1, 2, 3])
-        q = unit_registry.Quantity(d, units="m")
+        q = pint.Quantity(d, units="m")
         da = xr.DataArray(q, dims="x")
 
         actual = da.mean().compute()
         actual.name = None
-        expected = xr.DataArray(unit_registry.Quantity(np.array(2.0), units="m"))
+        expected = xr.DataArray(pint.Quantity(np.array(2.0), units="m"))
 
         assert_units_equal(expected, actual)
         # Don't use isinstance b/c we don't want to allow subclasses through
-        assert type(expected.data) is type(actual.data)
+        assert type(expected.data) == type(actual.data)  # noqa
 
 
 @requires_matplotlib
@@ -5720,7 +5690,7 @@ class TestPlots(PlotTestCase):
             ),
             dims=("a", "b"),
         )
-        arr.sel(a=5).plot(marker="o")  # type: ignore[call-arg]
+        arr.sel(a=5).plot(marker="o")
 
         assert plt.gca().get_title() == "a = 5 [meter]"
 
@@ -5745,14 +5715,14 @@ class TestPlots(PlotTestCase):
             ),
             dims=("x", "y"),
         )
-        arr.isel(x=0).plot(marker="o")  # type: ignore[call-arg]
+        arr.isel(x=0).plot(marker="o")
         assert plt.gca().get_title() == "a = 5 [meter]"
 
     def test_units_in_2d_plot_colorbar_label(self):
         arr = np.ones((2, 3)) * unit_registry.Pa
         da = xr.DataArray(data=arr, dims=["x", "y"], name="pressure")
 
-        _fig, (ax, cax) = plt.subplots(1, 2)
+        fig, (ax, cax) = plt.subplots(1, 2)
         ax = da.plot.contourf(ax=ax, cbar_ax=cax, add_colorbar=True)
 
         assert cax.get_ylabel() == "pressure [pascal]"
@@ -5761,7 +5731,7 @@ class TestPlots(PlotTestCase):
         arr = np.ones((2, 3)) * unit_registry.Pa
         da = xr.DataArray(data=arr, dims=["x", "y"], name="pressure")
 
-        _fig, (_ax, _cax) = plt.subplots(1, 2)
+        fig, (ax, cax) = plt.subplots(1, 2)
         fgrid = da.plot.line(x="x", col="y")
 
         assert fgrid.axs[0, 0].get_ylabel() == "pressure [pascal]"
@@ -5776,7 +5746,7 @@ class TestPlots(PlotTestCase):
         arr = np.ones((2, 3, 4)) * unit_registry.Pa
         da = xr.DataArray(data=arr, dims=["x", "y", "z"], name="pressure")
 
-        _fig, (_ax1, _ax2, _ax3, _cax) = plt.subplots(1, 4)
+        fig, (ax1, ax2, ax3, cax) = plt.subplots(1, 4)
         fgrid = da.plot.contourf(x="x", y="y", col="z")
 
-        assert fgrid.cbar.ax.get_ylabel() == "pressure [pascal]"  # type: ignore[union-attr]
+        assert fgrid.cbar.ax.get_ylabel() == "pressure [pascal]"

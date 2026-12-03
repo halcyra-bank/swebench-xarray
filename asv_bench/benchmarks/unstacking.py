@@ -8,7 +8,7 @@ from . import requires_dask, requires_sparse
 
 class Unstacking:
     def setup(self):
-        data = np.random.default_rng(0).random((250, 500))
+        data = np.random.RandomState(0).randn(250, 500)
         self.da_full = xr.DataArray(data, dims=list("ab")).stack(flat_dim=[...])
         self.da_missing = self.da_full[:-1]
         self.df_missing = self.da_missing.to_pandas()
@@ -21,27 +21,6 @@ class Unstacking:
 
     def time_unstack_pandas_slow(self):
         self.df_missing.unstack()
-
-
-class UnstackingExtraDim:
-    def setup(self):
-        # large enough that index-sized temporaries and copying the data both
-        # show up in the peak memory
-        data = np.random.default_rng(0).random((2000, 2000, 4), dtype=np.float32)
-        self.da_full = xr.DataArray(data, dims=list("abc")).stack(flat_dim=["a", "b"])
-        self.da_missing = self.da_full[..., :-1]
-
-    def time_unstack_fast(self):
-        self.da_full.unstack("flat_dim")
-
-    def time_unstack_slow(self):
-        self.da_missing.unstack("flat_dim")
-
-    def peakmem_unstack_fast(self):
-        self.da_full.unstack("flat_dim")
-
-    def peakmem_unstack_slow(self):
-        self.da_missing.unstack("flat_dim")
 
 
 class UnstackingDask(Unstacking):
@@ -81,5 +60,5 @@ class UnstackingSparse(Unstacking):
     def peakmem_unstack_to_sparse_3d(self):
         self.da_eye_3d.unstack(sparse=True)
 
-    # pandas does not support sparse arrays, don't time an empty function
-    time_unstack_pandas_slow = None
+    def time_unstack_pandas_slow(self):
+        pass
