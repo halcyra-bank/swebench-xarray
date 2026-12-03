@@ -1,27 +1,12 @@
-from __future__ import annotations
-
-import datetime
-import re
+from datetime import datetime
 from itertools import product
 
 import numpy as np
-import pandas as pd
 import pytest
-import pytz
 
-from xarray import (
-    DataArray,
-    Dataset,
-    DataTree,
-    MergeError,
-    combine_by_coords,
-    combine_nested,
-    concat,
-    merge,
-    set_options,
-)
+from xarray import DataArray, Dataset, combine_by_coords, combine_nested, concat
 from xarray.core import dtypes
-from xarray.structure.combine import (
+from xarray.core.combine import (
     _check_shape_tile_ids,
     _combine_all_along_first_dim,
     _combine_nd,
@@ -29,13 +14,14 @@ from xarray.structure.combine import (
     _infer_concat_order_from_positions,
     _new_tile_id,
 )
-from xarray.tests import assert_equal, assert_identical, requires_cftime
-from xarray.tests.test_dataset import create_test_data
+
+from . import assert_equal, assert_identical, raises_regex, requires_cftime
+from .test_dataset import create_test_data
 
 
-def assert_combined_tile_ids_equal(dict1: dict, dict2: dict) -> None:
+def assert_combined_tile_ids_equal(dict1, dict2):
     assert len(dict1) == len(dict2)
-    for k in dict1.keys():
+    for k, v in dict1.items():
         assert k in dict2.keys()
         assert_equal(dict1[k], dict2[k])
 
@@ -46,9 +32,7 @@ class TestTileIDsFromNestedList:
         input = [ds(0), ds(1)]
 
         expected = {(0,): ds(0), (1,): ds(1)}
-        actual: dict[tuple[int, ...], Dataset] = _infer_concat_order_from_positions(
-            input
-        )
+        actual = _infer_concat_order_from_positions(input)
         assert_combined_tile_ids_equal(expected, actual)
 
     def test_2d(self):
@@ -63,9 +47,7 @@ class TestTileIDsFromNestedList:
             (2, 0): ds(4),
             (2, 1): ds(5),
         }
-        actual: dict[tuple[int, ...], Dataset] = _infer_concat_order_from_positions(
-            input
-        )
+        actual = _infer_concat_order_from_positions(input)
         assert_combined_tile_ids_equal(expected, actual)
 
     def test_3d(self):
@@ -89,9 +71,7 @@ class TestTileIDsFromNestedList:
             (1, 2, 0): ds(10),
             (1, 2, 1): ds(11),
         }
-        actual: dict[tuple[int, ...], Dataset] = _infer_concat_order_from_positions(
-            input
-        )
+        actual = _infer_concat_order_from_positions(input)
         assert_combined_tile_ids_equal(expected, actual)
 
     def test_single_dataset(self):
@@ -99,9 +79,7 @@ class TestTileIDsFromNestedList:
         input = [ds]
 
         expected = {(0,): ds}
-        actual: dict[tuple[int, ...], Dataset] = _infer_concat_order_from_positions(
-            input
-        )
+        actual = _infer_concat_order_from_positions(input)
         assert_combined_tile_ids_equal(expected, actual)
 
     def test_redundant_nesting(self):
@@ -109,30 +87,24 @@ class TestTileIDsFromNestedList:
         input = [[ds(0)], [ds(1)]]
 
         expected = {(0, 0): ds(0), (1, 0): ds(1)}
-        actual: dict[tuple[int, ...], Dataset] = _infer_concat_order_from_positions(
-            input
-        )
+        actual = _infer_concat_order_from_positions(input)
         assert_combined_tile_ids_equal(expected, actual)
 
     def test_ignore_empty_list(self):
         ds = create_test_data(0)
-        input: list = [ds, []]
+        input = [ds, []]
         expected = {(0,): ds}
-        actual: dict[tuple[int, ...], Dataset] = _infer_concat_order_from_positions(
-            input
-        )
+        actual = _infer_concat_order_from_positions(input)
         assert_combined_tile_ids_equal(expected, actual)
 
     def test_uneven_depth_input(self):
         # Auto_combine won't work on ragged input
         # but this is just to increase test coverage
         ds = create_test_data
-        input: list = [ds(0), [ds(1), ds(2)]]
+        input = [ds(0), [ds(1), ds(2)]]
 
         expected = {(0,): ds(0), (1, 0): ds(1), (1, 1): ds(2)}
-        actual: dict[tuple[int, ...], Dataset] = _infer_concat_order_from_positions(
-            input
-        )
+        actual = _infer_concat_order_from_positions(input)
         assert_combined_tile_ids_equal(expected, actual)
 
     def test_uneven_length_input(self):
@@ -142,9 +114,7 @@ class TestTileIDsFromNestedList:
         input = [[ds(0)], [ds(1), ds(2)]]
 
         expected = {(0, 0): ds(0), (1, 0): ds(1), (1, 1): ds(2)}
-        actual: dict[tuple[int, ...], Dataset] = _infer_concat_order_from_positions(
-            input
-        )
+        actual = _infer_concat_order_from_positions(input)
         assert_combined_tile_ids_equal(expected, actual)
 
     def test_infer_from_datasets(self):
@@ -152,9 +122,7 @@ class TestTileIDsFromNestedList:
         input = [ds(0), ds(1)]
 
         expected = {(0,): ds(0), (1,): ds(1)}
-        actual: dict[tuple[int, ...], Dataset] = _infer_concat_order_from_positions(
-            input
-        )
+        actual = _infer_concat_order_from_positions(input)
         assert_combined_tile_ids_equal(expected, actual)
 
 
@@ -193,15 +161,15 @@ class TestTileIDsFromCoords:
     def test_no_dimension_coords(self):
         ds0 = Dataset({"foo": ("x", [0, 1])})
         ds1 = Dataset({"foo": ("x", [2, 3])})
-        with pytest.raises(ValueError, match=r"Could not find any dimension"):
+        with raises_regex(ValueError, "Could not find any dimension"):
             _infer_concat_order_from_coords([ds1, ds0])
 
     def test_coord_not_monotonic(self):
         ds0 = Dataset({"x": [0, 1]})
         ds1 = Dataset({"x": [3, 2]})
-        with pytest.raises(
+        with raises_regex(
             ValueError,
-            match=r"Coordinate variable x is neither monotonically increasing nor",
+            "Coordinate variable x is neither monotonically increasing nor",
         ):
             _infer_concat_order_from_coords([ds1, ds0])
 
@@ -252,12 +220,8 @@ class TestTileIDsFromCoords:
         assert concat_dims == ["simulation"]
 
     def test_datetime_coords(self):
-        ds0 = Dataset(
-            {"time": np.array(["2000-03-06", "2000-03-07"], dtype="datetime64[ns]")}
-        )
-        ds1 = Dataset(
-            {"time": np.array(["1999-01-01", "1999-02-04"], dtype="datetime64[ns]")}
-        )
+        ds0 = Dataset({"time": [datetime(2000, 3, 6), datetime(2001, 3, 7)]})
+        ds1 = Dataset({"time": [datetime(1999, 1, 1), datetime(1999, 2, 4)]})
 
         expected = {(0,): ds1, (1,): ds0}
         actual, concat_dims = _infer_concat_order_from_coords([ds0, ds1])
@@ -273,10 +237,7 @@ def create_combined_ids():
 def _create_combined_ids(shape):
     tile_ids = _create_tile_ids(shape)
     nums = range(len(tile_ids))
-    return {
-        tile_id: create_test_data(num)
-        for tile_id, num in zip(tile_ids, nums, strict=True)
-    }
+    return {tile_id: create_test_data(num) for tile_id, num in zip(tile_ids, nums)}
 
 
 def _create_tile_ids(shape):
@@ -303,10 +264,8 @@ class TestNewTileIDs:
 
 
 class TestCombineND:
-    @pytest.mark.parametrize(
-        "concat_dim, kwargs", [("dim1", {}), ("new_dim", {"data_vars": "all"})]
-    )
-    def test_concat_once(self, create_combined_ids, concat_dim, kwargs):
+    @pytest.mark.parametrize("concat_dim", ["dim1", "new_dim"])
+    def test_concat_once(self, create_combined_ids, concat_dim):
         shape = (2,)
         combined_ids = create_combined_ids(shape)
         ds = create_test_data
@@ -316,12 +275,9 @@ class TestCombineND:
             data_vars="all",
             coords="different",
             compat="no_conflicts",
-            fill_value=dtypes.NA,
-            join="outer",
-            combine_attrs="drop",
         )
 
-        expected_ds = concat([ds(0), ds(1)], dim=concat_dim, **kwargs)
+        expected_ds = concat([ds(0), ds(1)], dim=concat_dim)
         assert_combined_tile_ids_equal(result, {(): expected_ds})
 
     def test_concat_only_first_dim(self, create_combined_ids):
@@ -333,9 +289,6 @@ class TestCombineND:
             data_vars="all",
             coords="different",
             compat="no_conflicts",
-            fill_value=dtypes.NA,
-            join="outer",
-            combine_attrs="drop",
         )
 
         ds = create_test_data
@@ -347,28 +300,17 @@ class TestCombineND:
 
         assert_combined_tile_ids_equal(result, expected)
 
-    @pytest.mark.parametrize(
-        "concat_dim, kwargs", [("dim1", {}), ("new_dim", {"data_vars": "all"})]
-    )
-    def test_concat_twice(self, create_combined_ids, concat_dim, kwargs):
+    @pytest.mark.parametrize("concat_dim", ["dim1", "new_dim"])
+    def test_concat_twice(self, create_combined_ids, concat_dim):
         shape = (2, 3)
         combined_ids = create_combined_ids(shape)
-        result = _combine_nd(
-            combined_ids,
-            concat_dims=["dim1", concat_dim],
-            data_vars="all",
-            coords="different",
-            compat="no_conflicts",
-            fill_value=dtypes.NA,
-            join="outer",
-            combine_attrs="drop",
-        )
+        result = _combine_nd(combined_ids, concat_dims=["dim1", concat_dim])
 
         ds = create_test_data
         partway1 = concat([ds(0), ds(3)], dim="dim1")
         partway2 = concat([ds(1), ds(4)], dim="dim1")
         partway3 = concat([ds(2), ds(5)], dim="dim1")
-        expected = concat([partway1, partway2, partway3], **kwargs, dim=concat_dim)
+        expected = concat([partway1, partway2, partway3], dim=concat_dim)
 
         assert_equal(result, expected)
 
@@ -377,17 +319,13 @@ class TestCheckShapeTileIDs:
     def test_check_depths(self):
         ds = create_test_data(0)
         combined_tile_ids = {(0,): ds, (0, 1): ds}
-        with pytest.raises(
-            ValueError, match=r"sub-lists do not have consistent depths"
-        ):
+        with raises_regex(ValueError, "sub-lists do not have consistent depths"):
             _check_shape_tile_ids(combined_tile_ids)
 
     def test_check_lengths(self):
         ds = create_test_data(0)
         combined_tile_ids = {(0, 0): ds, (0, 1): ds, (0, 2): ds, (1, 0): ds, (1, 1): ds}
-        with pytest.raises(
-            ValueError, match=r"sub-lists do not have consistent lengths"
-        ):
+        with raises_regex(ValueError, "sub-lists do not have consistent lengths"):
             _check_shape_tile_ids(combined_tile_ids)
 
 
@@ -441,7 +379,7 @@ class TestNestedCombine:
 
     def test_combine_nested_join_exact(self):
         objs = [Dataset({"x": [0], "y": [0]}), Dataset({"x": [1], "y": [1]})]
-        with pytest.raises(ValueError, match=r"cannot align.*join.*exact"):
+        with raises_regex(ValueError, "indexes along dimension"):
             combine_nested(objs, concat_dim="x", join="exact")
 
     def test_empty_input(self):
@@ -460,7 +398,7 @@ class TestNestedCombine:
             Dataset({"a": ("x", [20]), "x": [0]}),
         ]
         expected = Dataset({"a": (("t", "x"), [[10], [20]]), "x": [0]})
-        actual = combine_nested(objs, data_vars="all", concat_dim="t")
+        actual = combine_nested(objs, concat_dim="t")
         assert_identical(expected, actual)
 
         # Same but with a DataArray as new dim, see GH #1988 and #2647
@@ -468,60 +406,42 @@ class TestNestedCombine:
         expected = Dataset(
             {"a": (("baz", "x"), [[10], [20]]), "x": [0], "baz": [100, 150]}
         )
-        actual = combine_nested(objs, data_vars="all", concat_dim=dim)
+        actual = combine_nested(objs, concat_dim=dim)
         assert_identical(expected, actual)
 
-    def test_nested_merge_with_self(self):
+    def test_nested_merge(self):
         data = Dataset({"x": 0})
         actual = combine_nested([data, data, data], concat_dim=None)
         assert_identical(data, actual)
 
-    def test_nested_merge_with_overlapping_values(self):
         ds1 = Dataset({"a": ("x", [1, 2]), "x": [0, 1]})
         ds2 = Dataset({"a": ("x", [2, 3]), "x": [1, 2]})
         expected = Dataset({"a": ("x", [1, 2, 3]), "x": [0, 1, 2]})
-        with pytest.warns(
-            FutureWarning,
-            match="will change from compat='no_conflicts' to compat='override'",
-        ):
-            actual = combine_nested([ds1, ds2], join="outer", concat_dim=None)
+        actual = combine_nested([ds1, ds2], concat_dim=None)
         assert_identical(expected, actual)
-        actual = combine_nested(
-            [ds1, ds2], join="outer", compat="no_conflicts", concat_dim=None
-        )
-        assert_identical(expected, actual)
-        actual = combine_nested(
-            [ds1, ds2], join="outer", compat="no_conflicts", concat_dim=[None]
-        )
+        actual = combine_nested([ds1, ds2], concat_dim=[None])
         assert_identical(expected, actual)
 
-    def test_nested_merge_with_nan_no_conflicts(self):
         tmp1 = Dataset({"x": 0})
         tmp2 = Dataset({"x": np.nan})
-        actual = combine_nested([tmp1, tmp2], compat="no_conflicts", concat_dim=None)
+        actual = combine_nested([tmp1, tmp2], concat_dim=None)
         assert_identical(tmp1, actual)
-        with pytest.warns(
-            FutureWarning,
-            match="will change from compat='no_conflicts' to compat='override'",
-        ):
-            combine_nested([tmp1, tmp2], concat_dim=None)
-        actual = combine_nested([tmp1, tmp2], compat="no_conflicts", concat_dim=[None])
+        actual = combine_nested([tmp1, tmp2], concat_dim=[None])
         assert_identical(tmp1, actual)
 
-    def test_nested_merge_with_concat_dim_explicitly_provided(self):
+        # Single object, with a concat_dim explicitly provided
         # Test the issue reported in GH #1988
         objs = [Dataset({"x": 0, "y": 1})]
         dim = DataArray([100], name="baz", dims="baz")
-        actual = combine_nested(objs, concat_dim=[dim], data_vars="all")
+        actual = combine_nested(objs, concat_dim=[dim])
         expected = Dataset({"x": ("baz", [0]), "y": ("baz", [1])}, {"baz": [100]})
         assert_identical(expected, actual)
 
-    def test_nested_merge_with_non_scalars(self):
         # Just making sure that auto_combine is doing what is
         # expected for non-scalar values, too.
         objs = [Dataset({"x": ("z", [0, 1]), "y": ("z", [1, 2])})]
         dim = DataArray([100], name="baz", dims="baz")
-        actual = combine_nested(objs, concat_dim=[dim], data_vars="all")
+        actual = combine_nested(objs, concat_dim=[dim])
         expected = Dataset(
             {"x": (("baz", "z"), [[0, 1]]), "y": (("baz", "z"), [[1, 2]])},
             {"baz": [100]},
@@ -538,7 +458,8 @@ class TestNestedCombine:
         assert_identical(expected, actual)
 
     def test_concat_name_symmetry(self):
-        """Inspired by the discussion on GH issue #2777."""
+        """Inspired by the discussion on GH issue #2777"""
+
         da1 = DataArray(name="a", data=[[0]], dims=["x", "y"])
         da2 = DataArray(name="b", data=[[1]], dims=["x", "y"])
         da3 = DataArray(name="a", data=[[2]], dims=["x", "y"])
@@ -550,8 +471,7 @@ class TestNestedCombine:
         assert_identical(x_first, y_first)
 
     def test_concat_one_dim_merge_another(self):
-        data = create_test_data(add_attrs=False)
-
+        data = create_test_data()
         data1 = data.copy(deep=True)
         data2 = data.copy(deep=True)
 
@@ -570,23 +490,19 @@ class TestNestedCombine:
         partway1 = concat([ds(0), ds(3)], dim="dim1")
         partway2 = concat([ds(1), ds(4)], dim="dim1")
         partway3 = concat([ds(2), ds(5)], dim="dim1")
-        expected = concat([partway1, partway2, partway3], data_vars="all", dim="dim2")
+        expected = concat([partway1, partway2, partway3], dim="dim2")
 
         datasets = [[ds(0), ds(1), ds(2)], [ds(3), ds(4), ds(5)]]
-        result = combine_nested(
-            datasets,
-            data_vars="all",
-            concat_dim=["dim1", "dim2"],
-        )
+        result = combine_nested(datasets, concat_dim=["dim1", "dim2"])
         assert_equal(result, expected)
 
     def test_auto_combine_2d_combine_attrs_kwarg(self):
-        ds = lambda x: create_test_data(x, add_attrs=False)
+        ds = create_test_data
 
         partway1 = concat([ds(0), ds(3)], dim="dim1")
         partway2 = concat([ds(1), ds(4)], dim="dim1")
         partway3 = concat([ds(2), ds(5)], dim="dim1")
-        expected = concat([partway1, partway2, partway3], data_vars="all", dim="dim2")
+        expected = concat([partway1, partway2, partway3], dim="dim2")
 
         expected_dict = {}
         expected_dict["drop"] = expected.copy(deep=True)
@@ -602,9 +518,6 @@ class TestNestedCombine:
         }
         expected_dict["override"] = expected.copy(deep=True)
         expected_dict["override"].attrs = {"a": 1}
-        f = lambda attrs, context: attrs[0]
-        expected_dict[f] = expected.copy(deep=True)  # type: ignore[index]
-        expected_dict[f].attrs = f([{"a": 1}], None)  # type: ignore[index]
 
         datasets = [[ds(0), ds(1), ds(2)], [ds(3), ds(4), ds(5)]]
 
@@ -615,22 +528,16 @@ class TestNestedCombine:
         datasets[1][1].attrs = {"a": 1, "e": 5}
         datasets[1][2].attrs = {"a": 1, "f": 6}
 
-        with pytest.raises(ValueError, match=r"combine_attrs='identical'"):
+        with raises_regex(ValueError, "combine_attrs='identical'"):
             result = combine_nested(
-                datasets,
-                concat_dim=["dim1", "dim2"],
-                data_vars="all",
-                combine_attrs="identical",
+                datasets, concat_dim=["dim1", "dim2"], combine_attrs="identical"
             )
 
-        for combine_attrs, expected in expected_dict.items():
+        for combine_attrs in expected_dict:
             result = combine_nested(
-                datasets,
-                concat_dim=["dim1", "dim2"],
-                data_vars="all",
-                combine_attrs=combine_attrs,
-            )  # type: ignore[call-overload]
-            assert_identical(result, expected)
+                datasets, concat_dim=["dim1", "dim2"], combine_attrs=combine_attrs
+            )
+            assert_identical(result, expected_dict[combine_attrs])
 
     def test_combine_nested_missing_data_new_dim(self):
         # Your data includes "time" and "station" dimensions, and each year's
@@ -642,26 +549,22 @@ class TestNestedCombine:
         expected = Dataset(
             {"a": (("t", "x"), [[np.nan, 2, 3], [1, 2, np.nan]])}, {"x": [0, 1, 2]}
         )
-        actual = combine_nested(datasets, data_vars="all", join="outer", concat_dim="t")
+        actual = combine_nested(datasets, concat_dim="t")
         assert_identical(expected, actual)
 
     def test_invalid_hypercube_input(self):
         ds = create_test_data
 
         datasets = [[ds(0), ds(1), ds(2)], [ds(3), ds(4)]]
-        with pytest.raises(
-            ValueError, match=r"sub-lists do not have consistent lengths"
-        ):
+        with raises_regex(ValueError, "sub-lists do not have consistent lengths"):
             combine_nested(datasets, concat_dim=["dim1", "dim2"])
 
-        datasets2: list = [[ds(0), ds(1)], [[ds(3), ds(4)]]]
-        with pytest.raises(
-            ValueError, match=r"sub-lists do not have consistent depths"
-        ):
-            combine_nested(datasets2, concat_dim=["dim1", "dim2"])
+        datasets = [[ds(0), ds(1)], [[ds(3), ds(4)]]]
+        with raises_regex(ValueError, "sub-lists do not have consistent depths"):
+            combine_nested(datasets, concat_dim=["dim1", "dim2"])
 
         datasets = [[ds(0), ds(1)], [ds(3), ds(4)]]
-        with pytest.raises(ValueError, match=r"concat_dims has length"):
+        with raises_regex(ValueError, "concat_dims has length"):
             combine_nested(datasets, concat_dim=["dim1"])
 
     def test_merge_one_dim_concat_another(self):
@@ -720,72 +623,11 @@ class TestNestedCombine:
             },
             {"x": [0, 1, 2]},
         )
-        actual = combine_nested(
-            datasets,
-            concat_dim="t",
-            data_vars="all",
-            join="outer",
-            fill_value=fill_value,
-        )
+        actual = combine_nested(datasets, concat_dim="t", fill_value=fill_value)
         assert_identical(expected, actual)
 
-    def test_combine_nested_unnamed_data_arrays(self):
-        unnamed_array = DataArray(data=[1.0, 2.0], coords={"x": [0, 1]}, dims="x")
 
-        actual = combine_nested([unnamed_array], concat_dim="x")
-        expected = unnamed_array
-        assert_identical(expected, actual)
-
-        unnamed_array1 = DataArray(data=[1.0, 2.0], coords={"x": [0, 1]}, dims="x")
-        unnamed_array2 = DataArray(data=[3.0, 4.0], coords={"x": [2, 3]}, dims="x")
-
-        actual = combine_nested([unnamed_array1, unnamed_array2], concat_dim="x")
-        expected = DataArray(
-            data=[1.0, 2.0, 3.0, 4.0], coords={"x": [0, 1, 2, 3]}, dims="x"
-        )
-        assert_identical(expected, actual)
-
-        da1 = DataArray(data=[[0.0]], coords={"x": [0], "y": [0]}, dims=["x", "y"])
-        da2 = DataArray(data=[[1.0]], coords={"x": [0], "y": [1]}, dims=["x", "y"])
-        da3 = DataArray(data=[[2.0]], coords={"x": [1], "y": [0]}, dims=["x", "y"])
-        da4 = DataArray(data=[[3.0]], coords={"x": [1], "y": [1]}, dims=["x", "y"])
-        objs = [[da1, da2], [da3, da4]]
-
-        expected = DataArray(
-            data=[[0.0, 1.0], [2.0, 3.0]],
-            coords={"x": [0, 1], "y": [0, 1]},
-            dims=["x", "y"],
-        )
-        actual = combine_nested(objs, concat_dim=["x", "y"])
-        assert_identical(expected, actual)
-
-    # TODO aijams - Determine if this test is appropriate.
-    def test_nested_combine_mixed_datasets_arrays(self):
-        objs = [
-            DataArray([0, 1], dims=("x"), coords=({"x": [0, 1]})),
-            Dataset({"x": [2, 3]}),
-        ]
-        with pytest.raises(
-            ValueError, match=r"Can't combine datasets with unnamed arrays."
-        ):
-            combine_nested(objs, "x")  # type: ignore[arg-type]
-
-    def test_nested_combine_mixed_datatrees_and_datasets(self):
-        objs = [DataTree.from_dict({"foo": 0}), Dataset({"foo": 1})]
-        with pytest.raises(
-            ValueError,
-            match=r"Can't combine a mix of DataTree and non-DataTree objects.",
-        ):
-            combine_nested(objs, concat_dim="x")  # type: ignore[arg-type]
-
-    def test_datatree(self):
-        objs = [DataTree.from_dict({"foo": 0}), DataTree.from_dict({"foo": 1})]
-        expected = DataTree.from_dict({"foo": ("x", [0, 1])})
-        actual = combine_nested(objs, concat_dim="x")
-        assert expected.identical(actual)
-
-
-class TestCombineDatasetsbyCoords:
+class TestCombineAuto:
     def test_combine_by_coords(self):
         objs = [Dataset({"x": [0]}), Dataset({"x": [1]})]
         actual = combine_by_coords(objs)
@@ -800,39 +642,30 @@ class TestCombineDatasetsbyCoords:
         expected = Dataset({"x": [0, 1, 2]})
         assert_identical(expected, actual)
 
-    def test_combine_by_coords_handles_non_sorted_variables(self):
         # ensure auto_combine handles non-sorted variables
         objs = [
             Dataset({"x": ("a", [0]), "y": ("a", [0]), "a": [0]}),
             Dataset({"x": ("a", [1]), "y": ("a", [1]), "a": [1]}),
         ]
-        actual = combine_by_coords(objs, join="outer")
+        actual = combine_by_coords(objs)
         expected = Dataset({"x": ("a", [0, 1]), "y": ("a", [0, 1]), "a": [0, 1]})
         assert_identical(expected, actual)
 
-    def test_combine_by_coords_multiple_variables(self):
         objs = [Dataset({"x": [0], "y": [0]}), Dataset({"y": [1], "x": [1]})]
-        actual = combine_by_coords(objs, join="outer")
+        actual = combine_by_coords(objs)
         expected = Dataset({"x": [0, 1], "y": [0, 1]})
         assert_equal(actual, expected)
 
-    def test_combine_by_coords_for_scalar_variables(self):
         objs = [Dataset({"x": 0}), Dataset({"x": 1})]
-        with pytest.raises(
-            ValueError, match=r"Could not find any dimension coordinates"
-        ):
+        with raises_regex(ValueError, "Could not find any dimension coordinates"):
             combine_by_coords(objs)
 
-    def test_combine_by_coords_requires_coord_or_index(self):
         objs = [Dataset({"x": [0], "y": [0]}), Dataset({"x": [0]})]
-        with pytest.raises(
-            ValueError,
-            match=r"Every dimension requires a corresponding 1D coordinate and index",
-        ):
+        with raises_regex(ValueError, "Every dimension needs a coordinate"):
             combine_by_coords(objs)
 
-    def test_empty_input(self):
-        assert_identical(Dataset(), combine_by_coords([]))
+        def test_empty_input(self):
+            assert_identical(Dataset(), combine_by_coords([]))
 
     @pytest.mark.parametrize(
         "join, expected",
@@ -850,7 +683,7 @@ class TestCombineDatasetsbyCoords:
 
     def test_combine_coords_join_exact(self):
         objs = [Dataset({"x": [0], "y": [0]}), Dataset({"x": [1], "y": [1]})]
-        with pytest.raises(ValueError, match=r"cannot align.*join.*exact.*"):
+        with raises_regex(ValueError, "indexes along dimension"):
             combine_nested(objs, concat_dim="x", join="exact")
 
     @pytest.mark.parametrize(
@@ -862,10 +695,6 @@ class TestCombineDatasetsbyCoords:
                 Dataset({"x": [0, 1], "y": [0, 1]}, attrs={"a": 1, "b": 2}),
             ),
             ("override", Dataset({"x": [0, 1], "y": [0, 1]}, attrs={"a": 1})),
-            (
-                lambda attrs, context: attrs[1],
-                Dataset({"x": [0, 1], "y": [0, 1]}, attrs={"a": 1, "b": 2}),
-            ),
         ],
     )
     def test_combine_coords_combine_attrs(self, combine_attrs, expected):
@@ -880,7 +709,7 @@ class TestCombineDatasetsbyCoords:
 
         if combine_attrs == "no_conflicts":
             objs[1].attrs["a"] = 2
-            with pytest.raises(ValueError, match=r"combine_attrs='no_conflicts'"):
+            with raises_regex(ValueError, "combine_attrs='no_conflicts'"):
                 actual = combine_nested(
                     objs, concat_dim="x", join="outer", combine_attrs=combine_attrs
                 )
@@ -898,7 +727,7 @@ class TestCombineDatasetsbyCoords:
 
         objs[1].attrs["b"] = 2
 
-        with pytest.raises(ValueError, match=r"combine_attrs='identical'"):
+        with raises_regex(ValueError, "combine_attrs='identical'"):
             actual = combine_nested(
                 objs, concat_dim="x", join="outer", combine_attrs="identical"
             )
@@ -914,152 +743,12 @@ class TestCombineDatasetsbyCoords:
         )
         assert_identical(expected, actual)
 
-    @pytest.mark.parametrize(
-        "combine_attrs, attrs1, attrs2, expected_attrs, expect_exception",
-        [
-            (
-                "no_conflicts",
-                {"a": 1, "b": 2},
-                {"a": 1, "c": 3},
-                {"a": 1, "b": 2, "c": 3},
-                False,
-            ),
-            ("no_conflicts", {"a": 1, "b": 2}, {}, {"a": 1, "b": 2}, False),
-            ("no_conflicts", {}, {"a": 1, "c": 3}, {"a": 1, "c": 3}, False),
-            (
-                "no_conflicts",
-                {"a": 1, "b": 2},
-                {"a": 4, "c": 3},
-                {"a": 1, "b": 2, "c": 3},
-                True,
-            ),
-            ("drop", {"a": 1, "b": 2}, {"a": 1, "c": 3}, {}, False),
-            ("identical", {"a": 1, "b": 2}, {"a": 1, "b": 2}, {"a": 1, "b": 2}, False),
-            ("identical", {"a": 1, "b": 2}, {"a": 1, "c": 3}, {"a": 1, "b": 2}, True),
-            (
-                "override",
-                {"a": 1, "b": 2},
-                {"a": 4, "b": 5, "c": 3},
-                {"a": 1, "b": 2},
-                False,
-            ),
-            (
-                "drop_conflicts",
-                {"a": 1, "b": 2, "c": 3},
-                {"b": 1, "c": 3, "d": 4},
-                {"a": 1, "c": 3, "d": 4},
-                False,
-            ),
-        ],
-    )
-    def test_combine_nested_combine_attrs_variables(
-        self, combine_attrs, attrs1, attrs2, expected_attrs, expect_exception
-    ):
-        """Check that combine_attrs is used on data variables and coords."""
-        data1 = Dataset(
-            {
-                "a": ("x", [1, 2], attrs1),
-                "b": ("x", [3, -1], attrs1),
-                "x": ("x", [0, 1], attrs1),
-            }
-        )
-        data2 = Dataset(
-            {
-                "a": ("x", [2, 3], attrs2),
-                "b": ("x", [-2, 1], attrs2),
-                "x": ("x", [2, 3], attrs2),
-            }
-        )
-
-        if expect_exception:
-            with pytest.raises(MergeError, match="combine_attrs"):
-                combine_by_coords([data1, data2], combine_attrs=combine_attrs)
-        else:
-            actual = combine_by_coords([data1, data2], combine_attrs=combine_attrs)
-            expected = Dataset(
-                {
-                    "a": ("x", [1, 2, 2, 3], expected_attrs),
-                    "b": ("x", [3, -1, -2, 1], expected_attrs),
-                },
-                {"x": ("x", [0, 1, 2, 3], expected_attrs)},
-            )
-
-            assert_identical(actual, expected)
-
-    @pytest.mark.parametrize(
-        "combine_attrs, attrs1, attrs2, expected_attrs, expect_exception",
-        [
-            (
-                "no_conflicts",
-                {"a": 1, "b": 2},
-                {"a": 1, "c": 3},
-                {"a": 1, "b": 2, "c": 3},
-                False,
-            ),
-            ("no_conflicts", {"a": 1, "b": 2}, {}, {"a": 1, "b": 2}, False),
-            ("no_conflicts", {}, {"a": 1, "c": 3}, {"a": 1, "c": 3}, False),
-            (
-                "no_conflicts",
-                {"a": 1, "b": 2},
-                {"a": 4, "c": 3},
-                {"a": 1, "b": 2, "c": 3},
-                True,
-            ),
-            ("drop", {"a": 1, "b": 2}, {"a": 1, "c": 3}, {}, False),
-            ("identical", {"a": 1, "b": 2}, {"a": 1, "b": 2}, {"a": 1, "b": 2}, False),
-            ("identical", {"a": 1, "b": 2}, {"a": 1, "c": 3}, {"a": 1, "b": 2}, True),
-            (
-                "override",
-                {"a": 1, "b": 2},
-                {"a": 4, "b": 5, "c": 3},
-                {"a": 1, "b": 2},
-                False,
-            ),
-            (
-                "drop_conflicts",
-                {"a": 1, "b": 2, "c": 3},
-                {"b": 1, "c": 3, "d": 4},
-                {"a": 1, "c": 3, "d": 4},
-                False,
-            ),
-        ],
-    )
-    def test_combine_by_coords_combine_attrs_variables(
-        self, combine_attrs, attrs1, attrs2, expected_attrs, expect_exception
-    ):
-        """Check that combine_attrs is used on data variables and coords."""
-        data1 = Dataset(
-            {"x": ("a", [0], attrs1), "y": ("a", [0], attrs1), "a": ("a", [0], attrs1)}
-        )
-        data2 = Dataset(
-            {"x": ("a", [1], attrs2), "y": ("a", [1], attrs2), "a": ("a", [1], attrs2)}
-        )
-
-        if expect_exception:
-            with pytest.raises(MergeError, match="combine_attrs"):
-                combine_by_coords([data1, data2], combine_attrs=combine_attrs)
-        else:
-            actual = combine_by_coords([data1, data2], combine_attrs=combine_attrs)
-            expected = Dataset(
-                {
-                    "x": ("a", [0, 1], expected_attrs),
-                    "y": ("a", [0, 1], expected_attrs),
-                    "a": ("a", [0, 1], expected_attrs),
-                }
-            )
-
-            assert_identical(actual, expected)
-
     def test_infer_order_from_coords(self):
         data = create_test_data()
         objs = [data.isel(dim2=slice(4, 9)), data.isel(dim2=slice(4))]
-        actual = combine_by_coords(objs, data_vars="all")
+        actual = combine_by_coords(objs)
         expected = data
-        assert expected.broadcast_equals(actual)  # type: ignore[arg-type]
-
-        with set_options(use_new_combine_kwarg_defaults=True):
-            actual = combine_by_coords(objs)
-        assert_identical(actual, expected)
+        assert expected.broadcast_equals(actual)
 
     def test_combine_leaving_bystander_dimensions(self):
         # Check non-monotonic bystander dimension coord doesn't raise
@@ -1095,7 +784,7 @@ class TestCombineDatasetsbyCoords:
             Dataset({"a": ("x", [1]), "x": [1]}),
         ]
         expected = Dataset({"a": ("x", [0, 1]), "b": ("x", [0, np.nan])}, {"x": [0, 1]})
-        actual = combine_by_coords(datasets, join="outer")
+        actual = combine_by_coords(datasets)
         assert_identical(expected, actual)
 
     def test_combine_by_coords_still_fails(self):
@@ -1103,7 +792,7 @@ class TestCombineDatasetsbyCoords:
         # https://github.com/pydata/xarray/issues/508
         datasets = [Dataset({"x": 0}, {"y": 0}), Dataset({"x": 1}, {"y": 1, "z": 1})]
         with pytest.raises(ValueError):
-            combine_by_coords(datasets, "y")  # type: ignore[arg-type]
+            combine_by_coords(datasets, "y")
 
     def test_combine_by_coords_no_concat(self):
         objs = [Dataset({"x": 0}), Dataset({"y": 1})]
@@ -1112,16 +801,15 @@ class TestCombineDatasetsbyCoords:
         assert_identical(expected, actual)
 
         objs = [Dataset({"x": 0, "y": 1}), Dataset({"y": np.nan, "z": 2})]
-        actual = combine_by_coords(objs, compat="no_conflicts")
+        actual = combine_by_coords(objs)
         expected = Dataset({"x": 0, "y": 1, "z": 2})
         assert_identical(expected, actual)
 
     def test_check_for_impossible_ordering(self):
         ds0 = Dataset({"x": [0, 1, 5]})
         ds1 = Dataset({"x": [2, 3]})
-        with pytest.raises(
-            ValueError,
-            match=r"does not have monotonic global indexes along dimension x",
+        with raises_regex(
+            ValueError, "does not have monotonic global indexes along dimension x"
         ):
             combine_by_coords([ds1, ds0])
 
@@ -1130,7 +818,7 @@ class TestCombineDatasetsbyCoords:
         x1 = Dataset({"a": (("y", "x"), [[1]])}, coords={"y": [0], "x": [0]})
         x2 = Dataset({"a": (("y", "x"), [[1]])}, coords={"y": [1], "x": [0]})
         x3 = Dataset({"a": (("y", "x"), [[1]])}, coords={"y": [0], "x": [1]})
-        actual = combine_by_coords([x1, x2, x3], join="outer")
+        actual = combine_by_coords([x1, x2, x3])
         expected = Dataset(
             {"a": (("y", "x"), [[1, 1], [1, np.nan]])},
             coords={"y": [0, 1], "x": [0, 1]},
@@ -1138,242 +826,8 @@ class TestCombineDatasetsbyCoords:
         assert_identical(expected, actual)
 
         # test that this fails if fill_value is None
-        with pytest.raises(
-            ValueError, match="supplied objects do not form a hypercube"
-        ):
-            combine_by_coords([x1, x2, x3], join="outer", fill_value=None)
-
-    def test_combine_by_coords_override_order(self) -> None:
-        # regression test for https://github.com/pydata/xarray/issues/8828
-        x1 = Dataset({"a": (("y", "x"), [[1]])}, coords={"y": [0], "x": [0]})
-        x2 = Dataset(
-            {"a": (("y", "x"), [[2]]), "b": (("y", "x"), [[1]])},
-            coords={"y": [0], "x": [0]},
-        )
-        actual = combine_by_coords([x1, x2], compat="override")
-        assert_equal(actual["a"], actual["b"])
-        assert_equal(actual["a"], x1["a"])
-
-        actual = combine_by_coords([x2, x1], compat="override")
-        assert_equal(actual["a"], x2["a"])
-
-    def test_combine_by_coords_extension_array(self) -> None:
-        # regression test for https://github.com/pydata/xarray/issues/11235
-        arrs = []
-        expected_vals = []
-        for i in range(2):
-            t = datetime.datetime(2026, 3, 1, hour=i).astimezone(pytz.timezone("UTC"))
-            expected_vals += [t]
-            da = DataArray().expand_dims(
-                time=[t],
-                dummy=[i],
-            )
-            arrs.append(da)
-        expected = pd.array(expected_vals)
-        result = combine_by_coords(arrs, join="outer")
-        pd.testing.assert_extension_array_equal(result["time"].data, expected)
-
-
-class TestCombineMixedObjectsbyCoords:
-    def test_combine_by_coords_mixed_unnamed_dataarrays(self):
-        named_da = DataArray(name="a", data=[1.0, 2.0], coords={"x": [0, 1]}, dims="x")
-        unnamed_da = DataArray(data=[3.0, 4.0], coords={"x": [2, 3]}, dims="x")
-
-        with pytest.raises(
-            ValueError, match="Can't automatically combine unnamed DataArrays with"
-        ):
-            combine_by_coords([named_da, unnamed_da])
-
-        da = DataArray([0, 1], dims="x", coords=({"x": [0, 1]}))
-        ds = Dataset({"x": [2, 3]})
-        with pytest.raises(
-            ValueError,
-            match="Can't automatically combine unnamed DataArrays with",
-        ):
-            combine_by_coords([da, ds])
-
-    def test_combine_coords_mixed_datasets_named_dataarrays(self):
-        da = DataArray(name="a", data=[4, 5], dims="x", coords=({"x": [0, 1]}))
-        ds = Dataset({"b": ("x", [2, 3])})
-        actual = combine_by_coords([da, ds])
-        expected = Dataset(
-            {"a": ("x", [4, 5]), "b": ("x", [2, 3])}, coords={"x": ("x", [0, 1])}
-        )
-        assert_identical(expected, actual)
-
-    def test_combine_by_coords_all_unnamed_dataarrays(self):
-        unnamed_array = DataArray(data=[1.0, 2.0], coords={"x": [0, 1]}, dims="x")
-
-        actual = combine_by_coords([unnamed_array])
-        expected = unnamed_array
-        assert_identical(expected, actual)
-
-        unnamed_array1 = DataArray(data=[1.0, 2.0], coords={"x": [0, 1]}, dims="x")
-        unnamed_array2 = DataArray(data=[3.0, 4.0], coords={"x": [2, 3]}, dims="x")
-
-        actual = combine_by_coords([unnamed_array1, unnamed_array2])
-        expected = DataArray(
-            data=[1.0, 2.0, 3.0, 4.0], coords={"x": [0, 1, 2, 3]}, dims="x"
-        )
-        assert_identical(expected, actual)
-
-    def test_combine_by_coords_all_named_dataarrays(self):
-        named_da = DataArray(name="a", data=[1.0, 2.0], coords={"x": [0, 1]}, dims="x")
-
-        actual = combine_by_coords([named_da])
-        expected = named_da.to_dataset()
-        assert_identical(expected, actual)
-
-        named_da1 = DataArray(name="a", data=[1.0, 2.0], coords={"x": [0, 1]}, dims="x")
-        named_da2 = DataArray(name="b", data=[3.0, 4.0], coords={"x": [2, 3]}, dims="x")
-
-        actual = combine_by_coords([named_da1, named_da2], join="outer")
-        expected = Dataset(
-            {
-                "a": DataArray(data=[1.0, 2.0], coords={"x": [0, 1]}, dims="x"),
-                "b": DataArray(data=[3.0, 4.0], coords={"x": [2, 3]}, dims="x"),
-            }
-        )
-        assert_identical(expected, actual)
-
-    def test_combine_by_coords_all_dataarrays_with_the_same_name(self):
-        named_da1 = DataArray(name="a", data=[1.0, 2.0], coords={"x": [0, 1]}, dims="x")
-        named_da2 = DataArray(name="a", data=[3.0, 4.0], coords={"x": [2, 3]}, dims="x")
-
-        actual = combine_by_coords([named_da1, named_da2], join="outer")
-        expected = merge([named_da1, named_da2], compat="no_conflicts", join="outer")
-        assert_identical(expected, actual)
-
-    def test_combine_by_coords_datatree(self):
-        tree = DataTree.from_dict({"/nested/foo": ("x", [10])}, coords={"x": [1]})
-        with pytest.raises(
-            NotImplementedError,
-            match=re.escape(
-                "combine_by_coords() does not yet support DataTree objects."
-            ),
-        ):
-            combine_by_coords([tree])  # type: ignore[list-item]
-
-
-class TestNewDefaults:
-    def test_concat_along_existing_dim(self):
-        concat_dim = "dim1"
-        ds = create_test_data
-        with set_options(use_new_combine_kwarg_defaults=False):
-            old = concat([ds(0), ds(1)], dim=concat_dim)
-        with set_options(use_new_combine_kwarg_defaults=True):
-            new = concat([ds(0), ds(1)], dim=concat_dim)
-        assert_identical(old, new)
-
-    def test_concat_along_new_dim(self):
-        concat_dim = "new_dim"
-        ds = create_test_data
-        with set_options(use_new_combine_kwarg_defaults=False):
-            old = concat([ds(0), ds(1)], dim=concat_dim)
-        with set_options(use_new_combine_kwarg_defaults=True):
-            new = concat([ds(0), ds(1)], dim=concat_dim)
-
-        assert concat_dim in old.dims
-        assert concat_dim in new.dims
-
-    def test_nested_merge_with_overlapping_values(self):
-        ds1 = Dataset({"a": ("x", [1, 2]), "x": [0, 1]})
-        ds2 = Dataset({"a": ("x", [2, 3]), "x": [1, 2]})
-        expected = Dataset({"a": ("x", [1, 2, 3]), "x": [0, 1, 2]})
-        with set_options(use_new_combine_kwarg_defaults=False):
-            with pytest.warns(
-                FutureWarning, match="will change from join='outer' to join='exact'"
-            ):
-                with pytest.warns(
-                    FutureWarning,
-                    match="will change from compat='no_conflicts' to compat='override'",
-                ):
-                    old = combine_nested([ds1, ds2], concat_dim=None)
-        with set_options(use_new_combine_kwarg_defaults=True):
-            with pytest.raises(ValueError, match="might be related to new default"):
-                combine_nested([ds1, ds2], concat_dim=None)
-
-        assert_identical(old, expected)
-
-    def test_nested_merge_with_nan_order_matters(self):
-        ds1 = Dataset({"x": 0})
-        ds2 = Dataset({"x": np.nan})
-        with set_options(use_new_combine_kwarg_defaults=False):
-            with pytest.warns(
-                FutureWarning,
-                match="will change from compat='no_conflicts' to compat='override'",
-            ):
-                old = combine_nested([ds1, ds2], concat_dim=None)
-        with set_options(use_new_combine_kwarg_defaults=True):
-            new = combine_nested([ds1, ds2], concat_dim=None)
-
-        assert_identical(ds1, old)
-        assert_identical(old, new)
-
-        with set_options(use_new_combine_kwarg_defaults=False):
-            with pytest.warns(
-                FutureWarning,
-                match="will change from compat='no_conflicts' to compat='override'",
-            ):
-                old = combine_nested([ds2, ds1], concat_dim=None)
-        with set_options(use_new_combine_kwarg_defaults=True):
-            new = combine_nested([ds2, ds1], concat_dim=None)
-
-        assert_identical(ds1, old)
-        with pytest.raises(AssertionError):
-            assert_identical(old, new)
-
-    def test_nested_merge_with_concat_dim_explicitly_provided(self):
-        # Test the issue reported in GH #1988
-        objs = [Dataset({"x": 0, "y": 1})]
-        dim = DataArray([100], name="baz", dims="baz")
-        expected = Dataset({"x": ("baz", [0]), "y": ("baz", [1])}, {"baz": [100]})
-
-        with set_options(use_new_combine_kwarg_defaults=False):
-            old = combine_nested(objs, concat_dim=dim)
-        with set_options(use_new_combine_kwarg_defaults=True):
-            new = combine_nested(objs, concat_dim=dim)
-
-        assert_identical(expected, old)
-        assert_identical(old, new)
-
-    def test_combine_nested_missing_data_new_dim(self):
-        # Your data includes "time" and "station" dimensions, and each year's
-        # data has a different set of stations.
-        datasets = [
-            Dataset({"a": ("x", [2, 3]), "x": [1, 2]}),
-            Dataset({"a": ("x", [1, 2]), "x": [0, 1]}),
-        ]
-        expected = Dataset(
-            {"a": (("t", "x"), [[np.nan, 2, 3], [1, 2, np.nan]])}, {"x": [0, 1, 2]}
-        )
-        with set_options(use_new_combine_kwarg_defaults=False):
-            with pytest.warns(
-                FutureWarning, match="will change from join='outer' to join='exact'"
-            ):
-                old = combine_nested(datasets, concat_dim="t")
-        with set_options(use_new_combine_kwarg_defaults=True):
-            with pytest.raises(ValueError, match="might be related to new default"):
-                combine_nested(datasets, concat_dim="t")
-            new = combine_nested(datasets, concat_dim="t", join="outer")
-
-        assert_identical(expected, old)
-        assert_identical(expected, new)
-
-    def test_combine_by_coords_multiple_variables(self):
-        objs = [Dataset({"x": [0], "y": [0]}), Dataset({"y": [1], "x": [1]})]
-        expected = Dataset({"x": [0, 1], "y": [0, 1]})
-
-        with set_options(use_new_combine_kwarg_defaults=False):
-            with pytest.warns(
-                FutureWarning, match="will change from join='outer' to join='exact'"
-            ):
-                old = combine_by_coords(objs)
-        with set_options(use_new_combine_kwarg_defaults=True):
-            with pytest.raises(ValueError, match="might be related to new default"):
-                combine_by_coords(objs)
-
-        assert_identical(old, expected)
+        with pytest.raises(ValueError):
+            combine_by_coords([x1, x2, x3], fill_value=None)
 
 
 @requires_cftime
@@ -1411,22 +865,5 @@ def test_combine_by_coords_raises_for_differing_calendars():
     da_1 = DataArray([0], dims=["time"], coords=[time_1], name="a").to_dataset()
     da_2 = DataArray([1], dims=["time"], coords=[time_2], name="a").to_dataset()
 
-    error_msg = (
-        "Cannot combine along dimension 'time' with mixed types."
-        " Found:.*"
-        " If importing data directly from a file then setting"
-        " `use_cftime=True` may fix this issue."
-    )
-    with pytest.raises(TypeError, match=error_msg):
-        combine_by_coords([da_1, da_2])
-
-
-def test_combine_by_coords_raises_for_differing_types():
-    # str and byte cannot be compared
-    da_1 = DataArray([0], dims=["time"], coords=[["a"]], name="a").to_dataset()
-    da_2 = DataArray([1], dims=["time"], coords=[[b"b"]], name="a").to_dataset()
-
-    with pytest.raises(
-        TypeError, match=r"Cannot combine along dimension 'time' with mixed types."
-    ):
+    with raises_regex(TypeError, r"cannot compare .* \(different calendars\)"):
         combine_by_coords([da_1, da_2])

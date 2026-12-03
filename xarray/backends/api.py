@@ -1,135 +1,260 @@
-from __future__ import annotations
-
 import os
-from collections.abc import (
-    Callable,
-    Iterable,
-    Mapping,
-    Sequence,
-)
-from functools import partial
+from glob import glob
+from io import BytesIO
+from numbers import Number
+from pathlib import Path
 from typing import (
     TYPE_CHECKING,
-    Any,
-    Literal,
+    Callable,
+    Dict,
+    Hashable,
+    Iterable,
+    Mapping,
+    MutableMapping,
+    Tuple,
     Union,
-    cast,
 )
 
-from xarray.backends import plugins
-from xarray.backends.common import (
-    T_PathFileOrDataStore,
-    _find_absolute_paths,
-    _get_mtime,
-    _normalize_path,
-)
-from xarray.coders import CFDatetimeCoder, CFTimedeltaCoder
-from xarray.core import dtypes, indexing
-from xarray.core.coordinates import Coordinates
-from xarray.core.dataarray import DataArray
-from xarray.core.dataset import Dataset
-from xarray.core.datatree import DataTree
-from xarray.core.indexes import Index
-from xarray.core.treenode import group_subtrees
-from xarray.core.types import ReadBuffer
-from xarray.core.utils import emit_user_level_warning
-from xarray.namedarray.daskmanager import DaskManager
-from xarray.namedarray.parallelcompat import guess_chunkmanager, list_chunkmanagers
-from xarray.namedarray.utils import _get_chunk
-from xarray.structure.chunks import _maybe_chunk
-from xarray.structure.combine import (
+import numpy as np
+
+from .. import backends, coding, conventions
+from ..core import indexing
+from ..core.combine import (
     _infer_concat_order_from_positions,
     _nested_combine,
     combine_by_coords,
 )
-from xarray.util.deprecation_helpers import (
-    _COMPAT_DEFAULT,
-    _COORDS_DEFAULT,
-    _DATA_VARS_DEFAULT,
-    _JOIN_DEFAULT,
-    CombineKwargDefault,
-)
+from ..core.dataarray import DataArray
+from ..core.dataset import Dataset, _get_chunk, _maybe_chunk
+from ..core.utils import close_on_error, is_grib_path, is_remote_uri, read_magic_number
+from .common import AbstractDataStore, ArrayWriter
+from .locks import _get_scheduler
 
 if TYPE_CHECKING:
     try:
         from dask.delayed import Delayed
     except ImportError:
-        Delayed = None  # type: ignore[assignment, misc]
+        Delayed = None
 
-    from xarray.backends.common import BackendEntrypoint
-    from xarray.core.types import (
-        CombineAttrsOptions,
-        CompatOptions,
-        ErrorOptionsWithWarn,
-        JoinOptions,
-        NestedSequence,
-        T_Chunks,
-    )
-
-    T_NetcdfEngine = Literal["netcdf4", "scipy", "h5netcdf"]
-    T_Engine = Union[
-        T_NetcdfEngine,
-        Literal["pydap", "zarr"],  # noqa: PYI051
-        type[BackendEntrypoint],
-        str,  # no nice typing support for custom backends
-        None,
-    ]
-    T_NetcdfTypes = Literal[
-        "NETCDF4",
-        "NETCDF4_CLASSIC",
-        "NETCDF3_64BIT_DATA",
-        "NETCDF3_64BIT",
-        "NETCDF3_CLASSIC",
-    ]
 
 DATAARRAY_NAME = "__xarray_dataarray_name__"
 DATAARRAY_VARIABLE = "__xarray_dataarray_variable__"
 
+ENGINES = {
+    "netcdf4": backends.NetCDF4DataStore.open,
+    "scipy": backends.ScipyDataStore,
+    "pydap": backends.PydapDataStore.open,
+    "h5netcdf": backends.H5NetCDFStore.open,
+    "pynio": backends.NioDataStore,
+    "pseudonetcdf": backends.PseudoNetCDFDataStore.open,
+    "cfgrib": backends.CfGribDataStore,
+    "zarr": backends.ZarrStore.open_group,
+}
 
-def _resolve_decoders_kwargs(decode_cf, open_backend_dataset_parameters, **decoders):
-    for d in list(decoders):
-        if decode_cf is False and d in open_backend_dataset_parameters:
-            decoders[d] = False
-        if decoders[d] is None:
-            decoders.pop(d)
-    return decoders
+
+def _get_default_engine_remote_uri():
+    try:
+        import netCDF4  # noqa: F401
+
+        engine = "netcdf4"
+    except ImportError:  # pragma: no cover
+        try:
+            import pydap  # noqa: F401
+
+            engine = "pydap"
+        except ImportError:
+            raise ValueError(
+                "netCDF4 or pydap is required for accessing "
+                "remote datasets via OPeNDAP"
+            )
+    return engine
 
 
-def _protect_dataset_variables_inplace(dataset: Dataset, cache: bool) -> None:
+def _get_default_engine_grib():
+    msgs = []
+    try:
+        import Nio  # noqa: F401
+
+        msgs += ["set engine='pynio' to access GRIB files with PyNIO"]
+    except ImportError:  # pragma: no cover
+        pass
+    try:
+        import cfgrib  # noqa: F401
+
+        msgs += ["set engine='cfgrib' to access GRIB files with cfgrib"]
+    except ImportError:  # pragma: no cover
+        pass
+    if msgs:
+        raise ValueError(" or\n".join(msgs))
+    else:
+        raise ValueError("PyNIO or cfgrib is required for accessing GRIB files")
+
+
+def _get_default_engine_gz():
+    try:
+        import scipy  # noqa: F401
+
+        engine = "scipy"
+    except ImportError:  # pragma: no cover
+        raise ValueError("scipy is required for accessing .gz files")
+    return engine
+
+
+def _get_default_engine_netcdf():
+    try:
+        import netCDF4  # noqa: F401
+
+        engine = "netcdf4"
+    except ImportError:  # pragma: no cover
+        try:
+            import scipy.io.netcdf  # noqa: F401
+
+            engine = "scipy"
+        except ImportError:
+            raise ValueError(
+                "cannot read or write netCDF files without "
+                "netCDF4-python or scipy installed"
+            )
+    return engine
+
+
+def _get_engine_from_magic_number(filename_or_obj):
+    magic_number = read_magic_number(filename_or_obj)
+
+    if magic_number.startswith(b"CDF"):
+        engine = "scipy"
+    elif magic_number.startswith(b"\211HDF\r\n\032\n"):
+        engine = "h5netcdf"
+    else:
+        raise ValueError(
+            "cannot guess the engine, "
+            f"{magic_number} is not the signature of any supported file format "
+            "did you mean to pass a string for a path instead?"
+        )
+    return engine
+
+
+def _get_default_engine(path: str, allow_remote: bool = False):
+    if allow_remote and is_remote_uri(path):
+        engine = _get_default_engine_remote_uri()
+    elif is_grib_path(path):
+        engine = _get_default_engine_grib()
+    elif path.endswith(".gz"):
+        engine = _get_default_engine_gz()
+    else:
+        engine = _get_default_engine_netcdf()
+    return engine
+
+
+def _autodetect_engine(filename_or_obj):
+    if isinstance(filename_or_obj, AbstractDataStore):
+        engine = "store"
+    elif isinstance(filename_or_obj, (str, Path)):
+        engine = _get_default_engine(str(filename_or_obj), allow_remote=True)
+    else:
+        engine = _get_engine_from_magic_number(filename_or_obj)
+    return engine
+
+
+def _get_backend_cls(engine, engines=ENGINES):
+    """Select open_dataset method based on current engine"""
+    try:
+        return engines[engine]
+    except KeyError:
+        raise ValueError(
+            "unrecognized engine for open_dataset: {}\n"
+            "must be one of: {}".format(engine, list(ENGINES))
+        )
+
+
+def _normalize_path(path):
+    if isinstance(path, Path):
+        path = str(path)
+
+    if isinstance(path, str) and not is_remote_uri(path):
+        path = os.path.abspath(os.path.expanduser(path))
+
+    return path
+
+
+def _validate_dataset_names(dataset):
+    """DataArray.name and Dataset keys must be a string or None"""
+
+    def check_name(name):
+        if isinstance(name, str):
+            if not name:
+                raise ValueError(
+                    f"Invalid name {name!r} for DataArray or Dataset key: "
+                    "string must be length 1 or greater for "
+                    "serialization to netCDF files"
+                )
+        elif name is not None:
+            raise TypeError(
+                f"Invalid name {name!r} for DataArray or Dataset key: "
+                "must be either a string or None for serialization to netCDF "
+                "files"
+            )
+
+    for k in dataset.variables:
+        check_name(k)
+
+
+def _validate_attrs(dataset):
+    """`attrs` must have a string key and a value which is either: a number,
+    a string, an ndarray or a list/tuple of numbers/strings.
+    """
+
+    def check_attr(name, value):
+        if isinstance(name, str):
+            if not name:
+                raise ValueError(
+                    f"Invalid name for attr {name!r}: string must be "
+                    "length 1 or greater for serialization to "
+                    "netCDF files"
+                )
+        else:
+            raise TypeError(
+                f"Invalid name for attr: {name!r} must be a string for "
+                "serialization to netCDF files"
+            )
+
+        if not isinstance(value, (str, Number, np.ndarray, np.number, list, tuple)):
+            raise TypeError(
+                f"Invalid value for attr {name!r}: {value!r} must be a number, "
+                "a string, an ndarray or a list/tuple of "
+                "numbers/strings for serialization to netCDF "
+                "files"
+            )
+
+    # Check attrs on the dataset itself
+    for k, v in dataset.attrs.items():
+        check_attr(k, v)
+
+    # Check attrs on each variable within the dataset
+    for variable in dataset.variables.values():
+        for k, v in variable.attrs.items():
+            check_attr(k, v)
+
+
+def _protect_dataset_variables_inplace(dataset, cache):
     for name, variable in dataset.variables.items():
-        if name not in dataset._indexes:
+        if name not in variable.dims:
             # no need to protect IndexVariable objects
-            data: indexing.ExplicitlyIndexedNDArrayMixin
             data = indexing.CopyOnWriteArray(variable._data)
             if cache:
                 data = indexing.MemoryCachedArray(data)
             variable.data = data
 
 
-def _protect_datatree_variables_inplace(tree: DataTree, cache: bool) -> None:
-    for node in tree.subtree:
-        _protect_dataset_variables_inplace(node.dataset, cache)
-
-
-def _finalize_store(writes, store):
-    """Finalize this store by explicitly syncing and closing."""
-    del writes  # ensure writing is done first
+def _finalize_store(write, store):
+    """ Finalize this store by explicitly syncing and closing"""
+    del write  # ensure writing is done first
     store.close()
 
 
-def delayed_close_after_writes(writes, store):
-    import dask
-
-    return dask.delayed(_finalize_store)(writes, store)
-
-
-def _multi_file_closer(closers):
-    for closer in closers:
-        closer()
-
-
-def load_dataset(filename_or_obj: T_PathFileOrDataStore, **kwargs) -> Dataset:
-    """Open, load into memory, and close a Dataset from a file or file-like object.
+def load_dataset(filename_or_obj, **kwargs):
+    """Open, load into memory, and close a Dataset from a file or file-like
+    object.
 
     This is a thin wrapper around :py:meth:`~xarray.open_dataset`. It differs
     from `open_dataset` in that it loads the Dataset into memory, closes the
@@ -145,20 +270,6 @@ def load_dataset(filename_or_obj: T_PathFileOrDataStore, **kwargs) -> Dataset:
     See Also
     --------
     open_dataset
-
-    Examples
-    --------
-    >>> ds = xr.Dataset({"a": ("x", [1.0, 2.0, 3.0])})
-    >>> ds.to_netcdf("example.nc")
-
-    The data is loaded into memory and the file is closed again:
-
-    >>> xr.load_dataset("example.nc")
-    <xarray.Dataset> Size: 24B
-    Dimensions:  (x: 3)
-    Dimensions without coordinates: x
-    Data variables:
-        a        (x) float64 24B 1.0 2.0 3.0
     """
     if "cache" in kwargs:
         raise TypeError("cache has no effect in this context")
@@ -167,10 +278,9 @@ def load_dataset(filename_or_obj: T_PathFileOrDataStore, **kwargs) -> Dataset:
         return ds.load()
 
 
-def load_dataarray(filename_or_obj: T_PathFileOrDataStore, **kwargs) -> DataArray:
-    """Open, load into memory, and close a DataArray from a file or file-like object.
-
-    The file must contain a single data variable.
+def load_dataarray(filename_or_obj, **kwargs):
+    """Open, load into memory, and close a DataArray from a file or file-like
+    object containing a single data variable.
 
     This is a thin wrapper around :py:meth:`~xarray.open_dataarray`. It differs
     from `open_dataarray` in that it loads the Dataset into memory, closes the
@@ -186,18 +296,6 @@ def load_dataarray(filename_or_obj: T_PathFileOrDataStore, **kwargs) -> DataArra
     See Also
     --------
     open_dataarray
-
-    Examples
-    --------
-    >>> da = xr.DataArray([1.0, 2.0, 3.0], dims="x", name="a")
-    >>> da.to_netcdf("example.nc")
-
-    The data is loaded into memory and the file is closed again:
-
-    >>> xr.load_dataarray("example.nc")
-    <xarray.DataArray 'a' (x: 3)> Size: 24B
-    array([1., 2., 3.])
-    Dimensions without coordinates: x
     """
     if "cache" in kwargs:
         raise TypeError("cache has no effect in this context")
@@ -206,587 +304,36 @@ def load_dataarray(filename_or_obj: T_PathFileOrDataStore, **kwargs) -> DataArra
         return da.load()
 
 
-def load_datatree(filename_or_obj: T_PathFileOrDataStore, **kwargs) -> DataTree:
-    """Open, load into memory, and close a DataTree from a file or file-like object.
-
-    This is a thin wrapper around :py:meth:`~xarray.open_datatree`. It differs
-    from `open_datatree` in that it loads the DataTree into memory, closes the
-    file, and returns the DataTree. In contrast, `open_datatree` keeps the file
-    handle open and lazy loads its contents. All parameters are passed directly
-    to `open_datatree`. See that documentation for further details.
-
-    Returns
-    -------
-    datatree : DataTree
-        The newly created DataTree.
-
-    See Also
-    --------
-    open_datatree
-    """
-    if "cache" in kwargs:
-        raise TypeError("cache has no effect in this context")
-
-    with open_datatree(filename_or_obj, **kwargs) as dt:
-        return dt.load()
-
-
-def _chunk_ds(
-    backend_ds,
-    filename_or_obj,
-    engine,
-    chunks,
-    overwrite_encoded_chunks,
-    inline_array,
-    chunked_array_type,
-    from_array_kwargs,
-    **extra_tokens,
-):
-    chunkmanager = guess_chunkmanager(chunked_array_type)
-
-    # TODO refactor to move this dask-specific logic inside the DaskManager class
-    is_dask_chunkmanager = isinstance(chunkmanager, DaskManager) or any(
-        name == "dask" and manager is chunkmanager
-        for name, manager in list_chunkmanagers().items()
-    )
-    if is_dask_chunkmanager:
-        from dask.base import tokenize
-
-        mtime = _get_mtime(filename_or_obj)
-        # a relative path or a Path is the same file as the absolute path
-        token = tokenize(
-            _normalize_path(filename_or_obj), mtime, engine, chunks, **extra_tokens
-        )
-        name_prefix = "open_dataset-"
-    else:
-        # not used
-        token = (None,)
-        name_prefix = None
-
-    variables = {}
-    for name, var in backend_ds.variables.items():
-        if var._in_memory:
-            variables[name] = var
-            continue
-        var_chunks = _get_chunk(
-            var._data,
-            chunks,
-            chunkmanager,
-            preferred_chunks=var.encoding.get("preferred_chunks", {}),
-            dims=var.dims,
-        )
-        variables[name] = _maybe_chunk(
-            name,
-            var,
-            var_chunks,
-            overwrite_encoded_chunks=overwrite_encoded_chunks,
-            name_prefix=name_prefix,
-            token=token,
-            inline_array=inline_array,
-            chunked_array_type=chunkmanager,
-            from_array_kwargs=from_array_kwargs.copy(),
-            just_use_token=True,
-        )
-    return backend_ds._replace(variables)
-
-
-def _maybe_create_default_indexes(ds):
-    to_index = {
-        name: coord.variable
-        for name, coord in ds.coords.items()
-        if coord.dims == (name,) and name not in ds.xindexes
-    }
-    return ds.assign_coords(Coordinates(to_index))
-
-
-def _dataset_from_backend_dataset(
-    backend_ds,
-    filename_or_obj,
-    engine,
-    chunks,
-    cache,
-    overwrite_encoded_chunks,
-    inline_array,
-    chunked_array_type,
-    from_array_kwargs,
-    create_default_indexes,
-    **extra_tokens,
-):
-    if not isinstance(chunks, int | dict) and chunks not in {None, "auto"}:
-        raise ValueError(
-            f"chunks must be an int, dict, 'auto', or None. Instead found {chunks}."
-        )
-
-    _protect_dataset_variables_inplace(backend_ds, cache)
-
-    if create_default_indexes:
-        ds = _maybe_create_default_indexes(backend_ds)
-    else:
-        ds = backend_ds
-
-    if chunks is not None:
-        ds = _chunk_ds(
-            ds,
-            filename_or_obj,
-            engine,
-            chunks,
-            overwrite_encoded_chunks,
-            inline_array,
-            chunked_array_type,
-            from_array_kwargs,
-            **extra_tokens,
-        )
-
-    ds.set_close(backend_ds._close)
-
-    # Ensure source filename always stored in dataset object
-    if "source" not in ds.encoding:
-        path = getattr(filename_or_obj, "path", filename_or_obj)
-
-        if isinstance(path, str | os.PathLike):
-            ds.encoding["source"] = _normalize_path(path)
-
-    return ds
-
-
-def _datatree_from_backend_datatree(
-    backend_tree,
-    filename_or_obj,
-    engine,
-    chunks,
-    cache,
-    overwrite_encoded_chunks,
-    inline_array,
-    chunked_array_type,
-    from_array_kwargs,
-    create_default_indexes,
-    **extra_tokens,
-):
-    if not isinstance(chunks, int | dict) and chunks not in {None, "auto"}:
-        raise ValueError(
-            f"chunks must be an int, dict, 'auto', or None. Instead found {chunks}."
-        )
-
-    _protect_datatree_variables_inplace(backend_tree, cache)
-    if create_default_indexes:
-        tree = backend_tree.map_over_datasets(_maybe_create_default_indexes)
-    else:
-        tree = backend_tree
-    if chunks is not None:
-        tree = DataTree.from_dict(
-            {
-                path: _chunk_ds(
-                    node.dataset,
-                    filename_or_obj,
-                    engine,
-                    chunks,
-                    overwrite_encoded_chunks,
-                    inline_array,
-                    chunked_array_type,
-                    from_array_kwargs,
-                    node=path,
-                    **extra_tokens,
-                )
-                for path, [node] in group_subtrees(tree)
-            },
-            name=tree.name,
-        )
-
-    if create_default_indexes or chunks is not None:
-        for path, [node] in group_subtrees(backend_tree):
-            tree[path].set_close(node._close)
-
-    # Ensure source filename always stored in dataset object
-    if "source" not in tree.encoding:
-        path = getattr(filename_or_obj, "path", filename_or_obj)
-
-        if isinstance(path, str | os.PathLike):
-            tree.encoding["source"] = _normalize_path(path)
-
-    return tree
-
-
 def open_dataset(
-    filename_or_obj: T_PathFileOrDataStore,
-    *,
-    engine: T_Engine = None,
-    chunks: T_Chunks | None = None,
-    cache: bool | None = None,
-    decode_cf: bool | None = None,
-    mask_and_scale: bool | Mapping[str, bool] | None = None,
-    decode_times: (
-        bool | CFDatetimeCoder | Mapping[str, bool | CFDatetimeCoder] | None
-    ) = None,
-    decode_timedelta: (
-        bool | CFTimedeltaCoder | Mapping[str, bool | CFTimedeltaCoder] | None
-    ) = None,
-    use_cftime: bool | Mapping[str, bool] | None = None,
-    concat_characters: bool | Mapping[str, bool] | None = None,
-    decode_coords: Literal["coordinates", "all"] | bool | None = None,
-    drop_variables: str | Iterable[str] | None = None,
-    create_default_indexes: bool = True,
-    inline_array: bool = False,
-    chunked_array_type: str | None = None,
-    from_array_kwargs: dict[str, Any] | None = None,
-    backend_kwargs: dict[str, Any] | None = None,
-    **kwargs,
-) -> Dataset:
+    filename_or_obj,
+    group=None,
+    decode_cf=True,
+    mask_and_scale=None,
+    decode_times=True,
+    concat_characters=True,
+    decode_coords=True,
+    engine=None,
+    chunks=None,
+    lock=None,
+    cache=None,
+    drop_variables=None,
+    backend_kwargs=None,
+    use_cftime=None,
+    decode_timedelta=None,
+):
     """Open and decode a dataset from a file or file-like object.
 
     Parameters
     ----------
-    filename_or_obj : str, Path, file-like, bytes, memoryview, DataStore or zarr store
+    filename_or_obj : str, Path, file-like or DataStore
         Strings and Path objects are interpreted as a path to a netCDF file
         or an OpenDAP URL and opened with python-netCDF4, unless the filename
         ends with .gz, in which case the file is gunzipped and opened with
-        scipy.io.netcdf (only netCDF3 supported). Bytes, memoryview and
-        file-like objects are opened by scipy.io.netcdf (netCDF3) or h5netcdf
-        (netCDF4). Zarr stores (see ``zarr.storage.StoreLike``) are opened
-        with ``engine="zarr"``.
-    engine : {"netcdf4", "scipy", "pydap", "h5netcdf", "zarr", None}\
-        , installed backend \
-        or subclass of xarray.backends.BackendEntrypoint, optional
-        Engine to use when reading files. If not provided, the default engine
-        is chosen based on available dependencies, by default preferring
-        "netcdf4" over "h5netcdf" over "scipy" (customizable via
-        ``netcdf_engine_order`` in ``xarray.set_options()``). A custom backend
-        class (a subclass of ``BackendEntrypoint``) can also be used.
-    chunks : int, dict, 'auto' or None, default: None
-        If provided, used to load the data into dask arrays.
-
-        - ``chunks="auto"`` will use dask ``auto`` chunking taking into account the
-          engine preferred chunks.
-        - ``chunks=None`` skips using dask. This uses xarray's internally private
-          :ref:`lazy indexing classes <internal-design.lazy-indexing>`,
-          but data is eagerly loaded into memory as numpy arrays when accessed.
-          This can be more efficient for smaller arrays or when large arrays are sliced before computation.
-        - ``chunks=-1`` loads the data with dask using a single chunk for all arrays.
-        - ``chunks={}`` loads the data with dask using the engine's preferred chunk
-          size, generally identical to the format's chunk size. If not available, a
-          single chunk for all arrays.
-
-        See dask chunking for more details.
-    cache : bool, optional
-        If True, cache data loaded from the underlying datastore in memory as
-        NumPy arrays when accessed to avoid reading from the underlying data-
-        store multiple times. Defaults to True unless you specify the `chunks`
-        argument to use dask, in which case it defaults to False. Does not
-        change the behavior of coordinates corresponding to dimensions, which
-        always load their data from disk into a ``pandas.Index``.
-    decode_cf : bool, optional
-        Whether to decode these variables, assuming they were saved according
-        to CF conventions.
-    mask_and_scale : bool or dict-like, optional
-        If True, replace array values equal to `_FillValue` with NA and scale
-        values according to the formula `original_values * scale_factor +
-        add_offset`, where `_FillValue`, `scale_factor` and `add_offset` are
-        taken from variable attributes (if they exist).  If the `_FillValue` or
-        `missing_value` attribute contains multiple values a warning will be
-        issued and all array values matching one of the multiple values will
-        be replaced by NA. Pass a mapping, e.g. ``{"my_variable": False}``,
-        to toggle this feature per-variable individually.
-        This keyword may not be supported by all the backends.
-    decode_times : bool, CFDatetimeCoder or dict-like, optional
-        If True, decode times encoded in the standard NetCDF datetime format
-        into datetime objects. Otherwise, use :py:class:`coders.CFDatetimeCoder` or leave them
-        encoded as numbers.
-        Pass a mapping, e.g. ``{"my_variable": False}``,
-        to toggle this feature per-variable individually.
-        This keyword may not be supported by all the backends.
-    decode_timedelta : bool, CFTimedeltaCoder, or dict-like, optional
-        If True, decode variables and coordinates with time units in
-        {"days", "hours", "minutes", "seconds", "milliseconds", "microseconds"}
-        into timedelta objects. If False, leave them encoded as numbers.
-        If None (default), assume the same value of ``decode_times``; if
-        ``decode_times`` is a :py:class:`coders.CFDatetimeCoder` instance, this
-        takes the form of a :py:class:`coders.CFTimedeltaCoder` instance with a
-        matching ``time_unit``.
-        Pass a mapping, e.g. ``{"my_variable": False}``,
-        to toggle this feature per-variable individually.
-        This keyword may not be supported by all the backends.
-    use_cftime: bool or dict-like, optional
-        Only relevant if encoded dates come from a standard calendar
-        (e.g. "gregorian", "proleptic_gregorian", "standard", or not
-        specified).  If None (default), attempt to decode times to
-        ``np.datetime64[ns]`` objects; if this is not possible, decode times to
-        ``cftime.datetime`` objects. If True, always decode times to
-        ``cftime.datetime`` objects, regardless of whether or not they can be
-        represented using ``np.datetime64[ns]`` objects.  If False, always
-        decode times to ``np.datetime64[ns]`` objects; if this is not possible
-        raise an error. Pass a mapping, e.g. ``{"my_variable": False}``,
-        to toggle this feature per-variable individually.
-        This keyword may not be supported by all the backends.
-
-        .. deprecated:: 2025.01.1
-           Please pass a :py:class:`coders.CFDatetimeCoder` instance initialized with ``use_cftime`` to the ``decode_times`` kwarg instead.
-
-    concat_characters : bool or dict-like, optional
-        If True, concatenate along the last dimension of character arrays to
-        form string arrays. Dimensions will only be concatenated over (and
-        removed) if they have no corresponding variable and if they are only
-        used as the last dimension of character arrays.
-        Pass a mapping, e.g. ``{"my_variable": False}``,
-        to toggle this feature per-variable individually.
-        This keyword may not be supported by all the backends.
-    decode_coords : bool or {"coordinates", "all"}, optional
-        Controls which variables are set as coordinate variables:
-
-        - "coordinates" or True: Set variables referred to in the
-          ``'coordinates'`` attribute of the datasets or individual variables
-          as coordinate variables.
-        - "all": Set variables referred to in  ``'grid_mapping'``, ``'bounds'`` and
-          other attributes as coordinate variables.
-
-        Only existing variables can be set as coordinates. Missing variables
-        will be silently ignored.
-    drop_variables: str or iterable of str, optional
-        A variable or list of variables to exclude from being parsed from the
-        dataset. This may be useful to drop variables with problems or
-        inconsistent values.
-    create_default_indexes : bool, default: True
-        If True, create pandas indexes for :term:`dimension coordinates <dimension coordinate>`,
-        which loads the coordinate data into memory. Set it to False if you want to avoid loading
-        data into memory.
-
-        Note that backends can still choose to create other indexes. If you want to control that,
-        please refer to the backend's documentation.
-    inline_array: bool, default: False
-        How to include the array in the dask task graph.
-        By default(``inline_array=False``) the array is included in a task by
-        itself, and each chunk refers to that task by its key. With
-        ``inline_array=True``, Dask will instead inline the array directly
-        in the values of the task graph. See :py:func:`dask.array.from_array`.
-    chunked_array_type: str, optional
-        Which chunked array type to coerce this datasets' arrays to.
-        Defaults to 'dask' if installed, else whatever is registered via the `ChunkManagerEntryPoint` system.
-        Experimental API that should not be relied upon.
-    from_array_kwargs: dict
-        Additional keyword arguments passed on to the `ChunkManagerEntrypoint.from_array` method used to create
-        chunked arrays, via whichever chunk manager is specified through the `chunked_array_type` kwarg.
-        For example if :py:func:`dask.array.Array` objects are used for chunking, additional kwargs will be passed
-        to :py:func:`dask.array.from_array`. Experimental API that should not be relied upon.
-    backend_kwargs: dict
-        Additional keyword arguments passed on to the engine open function,
-        equivalent to `**kwargs`.
-    **kwargs: dict
-        Additional keyword arguments passed on to the engine open function.
-        For example:
-
-        - 'group': path to the netCDF4 group in the given file to open given as
-          a str,supported by "netcdf4", "h5netcdf", "zarr".
-        - 'lock': resource lock to use when reading data from disk. Only
-          relevant when using dask or another form of parallelism. By default,
-          appropriate locks are chosen to safely read and write files with the
-          currently active dask scheduler. Supported by "netcdf4", "h5netcdf",
-          "scipy".
-
-          .. warning::
-             A custom lock replaces the default locks, which also protect
-             libraries that are not thread-safe, like netCDF-C and HDF5. It
-             must therefore prevent concurrent access to those libraries as
-             well. Also, "netcdf4" only reads metadata while holding the lock if
-             the lock is reentrant, like the default locks. Opening files from
-             several threads with a non-reentrant lock can therefore crash.
-
-        See engine open function for kwargs accepted by each specific engine.
-
-    Returns
-    -------
-    dataset : Dataset
-        The newly created dataset.
-
-    See Also
-    --------
-    open_mfdataset
-    load_dataset
-    open_dataarray
-
-    Notes
-    -----
-    For files with multiple groups, ``open_dataset`` reads only the selected
-    group (the root group by default). Use ``open_datatree`` to load the groups
-    into a tree, or ``open_groups`` to load each group into a dictionary. To
-    open one non-root group with ``open_dataset``, pass its path with the
-    ``group`` keyword argument.
-
-    ``open_dataset`` opens the file with read-only access. When you modify
-    values of a Dataset, even one linked to files on disk, only the in-memory
-    copy you are manipulating in xarray is modified: the original file on disk
-    is never touched.
-
-    Examples
-    --------
-    Open a dataset from a netCDF file. First, we create a file for this example:
-
-    >>> ds = xr.Dataset(
-    ...     {"a": ("time", [1.0, 2.0, 3.0])},
-    ...     coords={
-    ...         "time": ("time", [0.0, 1.0, 2.0], {"units": "days since 2000-01-01"})
-    ...     },
-    ... )
-    >>> ds.to_netcdf("example.nc")
-
-    The data is only loaded from the file when it is needed, and times are
-    decoded following the CF conventions:
-
-    >>> ds_disk = xr.open_dataset("example.nc")
-    >>> ds_disk
-    <xarray.Dataset> Size: 48B
-    Dimensions:  (time: 3)
-    Coordinates:
-      * time     (time) datetime64[ns] 24B 2000-01-01 2000-01-02 2000-01-03
-    Data variables:
-        a        (time) float64 24B ...
-    >>> ds_disk.close()
-
-    Keep the raw values of the time coordinate:
-
-    >>> with xr.open_dataset("example.nc", decode_times=False) as ds_disk:
-    ...     ds_disk
-    ...
-    <xarray.Dataset> Size: 48B
-    Dimensions:  (time: 3)
-    Coordinates:
-      * time     (time) float64 24B 0.0 1.0 2.0
-    Data variables:
-        a        (time) float64 24B ...
-
-    Open the data as dask arrays, using the chunks of the file on disk:
-
-    >>> with xr.open_dataset("example.nc", chunks={}) as ds_disk:
-    ...     ds_disk
-    ...
-    <xarray.Dataset> Size: 48B
-    Dimensions:  (time: 3)
-    Coordinates:
-      * time     (time) datetime64[ns] 24B 2000-01-01 2000-01-02 2000-01-03
-    Data variables:
-        a        (time) float64 24B dask.array<chunksize=(3,), meta=np.ndarray>
-
-    Open a dataset from a remote OPeNDAP URL:
-
-    >>> ds = xr.open_dataset(
-    ...     "https://psl.noaa.gov/thredds/dodsC/Datasets/ncep.reanalysis.dailyavgs/surface/air.sig995.1948.nc"
-    ... )  # doctest: +SKIP
-    """
-    if cache is None:
-        cache = chunks is None
-
-    if backend_kwargs is not None:
-        kwargs.update(backend_kwargs)
-
-    if engine is None:
-        engine = plugins.guess_engine(filename_or_obj)
-
-    if from_array_kwargs is None:
-        from_array_kwargs = {}
-
-    backend = plugins.get_backend(engine)
-
-    decoders = _resolve_decoders_kwargs(
-        decode_cf,
-        open_backend_dataset_parameters=backend.open_dataset_parameters,
-        mask_and_scale=mask_and_scale,
-        decode_times=decode_times,
-        decode_timedelta=decode_timedelta,
-        concat_characters=concat_characters,
-        use_cftime=use_cftime,
-        decode_coords=decode_coords,
-    )
-
-    overwrite_encoded_chunks = kwargs.pop("overwrite_encoded_chunks", None)
-    backend_ds = backend.open_dataset(
-        filename_or_obj,
-        drop_variables=drop_variables,
-        **decoders,
-        **kwargs,
-    )
-    ds = _dataset_from_backend_dataset(
-        backend_ds,
-        filename_or_obj,
-        engine,
-        chunks,
-        cache,
-        overwrite_encoded_chunks,
-        inline_array,
-        chunked_array_type,
-        from_array_kwargs,
-        drop_variables=drop_variables,
-        create_default_indexes=create_default_indexes,
-        **decoders,
-        **kwargs,
-    )
-    return ds
-
-
-def open_dataarray(
-    filename_or_obj: T_PathFileOrDataStore,
-    *,
-    engine: T_Engine = None,
-    chunks: T_Chunks | None = None,
-    cache: bool | None = None,
-    decode_cf: bool | None = None,
-    mask_and_scale: bool | None = None,
-    decode_times: (
-        bool | CFDatetimeCoder | Mapping[str, bool | CFDatetimeCoder] | None
-    ) = None,
-    decode_timedelta: bool | CFTimedeltaCoder | None = None,
-    use_cftime: bool | None = None,
-    concat_characters: bool | None = None,
-    decode_coords: Literal["coordinates", "all"] | bool | None = None,
-    drop_variables: str | Iterable[str] | None = None,
-    create_default_indexes: bool = True,
-    inline_array: bool = False,
-    chunked_array_type: str | None = None,
-    from_array_kwargs: dict[str, Any] | None = None,
-    backend_kwargs: dict[str, Any] | None = None,
-    **kwargs,
-) -> DataArray:
-    """Open a DataArray from a file or file-like object with a single data variable.
-
-    This is designed to read netCDF files with only one data variable. If
-    multiple variables are present then a ValueError is raised.
-
-    Parameters
-    ----------
-    filename_or_obj : str, Path, file-like, bytes, memoryview, DataStore or zarr store
-        Strings and Path objects are interpreted as a path to a netCDF file
-        or an OpenDAP URL and opened with python-netCDF4, unless the filename
-        ends with .gz, in which case the file is gunzipped and opened with
-        scipy.io.netcdf (only netCDF3 supported). Bytes, memoryview and
-        file-like objects are opened by scipy.io.netcdf (netCDF3) or h5netcdf
-        (netCDF4). Zarr stores (see ``zarr.storage.StoreLike``) are opened
-        with ``engine="zarr"``.
-    engine : {"netcdf4", "scipy", "pydap", "h5netcdf", "zarr", None}\
-        , installed backend \
-        or subclass of xarray.backends.BackendEntrypoint, optional
-        Engine to use when reading files. If not provided, the default engine
-        is chosen based on available dependencies, by default preferring
-        "netcdf4" over "h5netcdf" over "scipy" (customizable via
-        ``netcdf_engine_order`` in ``xarray.set_options()``). A custom backend
-        class (a subclass of ``BackendEntrypoint``) can also be used.
-    chunks : int, dict, 'auto' or None, default: None
-        If provided, used to load the data into dask arrays.
-
-        - ``chunks='auto'`` will use dask ``auto`` chunking taking into account the
-          engine preferred chunks.
-        - ``chunks=None`` skips using dask. This uses xarray's internally private
-          :ref:`lazy indexing classes <internal-design.lazy-indexing>`,
-          but data is eagerly loaded into memory as numpy arrays when accessed.
-          This can be more efficient for smaller arrays, though results may vary.
-        - ``chunks=-1`` loads the data with dask using a single chunk for all arrays.
-        - ``chunks={}`` loads the data with dask using engine preferred chunks if
-          exposed by the backend, otherwise with a single chunk for all arrays.
-
-        See dask chunking for more details.
-
-    cache : bool, optional
-        If True, cache data loaded from the underlying datastore in memory as
-        NumPy arrays when accessed to avoid reading from the underlying data-
-        store multiple times. Defaults to True unless you specify the `chunks`
-        argument to use dask, in which case it defaults to False. Does not
-        change the behavior of coordinates corresponding to dimensions, which
-        always load their data from disk into a ``pandas.Index``.
+        scipy.io.netcdf (only netCDF3 supported). Byte-strings or file-like
+        objects are opened by scipy.io.netcdf (netCDF3) or h5py (netCDF4/HDF).
+    group : str, optional
+        Path to the netCDF4 group in the given file to open (only works for
+        netCDF4 files).
     decode_cf : bool, optional
         Whether to decode these variables, assuming they were saved according
         to CF conventions.
@@ -797,23 +344,57 @@ def open_dataarray(
         taken from variable attributes (if they exist).  If the `_FillValue` or
         `missing_value` attribute contains multiple values a warning will be
         issued and all array values matching one of the multiple values will
-        be replaced by NA. This keyword may not be supported by all the backends.
-    decode_times : bool, CFDatetimeCoder or dict-like, optional
+        be replaced by NA. mask_and_scale defaults to True except for the
+        pseudonetcdf backend.
+    decode_times : bool, optional
         If True, decode times encoded in the standard NetCDF datetime format
-        into datetime objects. Otherwise, use :py:class:`coders.CFDatetimeCoder` or
-        leave them encoded as numbers.
-        Pass a mapping, e.g. ``{"my_variable": False}``,
-        to toggle this feature per-variable individually.
-        This keyword may not be supported by all the backends.
-    decode_timedelta : bool, optional
-        If True, decode variables and coordinates with time units in
-        {"days", "hours", "minutes", "seconds", "milliseconds", "microseconds"}
-        into timedelta objects. If False, leave them encoded as numbers.
-        If None (default), assume the same value of ``decode_times``; if
-        ``decode_times`` is a :py:class:`coders.CFDatetimeCoder` instance, this
-        takes the form of a :py:class:`coders.CFTimedeltaCoder` instance with a
-        matching ``time_unit``.
-        This keyword may not be supported by all the backends.
+        into datetime objects. Otherwise, leave them encoded as numbers.
+    concat_characters : bool, optional
+        If True, concatenate along the last dimension of character arrays to
+        form string arrays. Dimensions will only be concatenated over (and
+        removed) if they have no corresponding variable and if they are only
+        used as the last dimension of character arrays.
+    decode_coords : bool or {"coordinates", "all"}, optional
+        Controls which variables are set as coordinate variables:
+
+        - "coordinates" or True: Set variables referred to in the
+          ``'coordinates'`` attribute of the datasets or individual variables
+          as coordinate variables.
+        - "all": Set variables referred to in  ``'grid_mapping'``, ``'bounds'`` and
+          other attributes as coordinate variables.
+    engine : {"netcdf4", "scipy", "pydap", "h5netcdf", "pynio", "cfgrib", \
+        "pseudonetcdf", "zarr"}, optional
+        Engine to use when reading files. If not provided, the default engine
+        is chosen based on available dependencies, with a preference for
+        "netcdf4".
+    chunks : int or dict, optional
+        If chunks is provided, it is used to load the new dataset into dask
+        arrays. ``chunks=-1`` loads the dataset with dask using a single
+        chunk for all arrays. `chunks={}`` loads the dataset with dask using
+        engine preferred chunks if exposed by the backend, otherwise with
+        a single chunk for all arrays.
+        ``chunks='auto'`` will use dask ``auto`` chunking taking into account the
+        engine preferred chunks. See dask chunking for more details.
+    lock : False or lock-like, optional
+        Resource lock to use when reading data from disk. Only relevant when
+        using dask or another form of parallelism. By default, appropriate
+        locks are chosen to safely read and write files with the currently
+        active dask scheduler.
+    cache : bool, optional
+        If True, cache data loaded from the underlying datastore in memory as
+        NumPy arrays when accessed to avoid reading from the underlying data-
+        store multiple times. Defaults to True unless you specify the `chunks`
+        argument to use dask, in which case it defaults to False. Does not
+        change the behavior of coordinates corresponding to dimensions, which
+        always load their data from disk into a ``pandas.Index``.
+    drop_variables: str or iterable, optional
+        A variable or list of variables to exclude from being parsed from the
+        dataset. This may be useful to drop variables with problems or
+        inconsistent values.
+    backend_kwargs: dict, optional
+        A dictionary of keyword arguments to pass on to the backend. This
+        may be useful when backend options would improve performance or
+        allow user control of dataset processing.
     use_cftime: bool, optional
         Only relevant if encoded dates come from a standard calendar
         (e.g. "gregorian", "proleptic_gregorian", "standard", or not
@@ -823,17 +404,220 @@ def open_dataarray(
         ``cftime.datetime`` objects, regardless of whether or not they can be
         represented using ``np.datetime64[ns]`` objects.  If False, always
         decode times to ``np.datetime64[ns]`` objects; if this is not possible
-        raise an error. This keyword may not be supported by all the backends.
+        raise an error.
+    decode_timedelta : bool, optional
+        If True, decode variables and coordinates with time units in
+        {"days", "hours", "minutes", "seconds", "milliseconds", "microseconds"}
+        into timedelta objects. If False, leave them encoded as numbers.
+        If None (default), assume the same value of decode_time.
 
-        .. deprecated:: 2025.01.1
-           Please pass a :py:class:`coders.CFDatetimeCoder` instance initialized with ``use_cftime`` to the ``decode_times`` kwarg instead.
+    Returns
+    -------
+    dataset : Dataset
+        The newly created dataset.
 
+    Notes
+    -----
+    ``open_dataset`` opens the file with read-only access. When you modify
+    values of a Dataset, even one linked to files on disk, only the in-memory
+    copy you are manipulating in xarray is modified: the original file on disk
+    is never touched.
+
+    See Also
+    --------
+    open_mfdataset
+    """
+    if os.environ.get("XARRAY_BACKEND_API", "v1") == "v2":
+        kwargs = {k: v for k, v in locals().items() if v is not None}
+        from . import apiv2
+
+        return apiv2.open_dataset(**kwargs)
+
+    if mask_and_scale is None:
+        mask_and_scale = not engine == "pseudonetcdf"
+
+    if not decode_cf:
+        mask_and_scale = False
+        decode_times = False
+        concat_characters = False
+        decode_coords = False
+        decode_timedelta = False
+
+    if cache is None:
+        cache = chunks is None
+
+    if backend_kwargs is None:
+        backend_kwargs = {}
+
+    def maybe_decode_store(store, chunks):
+        ds = conventions.decode_cf(
+            store,
+            mask_and_scale=mask_and_scale,
+            decode_times=decode_times,
+            concat_characters=concat_characters,
+            decode_coords=decode_coords,
+            drop_variables=drop_variables,
+            use_cftime=use_cftime,
+            decode_timedelta=decode_timedelta,
+        )
+
+        _protect_dataset_variables_inplace(ds, cache)
+
+        if chunks is not None and engine != "zarr":
+            from dask.base import tokenize
+
+            # if passed an actual file path, augment the token with
+            # the file modification time
+            if isinstance(filename_or_obj, str) and not is_remote_uri(filename_or_obj):
+                mtime = os.path.getmtime(filename_or_obj)
+            else:
+                mtime = None
+            token = tokenize(
+                filename_or_obj,
+                mtime,
+                group,
+                decode_cf,
+                mask_and_scale,
+                decode_times,
+                concat_characters,
+                decode_coords,
+                engine,
+                chunks,
+                drop_variables,
+                use_cftime,
+                decode_timedelta,
+            )
+            name_prefix = "open_dataset-%s" % token
+            ds2 = ds.chunk(chunks, name_prefix=name_prefix, token=token)
+
+        elif engine == "zarr":
+            # adapted from Dataset.Chunk() and taken from open_zarr
+            if not (isinstance(chunks, (int, dict)) or chunks is None):
+                if chunks != "auto":
+                    raise ValueError(
+                        "chunks must be an int, dict, 'auto', or None. "
+                        "Instead found %s. " % chunks
+                    )
+
+            if chunks == "auto":
+                try:
+                    import dask.array  # noqa
+                except ImportError:
+                    chunks = None
+
+            # auto chunking needs to be here and not in ZarrStore because
+            # the variable chunks does not survive decode_cf
+            # return trivial case
+            if chunks is None:
+                return ds
+
+            if isinstance(chunks, int):
+                chunks = dict.fromkeys(ds.dims, chunks)
+
+            variables = {
+                k: _maybe_chunk(
+                    k,
+                    v,
+                    _get_chunk(v, chunks),
+                    overwrite_encoded_chunks=overwrite_encoded_chunks,
+                )
+                for k, v in ds.variables.items()
+            }
+            ds2 = ds._replace(variables)
+
+        else:
+            ds2 = ds
+        ds2.set_close(ds._close)
+        return ds2
+
+    filename_or_obj = _normalize_path(filename_or_obj)
+
+    if isinstance(filename_or_obj, AbstractDataStore):
+        store = filename_or_obj
+    else:
+        if engine is None:
+            engine = _autodetect_engine(filename_or_obj)
+
+        extra_kwargs = {}
+        if group is not None:
+            extra_kwargs["group"] = group
+        if lock is not None:
+            extra_kwargs["lock"] = lock
+
+        if engine == "zarr":
+            backend_kwargs = backend_kwargs.copy()
+            overwrite_encoded_chunks = backend_kwargs.pop(
+                "overwrite_encoded_chunks", None
+            )
+
+        opener = _get_backend_cls(engine)
+        store = opener(filename_or_obj, **extra_kwargs, **backend_kwargs)
+
+    with close_on_error(store):
+        ds = maybe_decode_store(store, chunks)
+
+    # Ensure source filename always stored in dataset object (GH issue #2550)
+    if "source" not in ds.encoding:
+        if isinstance(filename_or_obj, str):
+            ds.encoding["source"] = filename_or_obj
+
+    return ds
+
+
+def open_dataarray(
+    filename_or_obj,
+    group=None,
+    decode_cf=True,
+    mask_and_scale=None,
+    decode_times=True,
+    concat_characters=True,
+    decode_coords=True,
+    engine=None,
+    chunks=None,
+    lock=None,
+    cache=None,
+    drop_variables=None,
+    backend_kwargs=None,
+    use_cftime=None,
+    decode_timedelta=None,
+):
+    """Open an DataArray from a file or file-like object containing a single
+    data variable.
+
+    This is designed to read netCDF files with only one data variable. If
+    multiple variables are present then a ValueError is raised.
+
+    Parameters
+    ----------
+    filename_or_obj : str, Path, file-like or DataStore
+        Strings and Paths are interpreted as a path to a netCDF file or an
+        OpenDAP URL and opened with python-netCDF4, unless the filename ends
+        with .gz, in which case the file is gunzipped and opened with
+        scipy.io.netcdf (only netCDF3 supported). Byte-strings or file-like
+        objects are opened by scipy.io.netcdf (netCDF3) or h5py (netCDF4/HDF).
+    group : str, optional
+        Path to the netCDF4 group in the given file to open (only works for
+        netCDF4 files).
+    decode_cf : bool, optional
+        Whether to decode these variables, assuming they were saved according
+        to CF conventions.
+    mask_and_scale : bool, optional
+        If True, replace array values equal to `_FillValue` with NA and scale
+        values according to the formula `original_values * scale_factor +
+        add_offset`, where `_FillValue`, `scale_factor` and `add_offset` are
+        taken from variable attributes (if they exist).  If the `_FillValue` or
+        `missing_value` attribute contains multiple values a warning will be
+        issued and all array values matching one of the multiple values will
+        be replaced by NA. mask_and_scale defaults to True except for the
+        pseudonetcdf backend.
+    decode_times : bool, optional
+        If True, decode times encoded in the standard NetCDF datetime format
+        into datetime objects. Otherwise, leave them encoded as numbers.
     concat_characters : bool, optional
         If True, concatenate along the last dimension of character arrays to
         form string arrays. Dimensions will only be concatenated over (and
         removed) if they have no corresponding variable and if they are only
         used as the last dimension of character arrays.
-        This keyword may not be supported by all the backends.
     decode_coords : bool or {"coordinates", "all"}, optional
         Controls which variables are set as coordinate variables:
 
@@ -842,64 +626,51 @@ def open_dataarray(
           as coordinate variables.
         - "all": Set variables referred to in  ``'grid_mapping'``, ``'bounds'`` and
           other attributes as coordinate variables.
-
-        Only existing variables can be set as coordinates. Missing variables
-        will be silently ignored.
-    drop_variables: str or iterable of str, optional
+    engine : {"netcdf4", "scipy", "pydap", "h5netcdf", "pynio", "cfgrib"}, \
+        optional
+        Engine to use when reading files. If not provided, the default engine
+        is chosen based on available dependencies, with a preference for
+        "netcdf4".
+    chunks : int or dict, optional
+        If chunks is provided, it used to load the new dataset into dask
+        arrays.
+    lock : False or lock-like, optional
+        Resource lock to use when reading data from disk. Only relevant when
+        using dask or another form of parallelism. By default, appropriate
+        locks are chosen to safely read and write files with the currently
+        active dask scheduler.
+    cache : bool, optional
+        If True, cache data loaded from the underlying datastore in memory as
+        NumPy arrays when accessed to avoid reading from the underlying data-
+        store multiple times. Defaults to True unless you specify the `chunks`
+        argument to use dask, in which case it defaults to False. Does not
+        change the behavior of coordinates corresponding to dimensions, which
+        always load their data from disk into a ``pandas.Index``.
+    drop_variables: str or iterable, optional
         A variable or list of variables to exclude from being parsed from the
         dataset. This may be useful to drop variables with problems or
         inconsistent values.
-    create_default_indexes : bool, default: True
-        If True, create pandas indexes for :term:`dimension coordinates <dimension coordinate>`,
-        which loads the coordinate data into memory. Set it to False if you want to avoid loading
-        data into memory.
-
-        Note that backends can still choose to create other indexes. If you want to control that,
-        please refer to the backend's documentation.
-    inline_array: bool, default: False
-        How to include the array in the dask task graph.
-        By default(``inline_array=False``) the array is included in a task by
-        itself, and each chunk refers to that task by its key. With
-        ``inline_array=True``, Dask will instead inline the array directly
-        in the values of the task graph. See :py:func:`dask.array.from_array`.
-    chunked_array_type: str, optional
-        Which chunked array type to coerce the underlying data array to.
-        Defaults to 'dask' if installed, else whatever is registered via the `ChunkManagerEntryPoint` system.
-        Experimental API that should not be relied upon.
-    from_array_kwargs: dict
-        Additional keyword arguments passed on to the `ChunkManagerEntrypoint.from_array` method used to create
-        chunked arrays, via whichever chunk manager is specified through the `chunked_array_type` kwarg.
-        For example if :py:func:`dask.array.Array` objects are used for chunking, additional kwargs will be passed
-        to :py:func:`dask.array.from_array`. Experimental API that should not be relied upon.
-    backend_kwargs: dict
-        Additional keyword arguments passed on to the engine open function,
-        equivalent to `**kwargs`.
-    **kwargs: dict
-        Additional keyword arguments passed on to the engine open function.
-        For example:
-
-        - 'group': path to the netCDF4 group in the given file to open given as
-          a str,supported by "netcdf4", "h5netcdf", "zarr".
-        - 'lock': resource lock to use when reading data from disk. Only
-          relevant when using dask or another form of parallelism. By default,
-          appropriate locks are chosen to safely read and write files with the
-          currently active dask scheduler. Supported by "netcdf4", "h5netcdf",
-          "scipy".
-
-          .. warning::
-             A custom lock replaces the default locks, which also protect
-             libraries that are not thread-safe, like netCDF-C and HDF5. It
-             must therefore prevent concurrent access to those libraries as
-             well. Also, "netcdf4" only reads metadata while holding the lock if
-             the lock is reentrant, like the default locks. Opening files from
-             several threads with a non-reentrant lock can therefore crash.
-
-        See engine open function for kwargs accepted by each specific engine.
-
-    See Also
-    --------
-    open_dataset
-    load_dataarray
+    backend_kwargs: dict, optional
+        A dictionary of keyword arguments to pass on to the backend. This
+        may be useful when backend options would improve performance or
+        allow user control of dataset processing. If using fsspec URLs,
+        include the key "storage_options" to pass arguments to the
+        storage layer.
+    use_cftime: bool, optional
+        Only relevant if encoded dates come from a standard calendar
+        (e.g. "gregorian", "proleptic_gregorian", "standard", or not
+        specified).  If None (default), attempt to decode times to
+        ``np.datetime64[ns]`` objects; if this is not possible, decode times to
+        ``cftime.datetime`` objects. If True, always decode times to
+        ``cftime.datetime`` objects, regardless of whether or not they can be
+        represented using ``np.datetime64[ns]`` objects.  If False, always
+        decode times to ``np.datetime64[ns]`` objects; if this is not possible
+        raise an error.
+    decode_timedelta : bool, optional
+        If True, decode variables and coordinates with time units in
+        {"days", "hours", "minutes", "seconds", "milliseconds", "microseconds"}
+        into timedelta objects. If False, leave them encoded as numbers.
+        If None (default), assume the same value of decode_time.
 
     Notes
     -----
@@ -910,24 +681,14 @@ def open_dataarray(
     All parameters are passed directly to `xarray.open_dataset`. See that
     documentation for further details.
 
-    Examples
+    See also
     --------
-    Open a DataArray from a netCDF file. First, we create a file for this example:
-
-    >>> da = xr.DataArray([1.0, 2.0, 3.0], dims="x", name="a")
-    >>> da.to_netcdf("example.nc")
-
-    The data is only loaded from the file when it is needed:
-
-    >>> da_disk = xr.open_dataarray("example.nc")
-    >>> da_disk
-    <xarray.DataArray 'a' (x: 3)> Size: 24B
-    [3 values with dtype=float64]
-    Dimensions without coordinates: x
-    >>> da_disk.close()
+    open_dataset
     """
+
     dataset = open_dataset(
         filename_or_obj,
+        group=group,
         decode_cf=decode_cf,
         mask_and_scale=mask_and_scale,
         decode_times=decode_times,
@@ -935,28 +696,20 @@ def open_dataarray(
         decode_coords=decode_coords,
         engine=engine,
         chunks=chunks,
+        lock=lock,
         cache=cache,
         drop_variables=drop_variables,
-        create_default_indexes=create_default_indexes,
-        inline_array=inline_array,
-        chunked_array_type=chunked_array_type,
-        from_array_kwargs=from_array_kwargs,
         backend_kwargs=backend_kwargs,
         use_cftime=use_cftime,
         decode_timedelta=decode_timedelta,
-        **kwargs,
     )
 
     if len(dataset.data_vars) != 1:
-        if len(dataset.data_vars) == 0:
-            msg = "Given file dataset contains no data variables."
-        else:
-            msg = (
-                "Given file dataset contains more than one data "
-                "variable. Please read with xarray.open_dataset and "
-                "then select the variable you want."
-            )
-        raise ValueError(msg)
+        raise ValueError(
+            "Given file dataset contains more than one data "
+            "variable. Please read with xarray.open_dataset and "
+            "then select the variable you want."
+        )
     else:
         (data_array,) = dataset.data_vars.values()
 
@@ -974,584 +727,22 @@ def open_dataarray(
     return data_array
 
 
-def open_datatree(
-    filename_or_obj: T_PathFileOrDataStore,
-    *,
-    engine: T_Engine = None,
-    chunks: T_Chunks | None = None,
-    cache: bool | None = None,
-    decode_cf: bool | None = None,
-    mask_and_scale: bool | Mapping[str, bool] | None = None,
-    decode_times: (
-        bool | CFDatetimeCoder | Mapping[str, bool | CFDatetimeCoder] | None
-    ) = None,
-    decode_timedelta: (
-        bool | CFTimedeltaCoder | Mapping[str, bool | CFTimedeltaCoder] | None
-    ) = None,
-    use_cftime: bool | Mapping[str, bool] | None = None,
-    concat_characters: bool | Mapping[str, bool] | None = None,
-    decode_coords: Literal["coordinates", "all"] | bool | None = None,
-    drop_variables: str | Iterable[str] | None = None,
-    create_default_indexes: bool = True,
-    inline_array: bool = False,
-    chunked_array_type: str | None = None,
-    from_array_kwargs: dict[str, Any] | None = None,
-    backend_kwargs: dict[str, Any] | None = None,
-    **kwargs,
-) -> DataTree:
-    """Open and decode a DataTree from a file or file-like object, creating one tree node for each group in the file.
-
-    Parameters
-    ----------
-    filename_or_obj : str, Path, file-like, bytes, memoryview, DataStore or zarr store
-        Strings and Path objects are interpreted as a path to a netCDF file or
-        Zarr store. Bytes and memoryview objects are interpreted as file
-        contents. Zarr stores (see ``zarr.storage.StoreLike``) are opened with
-        ``engine="zarr"``.
-    engine : {"netcdf4", "h5netcdf", "zarr", None}, \
-             installed backend or xarray.backends.BackendEntrypoint, optional
-        Engine to use when reading files. If not provided, the default engine
-        is chosen based on available dependencies, by default preferring
-        "h5netcdf" over "netcdf4" (customizable via ``netcdf_engine_order`` in
-        ``xarray.set_options()``). A custom backend class (a subclass of
-        ``BackendEntrypoint``) can also be used.
-    chunks : int, dict, 'auto' or None, default: None
-        If provided, used to load the data into dask arrays.
-
-        - ``chunks="auto"`` will use dask ``auto`` chunking taking into account the
-          engine preferred chunks.
-        - ``chunks=None`` skips using dask. This uses xarray's internally private
-          :ref:`lazy indexing classes <internal-design.lazy-indexing>`,
-          but data is eagerly loaded into memory as numpy arrays when accessed.
-          This can be more efficient for smaller arrays, though results may vary.
-        - ``chunks=-1`` loads the data with dask using a single chunk for all arrays.
-        - ``chunks={}`` loads the data with dask using the engine's preferred chunk
-          size, generally identical to the format's chunk size. If not available, a
-          single chunk for all arrays.
-
-        See dask chunking for more details.
-    cache : bool, optional
-        If True, cache data loaded from the underlying datastore in memory as
-        NumPy arrays when accessed to avoid reading from the underlying data-
-        store multiple times. Defaults to True unless you specify the `chunks`
-        argument to use dask, in which case it defaults to False. Does not
-        change the behavior of coordinates corresponding to dimensions, which
-        always load their data from disk into a ``pandas.Index``.
-    decode_cf : bool, optional
-        Whether to decode these variables, assuming they were saved according
-        to CF conventions.
-    mask_and_scale : bool or dict-like, optional
-        If True, replace array values equal to `_FillValue` with NA and scale
-        values according to the formula `original_values * scale_factor +
-        add_offset`, where `_FillValue`, `scale_factor` and `add_offset` are
-        taken from variable attributes (if they exist).  If the `_FillValue` or
-        `missing_value` attribute contains multiple values a warning will be
-        issued and all array values matching one of the multiple values will
-        be replaced by NA. Pass a mapping, e.g. ``{"my_variable": False}``,
-        to toggle this feature per-variable individually.
-        This keyword may not be supported by all the backends.
-    decode_times : bool, CFDatetimeCoder or dict-like, optional
-        If True, decode times encoded in the standard NetCDF datetime format
-        into datetime objects. Otherwise, use :py:class:`coders.CFDatetimeCoder` or
-        leave them encoded as numbers.
-        Pass a mapping, e.g. ``{"my_variable": False}``,
-        to toggle this feature per-variable individually.
-        This keyword may not be supported by all the backends.
-    decode_timedelta : bool or dict-like, optional
-        If True, decode variables and coordinates with time units in
-        {"days", "hours", "minutes", "seconds", "milliseconds", "microseconds"}
-        into timedelta objects. If False, leave them encoded as numbers.
-        If None (default), assume the same value of ``decode_times``; if
-        ``decode_times`` is a :py:class:`coders.CFDatetimeCoder` instance, this
-        takes the form of a :py:class:`coders.CFTimedeltaCoder` instance with a
-        matching ``time_unit``.
-        Pass a mapping, e.g. ``{"my_variable": False}``,
-        to toggle this feature per-variable individually.
-        This keyword may not be supported by all the backends.
-    use_cftime: bool or dict-like, optional
-        Only relevant if encoded dates come from a standard calendar
-        (e.g. "gregorian", "proleptic_gregorian", "standard", or not
-        specified).  If None (default), attempt to decode times to
-        ``np.datetime64[ns]`` objects; if this is not possible, decode times to
-        ``cftime.datetime`` objects. If True, always decode times to
-        ``cftime.datetime`` objects, regardless of whether or not they can be
-        represented using ``np.datetime64[ns]`` objects.  If False, always
-        decode times to ``np.datetime64[ns]`` objects; if this is not possible
-        raise an error. Pass a mapping, e.g. ``{"my_variable": False}``,
-        to toggle this feature per-variable individually.
-        This keyword may not be supported by all the backends.
-
-        .. deprecated:: 2025.01.1
-           Please pass a :py:class:`coders.CFDatetimeCoder` instance initialized with ``use_cftime`` to the ``decode_times`` kwarg instead.
-
-    concat_characters : bool or dict-like, optional
-        If True, concatenate along the last dimension of character arrays to
-        form string arrays. Dimensions will only be concatenated over (and
-        removed) if they have no corresponding variable and if they are only
-        used as the last dimension of character arrays.
-        Pass a mapping, e.g. ``{"my_variable": False}``,
-        to toggle this feature per-variable individually.
-        This keyword may not be supported by all the backends.
-    decode_coords : bool or {"coordinates", "all"}, optional
-        Controls which variables are set as coordinate variables:
-
-        - "coordinates" or True: Set variables referred to in the
-          ``'coordinates'`` attribute of the datasets or individual variables
-          as coordinate variables.
-        - "all": Set variables referred to in  ``'grid_mapping'``, ``'bounds'`` and
-          other attributes as coordinate variables.
-
-        Only existing variables can be set as coordinates. Missing variables
-        will be silently ignored.
-    drop_variables: str or iterable of str, optional
-        A variable or list of variables to exclude from being parsed from the
-        dataset. This may be useful to drop variables with problems or
-        inconsistent values.
-    create_default_indexes : bool, default: True
-        If True, create pandas indexes for :term:`dimension coordinates <dimension coordinate>`,
-        which loads the coordinate data into memory. Set it to False if you want to avoid loading
-        data into memory.
-
-        Note that backends can still choose to create other indexes. If you want to control that,
-        please refer to the backend's documentation.
-    inline_array: bool, default: False
-        How to include the array in the dask task graph.
-        By default(``inline_array=False``) the array is included in a task by
-        itself, and each chunk refers to that task by its key. With
-        ``inline_array=True``, Dask will instead inline the array directly
-        in the values of the task graph. See :py:func:`dask.array.from_array`.
-    chunked_array_type: str, optional
-        Which chunked array type to coerce this datasets' arrays to.
-        Defaults to 'dask' if installed, else whatever is registered via the `ChunkManagerEntryPoint` system.
-        Experimental API that should not be relied upon.
-    from_array_kwargs: dict
-        Additional keyword arguments passed on to the `ChunkManagerEntrypoint.from_array` method used to create
-        chunked arrays, via whichever chunk manager is specified through the `chunked_array_type` kwarg.
-        For example if :py:func:`dask.array.Array` objects are used for chunking, additional kwargs will be passed
-        to :py:func:`dask.array.from_array`. Experimental API that should not be relied upon.
-    backend_kwargs: dict
-        Additional keyword arguments passed on to the engine open function,
-        equivalent to `**kwargs`.
-    **kwargs: dict
-        Additional keyword arguments passed on to the engine open function.
-        For example:
-
-        - 'group': path to the group in the given file to open as the root group as
-          a str.
-        - 'lock': resource lock to use when reading data from disk. Only
-          relevant when using dask or another form of parallelism. By default,
-          appropriate locks are chosen to safely read and write files with the
-          currently active dask scheduler. Supported by "netcdf4", "h5netcdf",
-          "scipy".
-
-          .. warning::
-             A custom lock replaces the default locks, which also protect
-             libraries that are not thread-safe, like netCDF-C and HDF5. It
-             must therefore prevent concurrent access to those libraries as
-             well. Also, "netcdf4" only reads metadata while holding the lock if
-             the lock is reentrant, like the default locks. Opening files from
-             several threads with a non-reentrant lock can therefore crash.
-
-        See engine open function for kwargs accepted by each specific engine.
-
-    Returns
-    -------
-    tree : DataTree
-        The newly created datatree.
-
-    See Also
-    --------
-    xarray.open_groups
-    xarray.open_dataset
-
-    Notes
-    -----
-    ``open_datatree`` opens the file with read-only access. When you modify
-    values of a DataTree, even one linked to files on disk, only the in-memory
-    copy you are manipulating in xarray is modified: the original file on disk
-    is never touched.
-    """
-    if cache is None:
-        cache = chunks is None
-
-    if backend_kwargs is not None:
-        kwargs.update(backend_kwargs)
-
-    if engine is None:
-        engine = plugins.guess_engine(filename_or_obj, must_support_groups=True)
-
-    if from_array_kwargs is None:
-        from_array_kwargs = {}
-
-    backend = plugins.get_backend(engine)
-
-    decoders = _resolve_decoders_kwargs(
-        decode_cf,
-        open_backend_dataset_parameters=backend.open_dataset_parameters,
-        mask_and_scale=mask_and_scale,
-        decode_times=decode_times,
-        decode_timedelta=decode_timedelta,
-        concat_characters=concat_characters,
-        use_cftime=use_cftime,
-        decode_coords=decode_coords,
-    )
-    overwrite_encoded_chunks = kwargs.pop("overwrite_encoded_chunks", None)
-
-    backend_tree = backend.open_datatree(
-        filename_or_obj,
-        drop_variables=drop_variables,
-        **decoders,
-        **kwargs,
-    )
-
-    tree = _datatree_from_backend_datatree(
-        backend_tree,
-        filename_or_obj,
-        engine,
-        chunks,
-        cache,
-        overwrite_encoded_chunks,
-        inline_array,
-        chunked_array_type,
-        from_array_kwargs,
-        drop_variables=drop_variables,
-        create_default_indexes=create_default_indexes,
-        **decoders,
-        **kwargs,
-    )
-
-    return tree
-
-
-def open_groups(
-    filename_or_obj: T_PathFileOrDataStore,
-    *,
-    engine: T_Engine = None,
-    chunks: T_Chunks | None = None,
-    cache: bool | None = None,
-    decode_cf: bool | None = None,
-    mask_and_scale: bool | Mapping[str, bool] | None = None,
-    decode_times: (
-        bool | CFDatetimeCoder | Mapping[str, bool | CFDatetimeCoder] | None
-    ) = None,
-    decode_timedelta: (
-        bool | CFTimedeltaCoder | Mapping[str, bool | CFTimedeltaCoder] | None
-    ) = None,
-    use_cftime: bool | Mapping[str, bool] | None = None,
-    concat_characters: bool | Mapping[str, bool] | None = None,
-    decode_coords: Literal["coordinates", "all"] | bool | None = None,
-    drop_variables: str | Iterable[str] | None = None,
-    create_default_indexes: bool = True,
-    inline_array: bool = False,
-    chunked_array_type: str | None = None,
-    from_array_kwargs: dict[str, Any] | None = None,
-    backend_kwargs: dict[str, Any] | None = None,
-    **kwargs,
-) -> dict[str, Dataset]:
-    """Open and decode a file or file-like object, creating a dictionary containing one xarray Dataset for each group in the file.
-
-    Useful for an HDF file ("netcdf4" or "h5netcdf") containing many groups that are not alignable with their parents
-    and cannot be opened directly with ``open_datatree``. It is encouraged to use this function to inspect your data,
-    then make the necessary changes to make the structure coercible to a `DataTree` object before calling `DataTree.from_dict()` and proceeding with your analysis.
-
-    Parameters
-    ----------
-    filename_or_obj : str, Path, file-like, bytes, memoryview, DataStore or zarr store
-        Strings and Path objects are interpreted as a path to a netCDF file or
-        Zarr store. Bytes and memoryview objects are interpreted as file
-        contents. Zarr stores (see ``zarr.storage.StoreLike``) are opened with
-        ``engine="zarr"``.
-    engine : {"netcdf4", "h5netcdf", "zarr", None}, \
-             installed backend or xarray.backends.BackendEntrypoint, optional
-        Engine to use when reading files. If not provided, the default engine
-        is chosen based on available dependencies, by default preferring
-        "h5netcdf" over "netcdf4" (customizable via ``netcdf_engine_order`` in
-        ``xarray.set_options()``). A custom backend class (a subclass of
-        ``BackendEntrypoint``) can also be used.
-        can also be used.
-    chunks : int, dict, 'auto' or None, default: None
-        If provided, used to load the data into dask arrays.
-
-        - ``chunks="auto"`` will use dask ``auto`` chunking taking into account the
-          engine preferred chunks.
-        - ``chunks=None`` skips using dask. This uses xarray's internally private
-          :ref:`lazy indexing classes <internal-design.lazy-indexing>`,
-          but data is eagerly loaded into memory as numpy arrays when accessed.
-          This can be more efficient for smaller arrays, though results may vary.
-        - ``chunks=-1`` loads the data with dask using a single chunk for all arrays.
-        - ``chunks={}`` loads the data with dask using the engine's preferred chunk
-          size, generally identical to the format's chunk size. If not available, a
-          single chunk for all arrays.
-
-        See dask chunking for more details.
-    cache : bool, optional
-        If True, cache data loaded from the underlying datastore in memory as
-        NumPy arrays when accessed to avoid reading from the underlying data-
-        store multiple times. Defaults to True unless you specify the `chunks`
-        argument to use dask, in which case it defaults to False. Does not
-        change the behavior of coordinates corresponding to dimensions, which
-        always load their data from disk into a ``pandas.Index``.
-    decode_cf : bool, optional
-        Whether to decode these variables, assuming they were saved according
-        to CF conventions.
-    mask_and_scale : bool or dict-like, optional
-        If True, replace array values equal to `_FillValue` with NA and scale
-        values according to the formula `original_values * scale_factor +
-        add_offset`, where `_FillValue`, `scale_factor` and `add_offset` are
-        taken from variable attributes (if they exist).  If the `_FillValue` or
-        `missing_value` attribute contains multiple values a warning will be
-        issued and all array values matching one of the multiple values will
-        be replaced by NA. Pass a mapping, e.g. ``{"my_variable": False}``,
-        to toggle this feature per-variable individually.
-        This keyword may not be supported by all the backends.
-    decode_times : bool, CFDatetimeCoder or dict-like, optional
-        If True, decode times encoded in the standard NetCDF datetime format
-        into datetime objects. Otherwise, use :py:class:`coders.CFDatetimeCoder` or
-        leave them encoded as numbers.
-        Pass a mapping, e.g. ``{"my_variable": False}``,
-        to toggle this feature per-variable individually.
-        This keyword may not be supported by all the backends.
-    decode_timedelta : bool or dict-like, optional
-        If True, decode variables and coordinates with time units in
-        {"days", "hours", "minutes", "seconds", "milliseconds", "microseconds"}
-        into timedelta objects. If False, leave them encoded as numbers.
-        If None (default), assume the same value of ``decode_times``; if
-        ``decode_times`` is a :py:class:`coders.CFDatetimeCoder` instance, this
-        takes the form of a :py:class:`coders.CFTimedeltaCoder` instance with a
-        matching ``time_unit``.
-        This keyword may not be supported by all the backends.
-    use_cftime: bool or dict-like, optional
-        Only relevant if encoded dates come from a standard calendar
-        (e.g. "gregorian", "proleptic_gregorian", "standard", or not
-        specified).  If None (default), attempt to decode times to
-        ``np.datetime64[ns]`` objects; if this is not possible, decode times to
-        ``cftime.datetime`` objects. If True, always decode times to
-        ``cftime.datetime`` objects, regardless of whether or not they can be
-        represented using ``np.datetime64[ns]`` objects.  If False, always
-        decode times to ``np.datetime64[ns]`` objects; if this is not possible
-        raise an error. Pass a mapping, e.g. ``{"my_variable": False}``,
-        to toggle this feature per-variable individually.
-        This keyword may not be supported by all the backends.
-
-        .. deprecated:: 2025.01.1
-           Please pass a :py:class:`coders.CFDatetimeCoder` instance initialized with ``use_cftime`` to the ``decode_times`` kwarg instead.
-
-    concat_characters : bool or dict-like, optional
-        If True, concatenate along the last dimension of character arrays to
-        form string arrays. Dimensions will only be concatenated over (and
-        removed) if they have no corresponding variable and if they are only
-        used as the last dimension of character arrays.
-        Pass a mapping, e.g. ``{"my_variable": False}``,
-        to toggle this feature per-variable individually.
-        This keyword may not be supported by all the backends.
-    decode_coords : bool or {"coordinates", "all"}, optional
-        Controls which variables are set as coordinate variables:
-
-        - "coordinates" or True: Set variables referred to in the
-          ``'coordinates'`` attribute of the datasets or individual variables
-          as coordinate variables.
-        - "all": Set variables referred to in  ``'grid_mapping'``, ``'bounds'`` and
-          other attributes as coordinate variables.
-
-        Only existing variables can be set as coordinates. Missing variables
-        will be silently ignored.
-    drop_variables: str or iterable of str, optional
-        A variable or list of variables to exclude from being parsed from the
-        dataset. This may be useful to drop variables with problems or
-        inconsistent values.
-    create_default_indexes : bool, default: True
-        If True, create pandas indexes for :term:`dimension coordinates <dimension coordinate>`,
-        which loads the coordinate data into memory. Set it to False if you want to avoid loading
-        data into memory.
-
-        Note that backends can still choose to create other indexes. If you want to control that,
-        please refer to the backend's documentation.
-    inline_array: bool, default: False
-        How to include the array in the dask task graph.
-        By default(``inline_array=False``) the array is included in a task by
-        itself, and each chunk refers to that task by its key. With
-        ``inline_array=True``, Dask will instead inline the array directly
-        in the values of the task graph. See :py:func:`dask.array.from_array`.
-    chunked_array_type: str, optional
-        Which chunked array type to coerce this datasets' arrays to.
-        Defaults to 'dask' if installed, else whatever is registered via the `ChunkManagerEntryPoint` system.
-        Experimental API that should not be relied upon.
-    from_array_kwargs: dict
-        Additional keyword arguments passed on to the `ChunkManagerEntrypoint.from_array` method used to create
-        chunked arrays, via whichever chunk manager is specified through the `chunked_array_type` kwarg.
-        For example if :py:func:`dask.array.Array` objects are used for chunking, additional kwargs will be passed
-        to :py:func:`dask.array.from_array`. Experimental API that should not be relied upon.
-    backend_kwargs: dict
-        Additional keyword arguments passed on to the engine open function,
-        equivalent to `**kwargs`.
-    **kwargs: dict
-        Additional keyword arguments passed on to the engine open function.
-        For example:
-
-        - 'group': path to the group in the given file to open as the root group as
-          a str.
-        - 'lock': resource lock to use when reading data from disk. Only
-          relevant when using dask or another form of parallelism. By default,
-          appropriate locks are chosen to safely read and write files with the
-          currently active dask scheduler. Supported by "netcdf4", "h5netcdf",
-          "scipy".
-
-          .. warning::
-             A custom lock replaces the default locks, which also protect
-             libraries that are not thread-safe, like netCDF-C and HDF5. It
-             must therefore prevent concurrent access to those libraries as
-             well. Also, "netcdf4" only reads metadata while holding the lock if
-             the lock is reentrant, like the default locks. Opening files from
-             several threads with a non-reentrant lock can therefore crash.
-
-        See engine open function for kwargs accepted by each specific engine.
-
-    Returns
-    -------
-    groups : dict of str to xarray.Dataset
-        The groups as Dataset objects
-
-    See Also
-    --------
-    xarray.open_datatree
-    xarray.open_dataset
-    xarray.DataTree.from_dict
-
-    Notes
-    -----
-    ``open_groups`` opens the file with read-only access. When you modify
-    values of a Dataset, even one linked to files on disk, only the in-memory
-    copy you are manipulating in xarray is modified: the original file on disk
-    is never touched.
-
-    Examples
-    --------
-    Open groups from a netCDF file as a dictionary of Datasets. First, create a
-    file with groups:
-
-    >>> ds1 = xr.Dataset({"a": ("x", [1.0, 2.0, 3.0])})
-    >>> ds2 = xr.Dataset({"b": ("y", [4.0, 5.0])})
-    >>> ds1.to_netcdf("example.nc", group="group1", mode="w")
-    >>> ds2.to_netcdf("example.nc", group="group2", mode="a")
-
-    The dictionary includes the root group:
-
-    >>> groups = xr.open_groups("example.nc")
-    >>> sorted(groups)
-    ['/', '/group1', '/group2']
-    >>> groups["/group1"]
-    <xarray.Dataset> Size: 24B
-    Dimensions:  (x: 3)
-    Dimensions without coordinates: x
-    Data variables:
-        a        (x) float64 24B ...
-    >>> for ds in groups.values():
-    ...     ds.close()
-    ...
-    """
-    if cache is None:
-        cache = chunks is None
-
-    if backend_kwargs is not None:
-        kwargs.update(backend_kwargs)
-
-    if engine is None:
-        engine = plugins.guess_engine(filename_or_obj, must_support_groups=True)
-
-    if from_array_kwargs is None:
-        from_array_kwargs = {}
-
-    backend = plugins.get_backend(engine)
-
-    decoders = _resolve_decoders_kwargs(
-        decode_cf,
-        open_backend_dataset_parameters=(),
-        mask_and_scale=mask_and_scale,
-        decode_times=decode_times,
-        decode_timedelta=decode_timedelta,
-        concat_characters=concat_characters,
-        use_cftime=use_cftime,
-        decode_coords=decode_coords,
-    )
-    overwrite_encoded_chunks = kwargs.pop("overwrite_encoded_chunks", None)
-
-    backend_groups = backend.open_groups_as_dict(
-        filename_or_obj,
-        drop_variables=drop_variables,
-        **decoders,
-        **kwargs,
-    )
-
-    groups = {
-        name: _dataset_from_backend_dataset(
-            backend_ds,
-            filename_or_obj,
-            engine,
-            chunks,
-            cache,
-            overwrite_encoded_chunks,
-            inline_array,
-            chunked_array_type,
-            from_array_kwargs,
-            drop_variables=drop_variables,
-            create_default_indexes=create_default_indexes,
-            **decoders,
-            **kwargs,
-        )
-        for name, backend_ds in backend_groups.items()
-    }
-
-    return groups
-
-
-def _remove_path[FLike: str | ReadBuffer](
-    paths: NestedSequence[FLike], paths_to_remove: set[FLike]
-) -> NestedSequence[FLike]:
-    # Initialize an empty list to store the result
-    result: list[Union[FLike, NestedSequence[FLike]]] = []
-
-    for item in paths:
-        if isinstance(item, list):
-            # If the current item is a list, recursively call remove_elements on it
-            nested_result = _remove_path(item, paths_to_remove)
-            if nested_result:  # Only add non-empty lists to avoid adding empty lists
-                result.append(nested_result)
-        elif item not in paths_to_remove:
-            # Add the item to the result if it is not in the set of elements to remove
-            result.append(item)
-
-    return result
-
-
 def open_mfdataset(
-    paths: (
-        str | os.PathLike | ReadBuffer | NestedSequence[str | os.PathLike | ReadBuffer]
-    ),
-    chunks: T_Chunks | None = None,
-    concat_dim: (
-        str
-        | DataArray
-        | Index
-        | Sequence[str]
-        | Sequence[DataArray]
-        | Sequence[Index]
-        | None
-    ) = None,
-    compat: CompatOptions | CombineKwargDefault = _COMPAT_DEFAULT,
-    preprocess: Callable[[Dataset], Dataset] | None = None,
-    engine: T_Engine = None,
-    data_vars: (
-        Literal["all", "minimal", "different"] | list[str] | CombineKwargDefault | None
-    ) = _DATA_VARS_DEFAULT,
-    coords=_COORDS_DEFAULT,
-    combine: Literal["by_coords", "nested"] = "by_coords",
-    parallel: bool = False,
-    join: JoinOptions | CombineKwargDefault = _JOIN_DEFAULT,
-    attrs_file: str | os.PathLike | None = None,
-    combine_attrs: CombineAttrsOptions = "override",
-    errors: ErrorOptionsWithWarn = "raise",
+    paths,
+    chunks=None,
+    concat_dim=None,
+    compat="no_conflicts",
+    preprocess=None,
+    engine=None,
+    lock=None,
+    data_vars="all",
+    coords="different",
+    combine="by_coords",
+    parallel=False,
+    join="outer",
+    attrs_file=None,
     **kwargs,
-) -> Dataset:
+):
     """Open multiple files as a single dataset.
 
     If combine='by_coords' then the function ``combine_by_coords`` is used to combine
@@ -1565,22 +756,21 @@ def open_mfdataset(
 
     Parameters
     ----------
-    paths : str or nested sequence of paths
+    paths : str or sequence
         Either a string glob in the form ``"path/to/my/files/*.nc"`` or an explicit list of
         files to open. Paths can be given as strings or as pathlib Paths. If
         concatenation along more than one dimension is desired, then ``paths`` must be a
         nested list-of-lists (see ``combine_nested`` for details). (A string glob will
         be expanded to a 1-dimensional list.)
-    chunks : int, dict, 'auto' or None, optional
+    chunks : int or dict, optional
         Dictionary with keys given by dimension names and values given by chunk sizes.
         In general, these should divide the dimensions of each dataset. If int, chunk
-        each dimension by ``chunks``. By default, chunks will be chosen to match the
-        chunks on disk. This may impact performance: please see the full documentation
-        for more details [2]_. This argument is evaluated on a per-file basis, so chunk
-        sizes that span multiple files will be ignored.
-    concat_dim : str, DataArray, Index or a Sequence of these or None, optional
+        each dimension by ``chunks``. By default, chunks will be chosen to load entire
+        input files into memory at once. This has a major impact on performance: please
+        see the full documentation for more details [2]_.
+    concat_dim : str, or list of str, DataArray, Index or None, optional
         Dimensions to concatenate files along.  You only need to provide this argument
-        if ``combine='nested'``, and if any of the dimensions along which you want to
+        if ``combine='by_coords'``, and if any of the dimensions along which you want to
         concatenate is not a dimension in the original datasets, e.g., if you want to
         stack a collection of 2D arrays along a third dimension. Set
         ``concat_dim=[..., None, ...]`` explicitly to disable concatenation along a
@@ -1591,7 +781,7 @@ def open_mfdataset(
         Whether ``xarray.combine_by_coords`` or ``xarray.combine_nested`` is used to
         combine all the data. Default is to use ``xarray.combine_by_coords``.
     compat : {"identical", "equals", "broadcast_equals", \
-              "no_conflicts", "override"}, default: "no_conflicts"
+              "no_conflicts", "override"}, optional
         String indicating how to compare variables of the same name for
         potential conflicts when merging:
 
@@ -1609,15 +799,17 @@ def open_mfdataset(
         If provided, call this function on each dataset prior to concatenation.
         You can find the file-name from which each dataset was loaded in
         ``ds.encoding["source"]``.
-    engine : {"netcdf4", "scipy", "pydap", "h5netcdf", "zarr", None}\
-        , installed backend \
-        or subclass of xarray.backends.BackendEntrypoint, optional
+    engine : {"netcdf4", "scipy", "pydap", "h5netcdf", "pynio", "cfgrib", "zarr"}, \
+        optional
         Engine to use when reading files. If not provided, the default engine
-        is chosen based on available dependencies, by default preferring
-        "netcdf4" over "h5netcdf" over "scipy" (customizable via
-        ``netcdf_engine_order`` in ``xarray.set_options()``). A custom backend
-        class (a subclass of ``BackendEntrypoint``) can also be used.
-    data_vars : {"minimal", "different", "all", None} or list of str, default: "all"
+        is chosen based on available dependencies, with a preference for
+        "netcdf4".
+    lock : False or lock-like, optional
+        Resource lock to use when reading data from disk. Only relevant when
+        using dask or another form of parallelism. By default, appropriate
+        locks are chosen to safely read and write files with the currently
+        active dask scheduler.
+    data_vars : {"minimal", "different", "all"} or list of str, optional
         These data variables will be concatenated together:
           * "minimal": Only data variables in which the dimension already
             appears are included.
@@ -1627,12 +819,9 @@ def open_mfdataset(
             load the data payload of data variables into memory if they are not
             already loaded.
           * "all": All data variables will be concatenated.
-          * None: Means ``"all"`` if ``concat_dim`` is not present in any of
-            the ``objs``, and ``"minimal"`` if ``concat_dim`` is present
-            in any of ``objs``.
           * list of str: The listed data variables will be concatenated, in
             addition to the "minimal" data variables.
-    coords : {"minimal", "different", "all"} or list of str, default: "different"
+    coords : {"minimal", "different", "all"} or list of str, optional
         These coordinate variables will be concatenated together:
          * "minimal": Only coordinates in which the dimension already appears
            are included.
@@ -1645,10 +834,10 @@ def open_mfdataset(
            those corresponding to other dimensions.
          * list of str: The listed coordinate variables will be concatenated,
            in addition the "minimal" coordinates.
-    parallel : bool, default: False
+    parallel : bool, optional
         If True, the open and preprocess steps of this function will be
         performed in parallel using ``dask.delayed``. Default is False.
-    join : {"outer", "inner", "left", "right", "exact", "override"}, default: "outer"
+    join : {"outer", "inner", "left", "right", "exact, "override"}, optional
         String indicating how to combine differing indexes
         (excluding concat_dim) in objects
 
@@ -1661,46 +850,16 @@ def open_mfdataset(
         - "override": if indexes are of same size, rewrite indexes to be
           those of the first object with that dimension. Indexes for the same
           dimension must have the same size in all objects.
-    attrs_file : str or path-like, optional
+    attrs_file : str or pathlib.Path, optional
         Path of the file used to read global attributes from.
         By default global attributes are read from the first file provided,
         with wildcard matches sorted by filename.
-    combine_attrs : {"drop", "identical", "no_conflicts", "drop_conflicts", \
-                     "override"} or callable, default: "override"
-        A callable or a string indicating how to combine attrs of the objects being
-        merged:
-
-        - "drop": empty attrs on returned Dataset.
-        - "identical": all attrs must be the same on every object.
-        - "no_conflicts": attrs from all objects are combined, any that have
-          the same name must also have the same value.
-        - "drop_conflicts": attrs from all objects are combined, any that have
-          the same name but different values are dropped.
-        - "override": skip comparing and copy attrs from the first dataset to
-          the result.
-
-        If a callable, it must expect a sequence of ``attrs`` dicts and a context object
-        as its only parameters.
-    errors : {"raise", "warn", "ignore"}, default: "raise"
-        String indicating how to handle errors in opening dataset.
-
-        - "raise": invalid dataset will raise an exception.
-        - "warn": a warning will be issued for each invalid dataset.
-        - "ignore": invalid dataset will be ignored.
     **kwargs : optional
-        Additional arguments passed on to :py:func:`xarray.open_dataset`. For an
-        overview of some of the possible options, see the documentation of
-        :py:func:`xarray.open_dataset`
+        Additional arguments passed on to :py:func:`xarray.open_dataset`.
 
     Returns
     -------
     xarray.Dataset
-
-    See Also
-    --------
-    combine_by_coords
-    combine_nested
-    open_dataset
 
     Notes
     -----
@@ -1709,97 +868,62 @@ def open_mfdataset(
     are manipulating in xarray is modified: the original file on disk is never
     touched.
 
+    See Also
+    --------
+    combine_by_coords
+    combine_nested
+    open_dataset
+
     References
     ----------
 
-    .. [1] https://docs.xarray.dev/en/stable/dask.html
-    .. [2] https://docs.xarray.dev/en/stable/dask.html#chunking-and-performance
-
-    Examples
-    --------
-    Combine two files along their coordinate ``x``:
-
-    >>> ds1 = xr.Dataset({"a": ("x", [1.0, 2.0, 3.0])}, coords={"x": [0.0, 1.0, 2.0]})
-    >>> ds2 = xr.Dataset({"a": ("x", [4.0, 5.0, 6.0])}, coords={"x": [3.0, 4.0, 5.0]})
-    >>> ds1.to_netcdf("example_1.nc")
-    >>> ds2.to_netcdf("example_2.nc")
-    >>> ds = xr.open_mfdataset(["example_1.nc", "example_2.nc"], combine="by_coords")
-    >>> ds
-    <xarray.Dataset> Size: 96B
-    Dimensions:  (x: 6)
-    Coordinates:
-      * x        (x) float64 48B 0.0 1.0 2.0 3.0 4.0 5.0
-    Data variables:
-        a        (x) float64 48B dask.array<chunksize=(3,), meta=np.ndarray>
-    >>> ds.close()
-
-    Files without a coordinate to combine by can be stacked along a new
-    dimension, in the order given:
-
-    >>> ds1 = xr.Dataset({"a": ("x", [1.0, 2.0, 3.0])})
-    >>> ds2 = xr.Dataset({"a": ("x", [4.0, 5.0, 6.0])})
-    >>> ds1.to_netcdf("example_1.nc")
-    >>> ds2.to_netcdf("example_2.nc")
-    >>> ds = xr.open_mfdataset(
-    ...     ["example_1.nc", "example_2.nc"], combine="nested", concat_dim="time"
-    ... )
-    >>> ds
-    <xarray.Dataset> Size: 48B
-    Dimensions:  (time: 2, x: 3)
-    Dimensions without coordinates: time, x
-    Data variables:
-        a        (time, x) float64 48B dask.array<chunksize=(1, 3), meta=np.ndarray>
-    >>> ds.close()
-
-    A user might want to pass additional arguments into ``preprocess`` when
-    applying some operation to many individual files that are being opened. One route
-    to do this is through the use of ``functools.partial``.
-
-    >>> from functools import partial
-    >>> def _preprocess(x, lon_bnds, lat_bnds):
-    ...     return x.sel(lon=slice(*lon_bnds), lat=slice(*lat_bnds))
-    ...
-    >>> lon_bnds, lat_bnds = (-110, -105), (40, 45)
-    >>> partial_func = partial(_preprocess, lon_bnds=lon_bnds, lat_bnds=lat_bnds)
-    >>> ds = xr.open_mfdataset(
-    ...     "file_*.nc", concat_dim="time", preprocess=partial_func
-    ... )  # doctest: +SKIP
-
-    It is also possible to use any argument to ``open_dataset`` together
-    with ``open_mfdataset``, such as for example ``drop_variables``:
-
-    >>> ds = xr.open_mfdataset(
-    ...     "file.nc", drop_variables=["varname_1", "varname_2"]  # any list of vars
-    ... )  # doctest: +SKIP
+    .. [1] http://xarray.pydata.org/en/stable/dask.html
+    .. [2] http://xarray.pydata.org/en/stable/dask.html#chunking-and-performance
     """
-    paths = _find_absolute_paths(paths, engine=engine, **kwargs)
+    if isinstance(paths, str):
+        if is_remote_uri(paths) and engine == "zarr":
+            try:
+                from fsspec.core import get_fs_token_paths
+            except ImportError as e:
+                raise ImportError(
+                    "The use of remote URLs for opening zarr requires the package fsspec"
+                ) from e
+
+            fs, _, _ = get_fs_token_paths(
+                paths,
+                mode="rb",
+                storage_options=kwargs.get("backend_kwargs", {}).get(
+                    "storage_options", {}
+                ),
+                expand=False,
+            )
+            paths = fs.glob(fs._strip_protocol(paths))  # finds directories
+            paths = [fs.get_mapper(path) for path in paths]
+        elif is_remote_uri(paths):
+            raise ValueError(
+                "cannot do wild-card matching for paths that are remote URLs: "
+                "{!r}. Instead, supply paths as an explicit list of strings.".format(
+                    paths
+                )
+            )
+        else:
+            paths = sorted(glob(_normalize_path(paths)))
+    else:
+        paths = [str(p) if isinstance(p, Path) else p for p in paths]
 
     if not paths:
         raise OSError("no files to open")
 
-    paths1d: list[str | ReadBuffer]
+    # If combine='by_coords' then this is unnecessary, but quick.
+    # If combine='nested' then this creates a flat list which is easier to
+    # iterate over, while saving the originally-supplied structure as "ids"
     if combine == "nested":
-        if isinstance(concat_dim, str | DataArray) or concat_dim is None:
-            concat_dim = [concat_dim]  # type: ignore[assignment]
+        if isinstance(concat_dim, (str, DataArray)) or concat_dim is None:
+            concat_dim = [concat_dim]
+    combined_ids_paths = _infer_concat_order_from_positions(paths)
+    ids, paths = (list(combined_ids_paths.keys()), list(combined_ids_paths.values()))
 
-        # This creates a flat list which is easier to iterate over, whilst
-        # encoding the originally-supplied structure as "ids".
-        # The "ids" are not used at all if combine='by_coords`.
-        combined_ids_paths = _infer_concat_order_from_positions(paths)
-        ids, paths1d = (
-            list(combined_ids_paths.keys()),
-            list(combined_ids_paths.values()),
-        )
-    elif concat_dim is not None:
-        raise ValueError(
-            "When combine='by_coords', passing a value for `concat_dim` has no "
-            "effect. To manually combine along a specific dimension you should "
-            "instead specify combine='nested' along with a value for `concat_dim`.",
-        )
-    else:
-        paths1d = paths  # type: ignore[assignment]
-
-    open_kwargs = dict(engine=engine, chunks=chunks or {}, **kwargs)
+    open_kwargs = dict(engine=engine, chunks=chunks or {}, lock=lock, **kwargs)
 
     if parallel:
         import dask
@@ -1813,32 +937,7 @@ def open_mfdataset(
         open_ = open_dataset
         getattr_ = getattr
 
-    if errors not in ("raise", "warn", "ignore"):
-        raise ValueError(
-            f"'errors' must be 'raise', 'warn' or 'ignore', got '{errors}'"
-        )
-
-    datasets = []
-    invalid_paths = set()
-    for p in paths1d:
-        try:
-            ds = open_(p, **open_kwargs)
-            datasets.append(ds)
-        except Exception as e:
-            if errors == "raise":
-                raise
-            elif errors == "warn":
-                emit_user_level_warning(f"Could not open {p} due to {e}. Ignoring.")
-            # remove invalid paths
-            invalid_paths.add(p)
-
-    if invalid_paths:
-        paths = _remove_path(paths, invalid_paths)
-        if combine == "nested":
-            # Create new ids and paths based on removed items
-            combined_ids_paths = _infer_concat_order_from_positions(paths)
-            ids = list(combined_ids_paths.keys())
-
+    datasets = [open_(p, **open_kwargs) for p in paths]
     closers = [getattr_(ds, "_close") for ds in datasets]
     if preprocess is not None:
         datasets = [preprocess(ds) for ds in datasets]
@@ -1861,8 +960,7 @@ def open_mfdataset(
                 coords=coords,
                 ids=ids,
                 join=join,
-                combine_attrs=combine_attrs,
-                fill_value=dtypes.NA,
+                combine_attrs="drop",
             )
         elif combine == "by_coords":
             # Redo ordering from coordinates, ignoring how they were ordered
@@ -1873,23 +971,515 @@ def open_mfdataset(
                 data_vars=data_vars,
                 coords=coords,
                 join=join,
-                combine_attrs=combine_attrs,
+                combine_attrs="drop",
             )
         else:
             raise ValueError(
-                f"{combine} is an invalid option for the keyword argument ``combine``"
+                "{} is an invalid option for the keyword argument"
+                " ``combine``".format(combine)
             )
     except ValueError:
         for ds in datasets:
             ds.close()
         raise
 
-    combined.set_close(partial(_multi_file_closer, closers))
+    def multi_file_closer():
+        for closer in closers:
+            closer()
+
+    combined.set_close(multi_file_closer)
 
     # read global attributes from the attrs_file or from the first dataset
     if attrs_file is not None:
-        if isinstance(attrs_file, os.PathLike):
-            attrs_file = cast(str, os.fspath(attrs_file))
-        combined.attrs = datasets[paths1d.index(attrs_file)].attrs
+        if isinstance(attrs_file, Path):
+            attrs_file = str(attrs_file)
+        combined.attrs = datasets[paths.index(attrs_file)].attrs
+    else:
+        combined.attrs = datasets[0].attrs
 
     return combined
+
+
+WRITEABLE_STORES: Dict[str, Callable] = {
+    "netcdf4": backends.NetCDF4DataStore.open,
+    "scipy": backends.ScipyDataStore,
+    "h5netcdf": backends.H5NetCDFStore.open,
+}
+
+
+def to_netcdf(
+    dataset: Dataset,
+    path_or_file=None,
+    mode: str = "w",
+    format: str = None,
+    group: str = None,
+    engine: str = None,
+    encoding: Mapping = None,
+    unlimited_dims: Iterable[Hashable] = None,
+    compute: bool = True,
+    multifile: bool = False,
+    invalid_netcdf: bool = False,
+) -> Union[Tuple[ArrayWriter, AbstractDataStore], bytes, "Delayed", None]:
+    """This function creates an appropriate datastore for writing a dataset to
+    disk as a netCDF file
+
+    See `Dataset.to_netcdf` for full API docs.
+
+    The ``multifile`` argument is only for the private use of save_mfdataset.
+    """
+    if isinstance(path_or_file, Path):
+        path_or_file = str(path_or_file)
+
+    if encoding is None:
+        encoding = {}
+
+    if path_or_file is None:
+        if engine is None:
+            engine = "scipy"
+        elif engine != "scipy":
+            raise ValueError(
+                "invalid engine for creating bytes with "
+                "to_netcdf: %r. Only the default engine "
+                "or engine='scipy' is supported" % engine
+            )
+        if not compute:
+            raise NotImplementedError(
+                "to_netcdf() with compute=False is not yet implemented when "
+                "returning bytes"
+            )
+    elif isinstance(path_or_file, str):
+        if engine is None:
+            engine = _get_default_engine(path_or_file)
+        path_or_file = _normalize_path(path_or_file)
+    else:  # file-like object
+        engine = "scipy"
+
+    # validate Dataset keys, DataArray names, and attr keys/values
+    _validate_dataset_names(dataset)
+    _validate_attrs(dataset)
+
+    try:
+        store_open = WRITEABLE_STORES[engine]
+    except KeyError:
+        raise ValueError("unrecognized engine for to_netcdf: %r" % engine)
+
+    if format is not None:
+        format = format.upper()
+
+    # handle scheduler specific logic
+    scheduler = _get_scheduler()
+    have_chunks = any(v.chunks for v in dataset.variables.values())
+
+    autoclose = have_chunks and scheduler in ["distributed", "multiprocessing"]
+    if autoclose and engine == "scipy":
+        raise NotImplementedError(
+            "Writing netCDF files with the %s backend "
+            "is not currently supported with dask's %s "
+            "scheduler" % (engine, scheduler)
+        )
+
+    target = path_or_file if path_or_file is not None else BytesIO()
+    kwargs = dict(autoclose=True) if autoclose else {}
+    if invalid_netcdf:
+        if engine == "h5netcdf":
+            kwargs["invalid_netcdf"] = invalid_netcdf
+        else:
+            raise ValueError(
+                "unrecognized option 'invalid_netcdf' for engine %s" % engine
+            )
+    store = store_open(target, mode, format, group, **kwargs)
+
+    if unlimited_dims is None:
+        unlimited_dims = dataset.encoding.get("unlimited_dims", None)
+    if unlimited_dims is not None:
+        if isinstance(unlimited_dims, str) or not isinstance(unlimited_dims, Iterable):
+            unlimited_dims = [unlimited_dims]
+        else:
+            unlimited_dims = list(unlimited_dims)
+
+    writer = ArrayWriter()
+
+    # TODO: figure out how to refactor this logic (here and in save_mfdataset)
+    # to avoid this mess of conditionals
+    try:
+        # TODO: allow this work (setting up the file for writing array data)
+        # to be parallelized with dask
+        dump_to_store(
+            dataset, store, writer, encoding=encoding, unlimited_dims=unlimited_dims
+        )
+        if autoclose:
+            store.close()
+
+        if multifile:
+            return writer, store
+
+        writes = writer.sync(compute=compute)
+
+        if path_or_file is None:
+            store.sync()
+            return target.getvalue()
+    finally:
+        if not multifile and compute:
+            store.close()
+
+    if not compute:
+        import dask
+
+        return dask.delayed(_finalize_store)(writes, store)
+    return None
+
+
+def dump_to_store(
+    dataset, store, writer=None, encoder=None, encoding=None, unlimited_dims=None
+):
+    """Store dataset contents to a backends.*DataStore object."""
+    if writer is None:
+        writer = ArrayWriter()
+
+    if encoding is None:
+        encoding = {}
+
+    variables, attrs = conventions.encode_dataset_coordinates(dataset)
+
+    check_encoding = set()
+    for k, enc in encoding.items():
+        # no need to shallow copy the variable again; that already happened
+        # in encode_dataset_coordinates
+        variables[k].encoding = enc
+        check_encoding.add(k)
+
+    if encoder:
+        variables, attrs = encoder(variables, attrs)
+
+    store.store(variables, attrs, check_encoding, writer, unlimited_dims=unlimited_dims)
+
+
+def save_mfdataset(
+    datasets, paths, mode="w", format=None, groups=None, engine=None, compute=True
+):
+    """Write multiple datasets to disk as netCDF files simultaneously.
+
+    This function is intended for use with datasets consisting of dask.array
+    objects, in which case it can write the multiple datasets to disk
+    simultaneously using a shared thread pool.
+
+    When not using dask, it is no different than calling ``to_netcdf``
+    repeatedly.
+
+    Parameters
+    ----------
+    datasets : list of Dataset
+        List of datasets to save.
+    paths : list of str or list of Path
+        List of paths to which to save each corresponding dataset.
+    mode : {"w", "a"}, optional
+        Write ("w") or append ("a") mode. If mode="w", any existing file at
+        these locations will be overwritten.
+    format : {"NETCDF4", "NETCDF4_CLASSIC", "NETCDF3_64BIT", \
+              "NETCDF3_CLASSIC"}, optional
+
+        File format for the resulting netCDF file:
+
+        * NETCDF4: Data is stored in an HDF5 file, using netCDF4 API
+          features.
+        * NETCDF4_CLASSIC: Data is stored in an HDF5 file, using only
+          netCDF 3 compatible API features.
+        * NETCDF3_64BIT: 64-bit offset version of the netCDF 3 file format,
+          which fully supports 2+ GB files, but is only compatible with
+          clients linked against netCDF version 3.6.0 or later.
+        * NETCDF3_CLASSIC: The classic netCDF 3 file format. It does not
+          handle 2+ GB files very well.
+
+        All formats are supported by the netCDF4-python library.
+        scipy.io.netcdf only supports the last two formats.
+
+        The default format is NETCDF4 if you are saving a file to disk and
+        have the netCDF4-python library available. Otherwise, xarray falls
+        back to using scipy to write netCDF files and defaults to the
+        NETCDF3_64BIT format (scipy does not support netCDF4).
+    groups : list of str, optional
+        Paths to the netCDF4 group in each corresponding file to which to save
+        datasets (only works for format="NETCDF4"). The groups will be created
+        if necessary.
+    engine : {"netcdf4", "scipy", "h5netcdf"}, optional
+        Engine to use when writing netCDF files. If not provided, the
+        default engine is chosen based on available dependencies, with a
+        preference for "netcdf4" if writing to a file on disk.
+        See `Dataset.to_netcdf` for additional information.
+    compute : bool
+        If true compute immediately, otherwise return a
+        ``dask.delayed.Delayed`` object that can be computed later.
+
+    Examples
+    --------
+
+    Save a dataset into one netCDF per year of data:
+
+    >>> ds = xr.Dataset(
+    ...     {"a": ("time", np.linspace(0, 1, 48))},
+    ...     coords={"time": pd.date_range("2010-01-01", freq="M", periods=48)},
+    ... )
+    >>> ds
+    <xarray.Dataset>
+    Dimensions:  (time: 48)
+    Coordinates:
+      * time     (time) datetime64[ns] 2010-01-31 2010-02-28 ... 2013-12-31
+    Data variables:
+        a        (time) float64 0.0 0.02128 0.04255 0.06383 ... 0.9574 0.9787 1.0
+    >>> years, datasets = zip(*ds.groupby("time.year"))
+    >>> paths = ["%s.nc" % y for y in years]
+    >>> xr.save_mfdataset(datasets, paths)
+    """
+    if mode == "w" and len(set(paths)) < len(paths):
+        raise ValueError(
+            "cannot use mode='w' when writing multiple datasets to the same path"
+        )
+
+    for obj in datasets:
+        if not isinstance(obj, Dataset):
+            raise TypeError(
+                "save_mfdataset only supports writing Dataset "
+                "objects, received type %s" % type(obj)
+            )
+
+    if groups is None:
+        groups = [None] * len(datasets)
+
+    if len({len(datasets), len(paths), len(groups)}) > 1:
+        raise ValueError(
+            "must supply lists of the same length for the "
+            "datasets, paths and groups arguments to "
+            "save_mfdataset"
+        )
+
+    writers, stores = zip(
+        *[
+            to_netcdf(
+                ds, path, mode, format, group, engine, compute=compute, multifile=True
+            )
+            for ds, path, group in zip(datasets, paths, groups)
+        ]
+    )
+
+    try:
+        writes = [w.sync(compute=compute) for w in writers]
+    finally:
+        if compute:
+            for store in stores:
+                store.close()
+
+    if not compute:
+        import dask
+
+        return dask.delayed(
+            [dask.delayed(_finalize_store)(w, s) for w, s in zip(writes, stores)]
+        )
+
+
+def _validate_datatypes_for_zarr_append(dataset):
+    """DataArray.name and Dataset keys must be a string or None"""
+
+    def check_dtype(var):
+        if (
+            not np.issubdtype(var.dtype, np.number)
+            and not np.issubdtype(var.dtype, np.datetime64)
+            and not np.issubdtype(var.dtype, np.bool_)
+            and not coding.strings.is_unicode_dtype(var.dtype)
+            and not var.dtype == object
+        ):
+            # and not re.match('^bytes[1-9]+$', var.dtype.name)):
+            raise ValueError(
+                "Invalid dtype for data variable: {} "
+                "dtype must be a subtype of number, "
+                "datetime, bool, a fixed sized string, "
+                "a fixed size unicode string or an "
+                "object".format(var)
+            )
+
+    for k in dataset.data_vars.values():
+        check_dtype(k)
+
+
+def _validate_append_dim_and_encoding(
+    ds_to_append, store, append_dim, region, encoding, **open_kwargs
+):
+    try:
+        ds = backends.zarr.open_zarr(store, **open_kwargs)
+    except ValueError:  # store empty
+        return
+
+    if append_dim:
+        if append_dim not in ds.dims:
+            raise ValueError(
+                f"append_dim={append_dim!r} does not match any existing "
+                f"dataset dimensions {ds.dims}"
+            )
+        if region is not None and append_dim in region:
+            raise ValueError(
+                f"cannot list the same dimension in both ``append_dim`` and "
+                f"``region`` with to_zarr(), got {append_dim} in both"
+            )
+
+    if region is not None:
+        if not isinstance(region, dict):
+            raise TypeError(f"``region`` must be a dict, got {type(region)}")
+        for k, v in region.items():
+            if k not in ds_to_append.dims:
+                raise ValueError(
+                    f"all keys in ``region`` are not in Dataset dimensions, got "
+                    f"{list(region)} and {list(ds_to_append.dims)}"
+                )
+            if not isinstance(v, slice):
+                raise TypeError(
+                    "all values in ``region`` must be slice objects, got "
+                    f"region={region}"
+                )
+            if v.step not in {1, None}:
+                raise ValueError(
+                    "step on all slices in ``region`` must be 1 or None, got "
+                    f"region={region}"
+                )
+
+        non_matching_vars = [
+            k
+            for k, v in ds_to_append.variables.items()
+            if not set(region).intersection(v.dims)
+        ]
+        if non_matching_vars:
+            raise ValueError(
+                f"when setting `region` explicitly in to_zarr(), all "
+                f"variables in the dataset to write must have at least "
+                f"one dimension in common with the region's dimensions "
+                f"{list(region.keys())}, but that is not "
+                f"the case for some variables here. To drop these variables "
+                f"from this dataset before exporting to zarr, write: "
+                f".drop({non_matching_vars!r})"
+            )
+
+    for var_name, new_var in ds_to_append.variables.items():
+        if var_name in ds.variables:
+            existing_var = ds.variables[var_name]
+            if new_var.dims != existing_var.dims:
+                raise ValueError(
+                    f"variable {var_name!r} already exists with different "
+                    f"dimension names {existing_var.dims} != "
+                    f"{new_var.dims}, but changing variable "
+                    f"dimensions is not supported by to_zarr()."
+                )
+
+            existing_sizes = {}
+            for dim, size in existing_var.sizes.items():
+                if region is not None and dim in region:
+                    start, stop, stride = region[dim].indices(size)
+                    assert stride == 1  # region was already validated above
+                    size = stop - start
+                if dim != append_dim:
+                    existing_sizes[dim] = size
+
+            new_sizes = {
+                dim: size for dim, size in new_var.sizes.items() if dim != append_dim
+            }
+            if existing_sizes != new_sizes:
+                raise ValueError(
+                    f"variable {var_name!r} already exists with different "
+                    f"dimension sizes: {existing_sizes} != {new_sizes}. "
+                    f"to_zarr() only supports changing dimension sizes when "
+                    f"explicitly appending, but append_dim={append_dim!r}."
+                )
+            if var_name in encoding.keys():
+                raise ValueError(
+                    f"variable {var_name!r} already exists, but encoding was provided"
+                )
+
+
+def to_zarr(
+    dataset: Dataset,
+    store: Union[MutableMapping, str, Path] = None,
+    chunk_store=None,
+    mode: str = None,
+    synchronizer=None,
+    group: str = None,
+    encoding: Mapping = None,
+    compute: bool = True,
+    consolidated: bool = False,
+    append_dim: Hashable = None,
+    region: Mapping[str, slice] = None,
+):
+    """This function creates an appropriate datastore for writing a dataset to
+    a zarr ztore
+
+    See `Dataset.to_zarr` for full API docs.
+    """
+
+    # expand str and Path arguments
+    store = _normalize_path(store)
+    chunk_store = _normalize_path(chunk_store)
+
+    if encoding is None:
+        encoding = {}
+
+    if mode is None:
+        if append_dim is not None or region is not None:
+            mode = "a"
+        else:
+            mode = "w-"
+
+    if mode != "a" and append_dim is not None:
+        raise ValueError("cannot set append_dim unless mode='a' or mode=None")
+
+    if mode != "a" and region is not None:
+        raise ValueError("cannot set region unless mode='a' or mode=None")
+
+    if mode not in ["w", "w-", "a"]:
+        # TODO: figure out how to handle 'r+'
+        raise ValueError(
+            "The only supported options for mode are 'w', "
+            f"'w-' and 'a', but mode={mode!r}"
+        )
+
+    if consolidated and region is not None:
+        raise ValueError(
+            "cannot use consolidated=True when the region argument is set. "
+            "Instead, set consolidated=True when writing to zarr with "
+            "compute=False before writing data."
+        )
+
+    # validate Dataset keys, DataArray names, and attr keys/values
+    _validate_dataset_names(dataset)
+    _validate_attrs(dataset)
+
+    if mode == "a":
+        _validate_datatypes_for_zarr_append(dataset)
+        _validate_append_dim_and_encoding(
+            dataset,
+            store,
+            append_dim,
+            group=group,
+            consolidated=consolidated,
+            region=region,
+            encoding=encoding,
+        )
+
+    zstore = backends.ZarrStore.open_group(
+        store=store,
+        mode=mode,
+        synchronizer=synchronizer,
+        group=group,
+        consolidate_on_close=consolidated,
+        chunk_store=chunk_store,
+        append_dim=append_dim,
+        write_region=region,
+    )
+    writer = ArrayWriter()
+    # TODO: figure out how to properly handle unlimited_dims
+    dump_to_store(dataset, zstore, writer, encoding=encoding)
+    writes = writer.sync(compute=compute)
+
+    if compute:
+        _finalize_store(writes, zstore)
+    else:
+        import dask
+
+        return dask.delayed(_finalize_store)(writes, zstore)
+
+    return zstore

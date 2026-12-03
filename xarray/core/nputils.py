@@ -1,25 +1,17 @@
-from __future__ import annotations
-
 import warnings
-from collections.abc import Callable
 
 import numpy as np
 import pandas as pd
-from numpy.exceptions import RankWarning
-from numpy.lib.array_utils import normalize_axis_index
-
-from xarray.compat.array_api_compat import get_array_namespace
-from xarray.core.options import OPTIONS
-from xarray.core.utils import emit_user_level_warning, is_duck_array, module_available
+from numpy.core.multiarray import normalize_axis_index  # type: ignore
 
 try:
     import bottleneck as bn
 
-    _BOTTLENECK_AVAILABLE = True
+    _USE_BOTTLENECK = True
 except ImportError:
     # use numpy methods instead
     bn = np
-    _BOTTLENECK_AVAILABLE = False
+    _USE_BOTTLENECK = False
 
 
 def _select_along_axis(values, idx, axis):
@@ -28,40 +20,26 @@ def _select_along_axis(values, idx, axis):
     return values[sl]
 
 
-def nanfirst(values, axis, keepdims=False):
-    if isinstance(axis, tuple):
-        (axis,) = axis
+def nanfirst(values, axis):
     axis = normalize_axis_index(axis, values.ndim)
     idx_first = np.argmax(~pd.isnull(values), axis=axis)
-    result = _select_along_axis(values, idx_first, axis)
-    if keepdims:
-        return np.expand_dims(result, axis=axis)
-    else:
-        return result
+    return _select_along_axis(values, idx_first, axis)
 
 
-def nanlast(values, axis, keepdims=False):
-    if isinstance(axis, tuple):
-        (axis,) = axis
+def nanlast(values, axis):
     axis = normalize_axis_index(axis, values.ndim)
     rev = (slice(None),) * axis + (slice(None, None, -1),)
     idx_last = -1 - np.argmax(~pd.isnull(values)[rev], axis=axis)
-    result = _select_along_axis(values, idx_last, axis)
-    if keepdims:
-        return np.expand_dims(result, axis=axis)
-    else:
-        return result
+    return _select_along_axis(values, idx_last, axis)
 
 
-def inverse_permutation(indices: np.ndarray, N: int | None = None) -> np.ndarray:
+def inverse_permutation(indices):
     """Return indices for an inverse permutation.
 
     Parameters
     ----------
     indices : 1D np.ndarray with dtype=int
         Integer positions to assign elements to.
-    N : int, optional
-        Size of the array
 
     Returns
     -------
@@ -69,10 +47,8 @@ def inverse_permutation(indices: np.ndarray, N: int | None = None) -> np.ndarray
         Integer indices to take from the original array to create the
         permutation.
     """
-    if N is None:
-        N = len(indices)
     # use intp instead of int64 because of windows :(
-    inverse_permutation = np.full(N, -1, dtype=np.intp)
+    inverse_permutation = np.empty(len(indices), dtype=np.intp)
     inverse_permutation[indices] = np.arange(len(indices), dtype=np.intp)
     return inverse_permutation
 
@@ -104,7 +80,7 @@ def array_ne(self, other):
 
 
 def _is_contiguous(positions):
-    """Check whether a non-empty list consists of contiguous integers."""
+    """Given a non-empty list, does it consist of contiguous integers?"""
     previous = positions[0]
     for current in positions[1:]:
         if current != previous + 1:
@@ -114,7 +90,7 @@ def _is_contiguous(positions):
 
 
 def _advanced_indexer_subspaces(key):
-    """Return indices of the advanced index subspaces for mixed indexing and vindex."""
+    """Indices of the advanced indexes subspaces for mixed indexing and vindex."""
     if not isinstance(key, tuple):
         key = (key,)
     advanced_index_positions = [
@@ -125,21 +101,18 @@ def _advanced_indexer_subspaces(key):
         # Nothing to reorder: dimensions on the indexing result are already
         # ordered like vindex. See NumPy's rule for "Combining advanced and
         # basic indexing":
-        # https://numpy.org/doc/stable/reference/arrays.indexing.html#combining-advanced-and-basic-indexing
+        # https://docs.scipy.org/doc/numpy/reference/arrays.indexing.html#combining-advanced-and-basic-indexing
         return (), ()
 
     non_slices = [k for k in key if not isinstance(k, slice)]
-    broadcasted_shape = np.broadcast_shapes(
-        *[item.shape if is_duck_array(item) else (0,) for item in non_slices]
-    )
-    ndim = len(broadcasted_shape)
+    ndim = len(np.broadcast(*non_slices).shape)
     mixed_positions = advanced_index_positions[0] + np.arange(ndim)
     vindex_positions = np.arange(ndim)
     return mixed_positions, vindex_positions
 
 
 class NumpyVIndexAdapter:
-    """Object that implements indexing like vindex on an np.ndarray.
+    """Object that implements indexing like vindex on a np.ndarray.
 
     This is a pure Python implementation of (some of) the logic in this NumPy
     proposal: https://github.com/numpy/numpy/pull/6256
@@ -158,43 +131,88 @@ class NumpyVIndexAdapter:
         self._array[key] = np.moveaxis(value, vindex_positions, mixed_positions)
 
 
-def _create_method(name, npmodule=np) -> Callable:
+def rolling_window(a, axis, window, center, fill_value):
+    """ rolling window with padding. """
+    pads = [(0, 0) for s in a.shape]
+    if not hasattr(axis, "__len__"):
+        axis = [axis]
+        window = [window]
+        center = [center]
+
+    for ax, win, cent in zip(axis, window, center):
+        if cent:
+            start = int(win / 2)  # 10 -> 5,  9 -> 4
+            end = win - 1 - start
+            pads[ax] = (start, end)
+        else:
+            pads[ax] = (win - 1, 0)
+    a = np.pad(a, pads, mode="constant", constant_values=fill_value)
+    for ax, win in zip(axis, window):
+        a = _rolling_window(a, win, ax)
+    return a
+
+
+def _rolling_window(a, window, axis=-1):
+    """
+    Make an ndarray with a rolling window along axis.
+
+    Parameters
+    ----------
+    a : array_like
+        Array to add rolling window to
+    axis : int
+        axis position along which rolling window will be applied.
+    window : int
+        Size of rolling window
+
+    Returns
+    -------
+    Array that is a view of the original array with a added dimension
+    of size w.
+
+    Examples
+    --------
+    >>> x = np.arange(10).reshape((2, 5))
+    >>> _rolling_window(x, 3, axis=-1)
+    array([[[0, 1, 2],
+            [1, 2, 3],
+            [2, 3, 4]],
+    <BLANKLINE>
+           [[5, 6, 7],
+            [6, 7, 8],
+            [7, 8, 9]]])
+
+    Calculate rolling mean of last dimension:
+    >>> np.mean(_rolling_window(x, 3, axis=-1), -1)
+    array([[1., 2., 3.],
+           [6., 7., 8.]])
+
+    This function is taken from https://github.com/numpy/numpy/pull/31
+    but slightly modified to accept axis option.
+    """
+    axis = normalize_axis_index(axis, a.ndim)
+    a = np.swapaxes(a, axis, -1)
+
+    if window < 1:
+        raise ValueError(f"`window` must be at least 1. Given : {window}")
+    if window > a.shape[-1]:
+        raise ValueError(f"`window` is too long. Given : {window}")
+
+    shape = a.shape[:-1] + (a.shape[-1] - window + 1, window)
+    strides = a.strides + (a.strides[-1],)
+    rolling = np.lib.stride_tricks.as_strided(
+        a, shape=shape, strides=strides, writeable=False
+    )
+    return np.swapaxes(rolling, -2, axis)
+
+
+def _create_bottleneck_method(name, npmodule=np):
     def f(values, axis=None, **kwargs):
-        dtype = kwargs.get("dtype")
+        dtype = kwargs.get("dtype", None)
         bn_func = getattr(bn, name, None)
 
-        xp = get_array_namespace(values)
-        if xp is not np:
-            func = getattr(xp, name, None)
-            if func is not None:
-                return func(values, axis=axis, **kwargs)
         if (
-            module_available("numbagg")
-            and OPTIONS["use_numbagg"]
-            and isinstance(values, np.ndarray)
-            # TODO: bool?
-            and values.dtype.kind in "uif"
-            # and values.dtype.isnative
-            and (dtype is None or np.dtype(dtype) == values.dtype)
-            # numbagg.nanquantile only supports the linear method
-            and (name != "nanquantile" or kwargs.get("method", "linear") == "linear")
-            # numbagg < 0.9.6 reduces over all axes instead of none for axis=()
-            # TODO: remove once we require numbagg >= 0.9.6
-            and axis != ()
-        ):
-            import numbagg  # type: ignore[import-not-found, unused-ignore]
-
-            nba_func = getattr(numbagg, name, None)
-            if nba_func is not None:
-                # numbagg does not use dtype
-                kwargs.pop("dtype", None)
-                if name == "nanquantile":
-                    kwargs["quantiles"] = kwargs.pop("q")
-                    kwargs.pop("method", None)
-                return nba_func(values, axis=axis, **kwargs)
-        if (
-            _BOTTLENECK_AVAILABLE
-            and OPTIONS["use_bottleneck"]
+            _USE_BOTTLENECK
             and isinstance(values, np.ndarray)
             and bn_func is not None
             and not isinstance(axis, tuple)
@@ -205,9 +223,6 @@ def _create_method(name, npmodule=np) -> Callable:
             # bottleneck does not take care dtype, min_count
             kwargs.pop("dtype", None)
             result = bn_func(values, axis=axis, **kwargs)
-            # bottleneck returns python scalars for reduction over all axes
-            if isinstance(result, float):
-                result = np.float64(result)
         else:
             result = getattr(npmodule, name)(values, axis=axis, **kwargs)
 
@@ -222,23 +237,17 @@ def _nanpolyfit_1d(arr, x, rcond=None):
     mask = np.isnan(arr)
     if not np.all(mask):
         out[:-1], resid, rank, _ = np.linalg.lstsq(x[~mask, :], arr[~mask], rcond=rcond)
-        out[-1] = resid[0] if resid.size > 0 else np.nan
+        out[-1] = resid if resid.size > 0 else np.nan
         warn_on_deficient_rank(rank, x.shape[1])
     return out
 
 
 def warn_on_deficient_rank(rank, order):
     if rank != order:
-        emit_user_level_warning("Polyfit may be poorly conditioned", RankWarning)
+        warnings.warn("Polyfit may be poorly conditioned", np.RankWarning, stacklevel=2)
 
 
 def least_squares(lhs, rhs, rcond=None, skipna=False):
-    if rhs.ndim > 2:
-        out_shape = rhs.shape
-        rhs = rhs.reshape(rhs.shape[0], -1)
-    else:
-        out_shape = None
-
     if skipna:
         added_dim = rhs.ndim == 1
         if added_dim:
@@ -265,22 +274,17 @@ def least_squares(lhs, rhs, rcond=None, skipna=False):
         if residuals.size == 0:
             residuals = coeffs[0] * np.nan
         warn_on_deficient_rank(rank, lhs.shape[1])
-
-    if out_shape is not None:
-        coeffs = coeffs.reshape(-1, *out_shape[1:])
-        residuals = residuals.reshape(*out_shape[1:])
     return coeffs, residuals
 
 
-nanmin = _create_method("nanmin")
-nanmax = _create_method("nanmax")
-nanmean = _create_method("nanmean")
-nanmedian = _create_method("nanmedian")
-nanvar = _create_method("nanvar")
-nanstd = _create_method("nanstd")
-nanprod = _create_method("nanprod")
-nancumsum = _create_method("nancumsum")
-nancumprod = _create_method("nancumprod")
-nanargmin = _create_method("nanargmin")
-nanargmax = _create_method("nanargmax")
-nanquantile = _create_method("nanquantile")
+nanmin = _create_bottleneck_method("nanmin")
+nanmax = _create_bottleneck_method("nanmax")
+nanmean = _create_bottleneck_method("nanmean")
+nanmedian = _create_bottleneck_method("nanmedian")
+nanvar = _create_bottleneck_method("nanvar")
+nanstd = _create_bottleneck_method("nanstd")
+nanprod = _create_bottleneck_method("nanprod")
+nancumsum = _create_bottleneck_method("nancumsum")
+nancumprod = _create_bottleneck_method("nancumprod")
+nanargmin = _create_bottleneck_method("nanargmin")
+nanargmax = _create_bottleneck_method("nanargmax")

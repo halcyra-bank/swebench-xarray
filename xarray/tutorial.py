@@ -1,244 +1,131 @@
-"""Tutorial datasets and functions to load them.
-
+"""
 Useful for:
 
 * users learning xarray
 * building tutorials in the documentation.
 
 """
-
-from __future__ import annotations
-
-import os
-import pathlib
-import sys
-from typing import TYPE_CHECKING
+import hashlib
+import os as _os
+from urllib.request import urlretrieve
 
 import numpy as np
 
-from xarray.backends.api import open_dataset as _open_dataset
-from xarray.backends.api import open_datatree as _open_datatree
-from xarray.core.dataarray import DataArray
-from xarray.core.dataset import Dataset
-from xarray.core.datatree import DataTree
+from .backends.api import open_dataset as _open_dataset
+from .core.dataarray import DataArray
+from .core.dataset import Dataset
 
-if TYPE_CHECKING:
-    from xarray.backends.api import T_Engine
+_default_cache_dir = _os.sep.join(("~", ".xarray_tutorial_data"))
 
 
-_default_cache_dir_name = "xarray_tutorial_data"
-base_url = "https://github.com/pydata/xarray-data"
-version = "master"
-
-
-def _construct_cache_dir(path):
-    import pooch
-
-    if isinstance(path, os.PathLike):
-        path = os.fspath(path)
-    elif path is None:
-        path = pooch.os_cache(_default_cache_dir_name)
-
-    return path
-
-
-external_urls: dict = {}
-file_formats = {
-    "air_temperature": 3,
-    "air_temperature_gradient": 4,
-    "ASE_ice_velocity": 4,
-    "basin_mask": 4,
-    "ersstv5": 4,
-    "rasm": 3,
-    "ROMS_example": 4,
-    "tiny": 3,
-    "eraint_uvz": 3,
-}
-
-
-def _check_netcdf_engine_installed(name):
-    version = file_formats.get(name)
-    if version == 3:
-        try:
-            import scipy  # noqa: F401
-        except ImportError:
-            try:
-                import netCDF4
-            except ImportError as err:
-                raise ImportError(
-                    f"opening tutorial dataset {name} requires either scipy or "
-                    "netCDF4 to be installed."
-                ) from err
-    if version == 4:
-        try:
-            import h5netcdf  # noqa: F401
-        except ImportError:
-            try:
-                import netCDF4  # noqa: F401
-            except ImportError as err:
-                raise ImportError(
-                    f"opening tutorial dataset {name} requires either h5netcdf "
-                    "or netCDF4 to be installed."
-                ) from err
+def file_md5_checksum(fname):
+    hash_md5 = hashlib.md5()
+    with open(fname, "rb") as f:
+        hash_md5.update(f.read())
+    return hash_md5.hexdigest()
 
 
 # idea borrowed from Seaborn
 def open_dataset(
-    name: str,
-    cache: bool = True,
-    cache_dir: str | os.PathLike | None = None,
-    *,
-    engine: T_Engine = None,
+    name,
+    cache=True,
+    cache_dir=_default_cache_dir,
+    github_url="https://github.com/pydata/xarray-data",
+    branch="master",
     **kws,
-) -> Dataset:
-    """Open a dataset from the online repository (requires internet).
+):
+    """
+    Open a dataset from the online repository (requires internet).
 
     If a local copy is found then always use that to avoid network traffic.
-
-    Available datasets:
-
-    * ``"air_temperature"``: NCEP reanalysis subset
-    * ``"air_temperature_gradient"``: NCEP reanalysis subset with approximate x,y gradients
-    * ``"basin_mask"``: Dataset with ocean basins marked using integers
-    * ``"ASE_ice_velocity"``: MEaSUREs InSAR-Based Ice Velocity of the Amundsen Sea Embayment, Antarctica, Version 1
-    * ``"rasm"``: Output of the Regional Arctic System Model (RASM)
-    * ``"ROMS_example"``: Regional Ocean Model System (ROMS) output
-    * ``"tiny"``: small synthetic dataset with a 1D data variable
-    * ``"era5-2mt-2019-03-uk.grib"``: ERA5 temperature data over the UK
-    * ``"eraint_uvz"``: data from ERA-Interim reanalysis, monthly averages of upper level data
-    * ``"ersstv5"``: NOAA's Extended Reconstructed Sea Surface Temperature monthly averages
 
     Parameters
     ----------
     name : str
-        Name of the file containing the dataset.
+        Name of the file containing the dataset. If no suffix is given, assumed
+        to be netCDF ('.nc' is appended)
         e.g. 'air_temperature'
-    cache_dir : path-like, optional
+    cache_dir : str, optional
         The directory in which to search for and write cached data.
     cache : bool, optional
         If True, then cache data locally for use on subsequent calls
-    **kws : dict, optional
+    github_url : str
+        Github repository where the data is stored
+    branch : str
+        The git branch to download from
+    kws : dict, optional
         Passed to xarray.open_dataset
 
     See Also
     --------
-    tutorial.load_dataset
-    open_dataset
-    load_dataset
+    xarray.open_dataset
+
     """
-    try:
-        import pooch
-    except ImportError as e:
-        raise ImportError(
-            "tutorial.open_dataset depends on pooch to download and manage datasets."
-            " To proceed please install pooch."
-        ) from e
+    root, ext = _os.path.splitext(name)
+    if not ext:
+        ext = ".nc"
+    fullname = root + ext
+    longdir = _os.path.expanduser(cache_dir)
+    localfile = _os.sep.join((longdir, fullname))
+    md5name = fullname + ".md5"
+    md5file = _os.sep.join((longdir, md5name))
 
-    logger = pooch.get_logger()
-    logger.setLevel("WARNING")
+    if not _os.path.exists(localfile):
 
-    cache_dir = _construct_cache_dir(cache_dir)
-    if name in external_urls:
-        url = external_urls[name]
-    else:
-        path = pathlib.Path(name)
-        if not path.suffix:
-            # process the name
-            default_extension = ".nc"
-            if engine is None:
-                _check_netcdf_engine_installed(name)
-            path = path.with_suffix(default_extension)
-        elif path.suffix == ".grib":
-            if engine is None:
-                engine = "cfgrib"
-                try:
-                    import cfgrib  # noqa: F401
-                except ImportError as e:
-                    raise ImportError(
-                        "Reading this tutorial dataset requires the cfgrib package."
-                    ) from e
+        # This will always leave this directory on disk.
+        # May want to add an option to remove it.
+        if not _os.path.isdir(longdir):
+            _os.mkdir(longdir)
 
-        url = f"{base_url}/raw/{version}/{path.name}"
+        url = "/".join((github_url, "raw", branch, fullname))
+        urlretrieve(url, localfile)
+        url = "/".join((github_url, "raw", branch, md5name))
+        urlretrieve(url, md5file)
 
-    headers = {"User-Agent": f"xarray {sys.modules['xarray'].__version__}"}
-    downloader = pooch.HTTPDownloader(headers=headers)
+        localmd5 = file_md5_checksum(localfile)
+        with open(md5file) as f:
+            remotemd5 = f.read()
+        if localmd5 != remotemd5:
+            _os.remove(localfile)
+            msg = """
+            MD5 checksum does not match, try downloading dataset again.
+            """
+            raise OSError(msg)
 
-    # retrieve the file
-    filepath = pooch.retrieve(
-        url=url, known_hash=None, path=cache_dir, downloader=downloader
-    )
-    ds = _open_dataset(filepath, engine=engine, **kws)
+    ds = _open_dataset(localfile, **kws)
+
     if not cache:
         ds = ds.load()
-        # close the file before removing it, which is not possible on Windows
-        # while it is open
-        ds.close()
-        pathlib.Path(filepath).unlink()
+        _os.remove(localfile)
 
     return ds
 
 
-def load_dataset(*args, **kwargs) -> Dataset:
-    """Open, load into memory, and close a dataset from the online repository.
-
-    Requires internet.
-
-    If a local copy is found then always use that to avoid network traffic.
-
-    Available datasets:
-
-    * ``"air_temperature"``: NCEP reanalysis subset
-    * ``"air_temperature_gradient"``: NCEP reanalysis subset with approximate x,y gradients
-    * ``"basin_mask"``: Dataset with ocean basins marked using integers
-    * ``"rasm"``: Output of the Regional Arctic System Model (RASM)
-    * ``"ROMS_example"``: Regional Ocean Model System (ROMS) output
-    * ``"tiny"``: small synthetic dataset with a 1D data variable
-    * ``"era5-2mt-2019-03-uk.grib"``: ERA5 temperature data over the UK
-    * ``"eraint_uvz"``: data from ERA-Interim reanalysis, monthly averages of upper level data
-    * ``"ersstv5"``: NOAA's Extended Reconstructed Sea Surface Temperature monthly averages
-
-    Parameters
-    ----------
-    name : str
-        Name of the file containing the dataset.
-        e.g. 'air_temperature'
-    cache_dir : path-like, optional
-        The directory in which to search for and write cached data.
-    cache : bool, optional
-        If True, then cache data locally for use on subsequent calls
-    **kws : dict, optional
-        Passed to xarray.open_dataset
+def load_dataset(*args, **kwargs):
+    """
+    Open, load into memory, and close a dataset from the online repository
+    (requires internet).
 
     See Also
     --------
-    tutorial.open_dataset
     open_dataset
-    load_dataset
     """
     with open_dataset(*args, **kwargs) as ds:
         return ds.load()
 
 
-def scatter_example_dataset(*, seed: int | None = None) -> Dataset:
-    """Create an example dataset.
-
-    Parameters
-    ----------
-    seed : int, optional
-        Seed for the random number generation.
-    """
-    rng = np.random.default_rng(seed)
+def scatter_example_dataset():
     A = DataArray(
         np.zeros([3, 11, 4, 4]),
         dims=["x", "y", "z", "w"],
-        coords={
-            "x": np.arange(3),
-            "y": np.linspace(0, 1, 11),
-            "z": np.arange(4),
-            "w": 0.1 * rng.standard_normal(4),
-        },
+        coords=[
+            np.arange(3),
+            np.linspace(0, 1, 11),
+            np.arange(4),
+            0.1 * np.random.randn(4),
+        ],
     )
-    B = 0.1 * A.x**2 + A.y**2.5 + 0.1 * A.z * A.w
+    B = 0.1 * A.x ** 2 + A.y ** 2.5 + 0.1 * A.z * A.w
     A = -0.1 * A.x + A.y / (5 + A.z) + A.w
     ds = Dataset({"A": A, "B": B})
     ds["w"] = ["one", "two", "three", "five"]
@@ -252,142 +139,3 @@ def scatter_example_dataset(*, seed: int | None = None) -> Dataset:
     ds.B.attrs["units"] = "Bunits"
 
     return ds
-
-
-def open_datatree(
-    name: str,
-    cache: bool = True,
-    cache_dir: str | os.PathLike | None = None,
-    *,
-    engine: T_Engine = None,
-    **kws,
-) -> DataTree:
-    """Open a dataset as a `DataTree` from the online repository (requires internet).
-
-    If a local copy is found then always use that to avoid network traffic.
-
-    Available datasets:
-
-    * ``"imerghh_730"``: GPM IMERG Final Precipitation L3 Half Hourly 0.1 degree x 0.1 degree V07 from 2021-08-29T07:30:00.000Z
-    * ``"imerghh_830"``: GPM IMERG Final Precipitation L3 Half Hourly 0.1 degree x 0.1 degree V07 from 2021-08-29T08:30:00.000Z
-    * ``"air_temperature"``: NCEP reanalysis subset
-    * ``"air_temperature_gradient"``: NCEP reanalysis subset with approximate x,y gradients
-    * ``"basin_mask"``: Dataset with ocean basins marked using integers
-    * ``"ASE_ice_velocity"``: MEaSUREs InSAR-Based Ice Velocity of the Amundsen Sea Embayment, Antarctica, Version 1
-    * ``"rasm"``: Output of the Regional Arctic System Model (RASM)
-    * ``"ROMS_example"``: Regional Ocean Model System (ROMS) output
-    * ``"tiny"``: small synthetic dataset with a 1D data variable
-    * ``"era5-2mt-2019-03-uk.grib"``: ERA5 temperature data over the UK
-    * ``"eraint_uvz"``: data from ERA-Interim reanalysis, monthly averages of upper level data
-    * ``"ersstv5"``: NOAA's Extended Reconstructed Sea Surface Temperature monthly averages
-
-    Parameters
-    ----------
-    name : str
-        Name of the file containing the dataset.
-        e.g. 'air_temperature'
-    cache_dir : path-like, optional
-        The directory in which to search for and write cached data.
-    cache : bool, optional
-        If True, then cache data locally for use on subsequent calls
-    **kws : dict, optional
-        Passed to xarray.open_dataset
-
-    See Also
-    --------
-    tutorial.load_datatree
-    open_datatree
-    """
-    try:
-        import pooch
-    except ImportError as e:
-        raise ImportError(
-            "tutorial.open_dataset depends on pooch to download and manage datasets."
-            " To proceed please install pooch."
-        ) from e
-
-    logger = pooch.get_logger()
-    logger.setLevel("WARNING")
-
-    cache_dir = _construct_cache_dir(cache_dir)
-    if name in external_urls:
-        url = external_urls[name]
-    else:
-        path = pathlib.Path(name)
-        if not path.suffix:
-            # process the name
-            default_extension = ".nc"
-            if engine is None:
-                _check_netcdf_engine_installed(name)
-            path = path.with_suffix(default_extension)
-        elif path.suffix == ".grib":
-            if engine is None:
-                engine = "cfgrib"
-                try:
-                    import cfgrib  # noqa: F401
-                except ImportError as e:
-                    raise ImportError(
-                        "Reading this tutorial dataset requires the cfgrib package."
-                    ) from e
-
-        url = f"{base_url}/raw/{version}/{path.name}"
-
-    headers = {"User-Agent": f"xarray {sys.modules['xarray'].__version__}"}
-    downloader = pooch.HTTPDownloader(headers=headers)
-
-    # retrieve the file
-    filepath = pooch.retrieve(
-        url=url, known_hash=None, path=cache_dir, downloader=downloader
-    )
-    ds = _open_datatree(filepath, engine=engine, **kws)
-    if not cache:
-        ds = ds.load()
-        # close the file before removing it, which is not possible on Windows
-        # while it is open
-        ds.close()
-        pathlib.Path(filepath).unlink()
-
-    return ds
-
-
-def load_datatree(*args, **kwargs) -> DataTree:
-    """Open, load into memory (as a `DataTree`), and close a dataset from the repository.
-
-    The dataset is fetched from the online repository, which requires internet.
-
-    If a local copy is found then always use that to avoid network traffic.
-
-    Available datasets:
-
-    * ``"imerghh_730"``: GPM IMERG Final Precipitation L3 Half Hourly 0.1 degree x 0.1 degree V07 from 2021-08-29T07:30:00.000Z
-    * ``"imerghh_830"``: GPM IMERG Final Precipitation L3 Half Hourly 0.1 degree x 0.1 degree V07 from 2021-08-29T08:30:00.000Z
-    * ``"air_temperature"``: NCEP reanalysis subset
-    * ``"air_temperature_gradient"``: NCEP reanalysis subset with approximate x,y gradients
-    * ``"basin_mask"``: Dataset with ocean basins marked using integers
-    * ``"ASE_ice_velocity"``: MEaSUREs InSAR-Based Ice Velocity of the Amundsen Sea Embayment, Antarctica, Version 1
-    * ``"rasm"``: Output of the Regional Arctic System Model (RASM)
-    * ``"ROMS_example"``: Regional Ocean Model System (ROMS) output
-    * ``"tiny"``: small synthetic dataset with a 1D data variable
-    * ``"era5-2mt-2019-03-uk.grib"``: ERA5 temperature data over the UK
-    * ``"eraint_uvz"``: data from ERA-Interim reanalysis, monthly averages of upper level data
-    * ``"ersstv5"``: NOAA's Extended Reconstructed Sea Surface Temperature monthly averages
-
-    Parameters
-    ----------
-    name : str
-        Name of the file containing the dataset.
-        e.g. 'air_temperature'
-    cache_dir : path-like, optional
-        The directory in which to search for and write cached data.
-    cache : bool, optional
-        If True, then cache data locally for use on subsequent calls
-    **kws : dict, optional
-        Passed to xarray.open_datatree
-
-    See Also
-    --------
-    tutorial.open_datatree
-    open_datatree
-    """
-    with open_datatree(*args, **kwargs) as ds:
-        return ds.load()
