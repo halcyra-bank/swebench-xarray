@@ -807,7 +807,19 @@ class Variable(common.AbstractArray, arithmetic.SupportsArithmetic,
             if deep:
                 if isinstance(data, dask_array_type):
                     data = data.copy()
-                elif not isinstance(data, PandasIndexAdapter):
+                elif isinstance(data, PandasIndexAdapter):
+                    # For PandasIndexAdapter, we need to preserve the dtype
+                    index = data.array
+                    if isinstance(index, pd.MultiIndex):
+                        data = PandasIndexAdapter(index.copy(deep=True))
+                    else:
+                        # For regular Index objects, we need to explicitly preserve the dtype
+                        # We need to use np.array to preserve the dtype
+                        values = np.array(index, dtype=index.dtype)
+                        data = PandasIndexAdapter(pd.Index(values, dtype=index.dtype))
+                        # We need to set the dtype explicitly
+                        data._dtype = index.dtype
+                else:
                     # pandas.Index is immutable
                     data = np.array(data)
         else:
@@ -1947,7 +1959,17 @@ class IndexVariable(Variable):
                 # point, which doesn't have a copy method, so make a deep copy
                 # of the underlying `pandas.MultiIndex` and create a new
                 # `PandasIndexAdapter` instance with it.
-                data = PandasIndexAdapter(self._data.array.copy(deep=True))
+                # We need to preserve the dtype when copying the index
+                index = self._data.array
+                if isinstance(index, pd.MultiIndex):
+                    data = PandasIndexAdapter(index.copy(deep=True))
+                else:
+                    # For regular Index objects, we need to explicitly preserve the dtype
+                    # We need to use np.array to preserve the dtype
+                    values = np.array(index, dtype=index.dtype)
+                    data = PandasIndexAdapter(pd.Index(values, dtype=index.dtype))
+                    # We need to set the dtype explicitly
+                    data._dtype = index.dtype
             else:
                 data = self._data
         else:

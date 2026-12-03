@@ -1230,7 +1230,13 @@ class PandasIndexAdapter(ExplicitlyIndexedNDArrayMixin):
     """Wrap a pandas.Index to preserve dtypes and handle explicit indexing."""
 
     def __init__(self, array, dtype=None):
-        self.array = utils.safe_cast_to_index(array)
+        if isinstance(array, pd.Index) and array.dtype.kind == 'U':
+            # For unicode dtypes, we need to preserve the original dtype
+            # We need to use np.array to preserve the dtype
+            values = np.array(array, dtype=array.dtype)
+            self.array = pd.Index(values, dtype=array.dtype)
+        else:
+            self.array = utils.safe_cast_to_index(array)
         if dtype is None:
             if isinstance(array, pd.PeriodIndex):
                 dtype = np.dtype('O')
@@ -1239,6 +1245,9 @@ class PandasIndexAdapter(ExplicitlyIndexedNDArrayMixin):
                 dtype = array.categories.dtype
             elif not utils.is_valid_numpy_dtype(array.dtype):
                 dtype = np.dtype('O')
+            elif isinstance(array, pd.Index) and array.dtype.kind == 'U':
+                # For unicode dtypes, preserve the original dtype
+                dtype = array.dtype
             else:
                 dtype = array.dtype
         self._dtype = dtype
@@ -1255,7 +1264,17 @@ class PandasIndexAdapter(ExplicitlyIndexedNDArrayMixin):
             with suppress(AttributeError):
                 # this might not be public API
                 array = array.astype('object')
-        return np.asarray(array.values, dtype=dtype)
+        # For unicode dtypes, we need to preserve the original dtype
+        if array.dtype.kind == 'U':
+            # We need to use np.array to preserve the dtype
+            values = np.array(array, dtype=array.dtype)
+            return values
+        # For other dtypes, we need to preserve the original dtype
+        if dtype is None:
+            dtype = array.dtype
+        # We need to preserve the dtype when converting to numpy array
+        values = np.array(array, dtype=dtype)
+        return values
 
     @property
     def shape(self):
