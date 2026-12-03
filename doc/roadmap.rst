@@ -20,7 +20,7 @@ Why has xarray been successful? In our opinion:
 
    -  The dominant use-case for xarray is for analysis of gridded
       dataset in the geosciences, e.g., as part of the
-      `Pangeo <https://pangeo.io>`__ project.
+      `Pangeo <http://pangeo.io>`__ project.
    -  Xarray is also used more broadly in the physical sciences, where
       we've found the needs for analyzing multidimensional datasets are
       remarkably consistent (e.g., see
@@ -112,9 +112,10 @@ A cleaner model would be to elevate ``indexes`` to an explicit part of
 xarray's data model, e.g., as attributes on the ``Dataset`` and
 ``DataArray`` classes. Indexes would need to be propagated along with
 coordinates in xarray operations, but will no longer would need to have
-a one-to-one correspondence with coordinate variables. Instead, an index
+a one-to-one correspondance with coordinate variables. Instead, an index
 should be able to refer to multiple (possibly multidimensional)
-coordinates that define it. See :issue:`1603` for full details.
+coordinates that define it. See `GH
+1603 <https://github.com/pydata/xarray/issues/1603>`__ for full details
 
 Specific tasks:
 
@@ -148,7 +149,7 @@ implementations, e.g.:
 -  Other ndarray objects, e.g., sparse, xnd, xtensor.
 
 Our strategy has been to pursue upstream improvements in NumPy (see
-`NEP-22 <https://numpy.org/neps/nep-0022-ndarray-duck-typing-overview.html>`__)
+`NEP-22 <http://www.numpy.org/neps/nep-0022-ndarray-duck-typing-overview.html>`__)
 for supporting a complete duck-typing interface using with NumPy's
 higher level array API. Improvements in NumPy's support for custom data
 types would also be highly useful for xarray users.
@@ -156,7 +157,7 @@ types would also be highly useful for xarray users.
 By pursuing these improvements in NumPy we hope to extend the benefits
 to the full scientific Python community, and avoid tight coupling
 between xarray and specific third-party libraries (e.g., for
-implementing units). This will allow xarray to maintain its domain
+implementing untis). This will allow xarray to maintain its domain
 agnostic strengths.
 
 We expect that we may eventually add some minimal interfaces in xarray
@@ -168,6 +169,10 @@ third-party libraries.
 Flexible storage
 ~~~~~~~~~~~~~~~~
 
+.. note::
+   Work on flexible storage backends is currently underway. See
+   `GH Project #3 <https://github.com/pydata/xarray/projects/3>`__ for more detail.
+
 The xarray backends module has grown in size and complexity. Much of
 this growth has been "organic" and mostly to support incremental
 additions to the supported backends. This has left us with a fragile
@@ -177,9 +182,11 @@ backends means that users can not easily build backend interface for
 xarray in third-party libraries.
 
 The idea of refactoring the backends API and exposing it to users was
-originally proposed in :issue:`1970`. The idea would be to develop a
-well tested and generic backend base class and associated utilities
-for external use. Specific tasks for this development would include:
+originally proposed in `GH
+1970 <https://github.com/pydata/xarray/issues/1970>`__. The idea would
+be to develop a well tested and generic backend base class and
+associated utilities for external use. Specific tasks for this
+development would include:
 
 -  Exposing an abstract backend for writing new storage systems.
 -  Exposing utilities for features like automatic closing of files,
@@ -198,13 +205,11 @@ Tree-like data structure
 ++++++++++++++++++++++++
 
 .. note::
+   Work on developing a hierarchical data structure in xarray is just
+   beginning. See `Datatree <https://github.com/TomNicholas/datatree>`__
+   for an early prototype.
 
-   After some time, the community DataTree project has now been updated and
-   merged into xarray exposing :py:class:`xarray.DataTree`. This is just
-   released and a bit experimental, but please try it out and let us know what
-   you think. Take a look at our :ref:`quick-overview-datatrees` quickstart.
-
-Xarray’s highest-level object was previously an ``xarray.Dataset``, whose data
+Xarray’s highest-level object is currently an ``xarray.Dataset``, whose data
 model echoes that of a single netCDF group. However real-world datasets are
 often better represented by a collection of related Datasets. Particular common
 examples include:
@@ -218,16 +223,14 @@ examples include:
 -  Whole netCDF files containing multiple groups.
 -  Comparison of output from many similar models (such as in the IPCC's Coupled Model Intercomparison Projects)
 
-A new tree-like data structure, ``xarray.DataTree``, which is essentially a
-structured hierarchical collection of Datasets, represents these cases and
-instead maps to multiple netCDF groups (see :issue:`4118`).
+A new tree-like data structure which is essentially a structured hierarchical
+collection of Datasets could represent these cases, and would instead map to
+multiple netCDF groups (see `GH4118 <https://github.com/pydata/xarray/issues/4118>`__.).
 
-Currently there are several libraries which have wrapped xarray in order to
-build domain-specific data structures (e.g. `xarray-multiscale
-<https://github.com/JaneliaSciComp/xarray-multiscale>`__.), but the general
-``xarray.DataTree`` object obviates the need for these and consolidates effort
-in a single domain-agnostic tool, much as xarray has already achieved.
-
+Currently there are several libraries which have wrapped xarray in order to build
+domain-specific data structures (e.g. `xarray-multiscale <https://github.com/JaneliaSciComp/xarray-multiscale>`__.),
+but a general ``xarray.DataTree`` object would obviate the need for these and]
+consolidate effort in a single domain-agnostic tool, much as xarray has already achieved.
 
 Labeled array without coordinates
 +++++++++++++++++++++++++++++++++
@@ -245,6 +248,11 @@ many applications and depends on pandas.
 
 Engaging more users
 -------------------
+
+.. note::
+   Work on improving xarray’s documentation and user engagement is
+   currently underway. See `GH Project #4 <https://github.com/pydata/xarray/projects/4>`__
+   for more detail.
 
 Like many open-source projects, the documentation of xarray has grown
 together with the library's features. While we think that the xarray

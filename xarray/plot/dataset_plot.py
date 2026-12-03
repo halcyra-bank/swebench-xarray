@@ -1,223 +1,331 @@
-from __future__ import annotations
-
 import functools
-import inspect
-from collections.abc import Callable, Hashable, Iterable
-from typing import TYPE_CHECKING, Any, Literal, overload
 
-from xarray.core.utils import emit_user_level_warning
-from xarray.plot import dataarray_plot
-from xarray.plot.facetgrid import _easy_facetgrid
-from xarray.plot.utils import (
+import numpy as np
+import pandas as pd
+
+from ..core.alignment import broadcast
+from .facetgrid import _easy_facetgrid
+from .utils import (
     _add_colorbar,
-    _check_col_wrap,
     _get_nice_quiver_magnitude,
-    _infer_meta_data,
+    _is_numeric,
     _process_cmap_cbar_kwargs,
     get_axis,
+    label_from_attrs,
 )
-from xarray.structure.alignment import broadcast
 
-if TYPE_CHECKING:
-    from matplotlib.axes import Axes
-    from matplotlib.collections import LineCollection, PathCollection
-    from matplotlib.colors import Colormap, Normalize
-    from matplotlib.quiver import Quiver
-    from numpy.typing import ArrayLike
+# copied from seaborn
+_MARKERSIZE_RANGE = np.array([18.0, 72.0])
 
-    from xarray.core.dataarray import DataArray
-    from xarray.core.dataset import Dataset
-    from xarray.core.types import (
-        AspectOptions,
-        ExtendOptions,
-        HueStyleOptions,
-        ScaleOptions,
-    )
-    from xarray.plot.facetgrid import FacetGrid
+
+def _infer_meta_data(ds, x, y, hue, hue_style, add_guide, funcname):
+    dvars = set(ds.variables.keys())
+    error_msg = " must be one of ({:s})".format(", ".join(dvars))
+
+    if x not in dvars:
+        raise ValueError("x" + error_msg)
+
+    if y not in dvars:
+        raise ValueError("y" + error_msg)
+
+    if hue is not None and hue not in dvars:
+        raise ValueError("hue" + error_msg)
+
+    if hue:
+        hue_is_numeric = _is_numeric(ds[hue].values)
+
+        if hue_style is None:
+            hue_style = "continuous" if hue_is_numeric else "discrete"
+
+        if not hue_is_numeric and (hue_style == "continuous"):
+            raise ValueError(
+                f"Cannot create a colorbar for a non numeric coordinate: {hue}"
+            )
+
+        if add_guide is None or add_guide is True:
+            add_colorbar = True if hue_style == "continuous" else False
+            add_legend = True if hue_style == "discrete" else False
+        else:
+            add_colorbar = False
+            add_legend = False
+    else:
+        if add_guide is True and funcname not in ("quiver", "streamplot"):
+            raise ValueError("Cannot set add_guide when hue is None.")
+        add_legend = False
+        add_colorbar = False
+
+    if (add_guide or add_guide is None) and funcname == "quiver":
+        add_quiverkey = True
+        if hue:
+            add_colorbar = True
+            if not hue_style:
+                hue_style = "continuous"
+            elif hue_style != "continuous":
+                raise ValueError(
+                    "hue_style must be 'continuous' or None for .plot.quiver or "
+                    ".plot.streamplot"
+                )
+    else:
+        add_quiverkey = False
+
+    if (add_guide or add_guide is None) and funcname == "streamplot":
+        if hue:
+            add_colorbar = True
+            if not hue_style:
+                hue_style = "continuous"
+            elif hue_style != "continuous":
+                raise ValueError(
+                    "hue_style must be 'continuous' or None for .plot.quiver or "
+                    ".plot.streamplot"
+                )
+
+    if hue_style is not None and hue_style not in ["discrete", "continuous"]:
+        raise ValueError("hue_style must be either None, 'discrete' or 'continuous'.")
+
+    if hue:
+        hue_label = label_from_attrs(ds[hue])
+        hue = ds[hue]
+    else:
+        hue_label = None
+        hue = None
+
+    return {
+        "add_colorbar": add_colorbar,
+        "add_legend": add_legend,
+        "add_quiverkey": add_quiverkey,
+        "hue_label": hue_label,
+        "hue_style": hue_style,
+        "xlabel": label_from_attrs(ds[x]),
+        "ylabel": label_from_attrs(ds[y]),
+        "hue": hue,
+    }
+
+
+def _infer_scatter_data(ds, x, y, hue, markersize, size_norm, size_mapping=None):
+
+    broadcast_keys = ["x", "y"]
+    to_broadcast = [ds[x], ds[y]]
+    if hue:
+        to_broadcast.append(ds[hue])
+        broadcast_keys.append("hue")
+    if markersize:
+        to_broadcast.append(ds[markersize])
+        broadcast_keys.append("size")
+
+    broadcasted = dict(zip(broadcast_keys, broadcast(*to_broadcast)))
+
+    data = {"x": broadcasted["x"], "y": broadcasted["y"], "hue": None, "sizes": None}
+
+    if hue:
+        data["hue"] = broadcasted["hue"]
+
+    if markersize:
+        size = broadcasted["size"]
+
+        if size_mapping is None:
+            size_mapping = _parse_size(size, size_norm)
+
+        data["sizes"] = size.copy(
+            data=np.reshape(size_mapping.loc[size.values.ravel()].values, size.shape)
+        )
+
+    return data
+
+
+# copied from seaborn
+def _parse_size(data, norm):
+
+    import matplotlib as mpl
+
+    if data is None:
+        return None
+
+    data = data.values.flatten()
+
+    if not _is_numeric(data):
+        levels = np.unique(data)
+        numbers = np.arange(1, 1 + len(levels))[::-1]
+    else:
+        levels = numbers = np.sort(np.unique(data))
+
+    min_width, max_width = _MARKERSIZE_RANGE
+    # width_range = min_width, max_width
+
+    if norm is None:
+        norm = mpl.colors.Normalize()
+    elif isinstance(norm, tuple):
+        norm = mpl.colors.Normalize(*norm)
+    elif not isinstance(norm, mpl.colors.Normalize):
+        err = "``size_norm`` must be None, tuple, or Normalize object."
+        raise ValueError(err)
+
+    norm.clip = True
+    if not norm.scaled():
+        norm(np.asarray(numbers))
+    # limits = norm.vmin, norm.vmax
+
+    scl = norm(numbers)
+    widths = np.asarray(min_width + scl * (max_width - min_width))
+    if scl.mask.any():
+        widths[scl.mask] = 0
+    sizes = dict(zip(levels, widths))
+
+    return pd.Series(sizes)
+
+
+class _Dataset_PlotMethods:
+    """
+    Enables use of xarray.plot functions as attributes on a Dataset.
+    For example, Dataset.plot.scatter
+    """
+
+    def __init__(self, dataset):
+        self._ds = dataset
+
+    def __call__(self, *args, **kwargs):
+        raise ValueError(
+            "Dataset.plot cannot be called directly. Use "
+            "an explicit plot method, e.g. ds.plot.scatter(...)"
+        )
 
 
 def _dsplot(plotfunc):
     commondoc = """
-Parameters
-----------
+    Parameters
+    ----------
 
-ds : Dataset
-x : Hashable or None, optional
-    Variable name for x-axis.
-y : Hashable or None, optional
-    Variable name for y-axis.
-u : Hashable or None, optional
-    Variable name for the *u* velocity (in *x* direction).
-    quiver/streamplot plots only.
-v : Hashable or None, optional
-    Variable name for the *v* velocity (in *y* direction).
-    quiver/streamplot plots only.
-hue: Hashable or None, optional
-    Variable by which to color scatter points or arrows.
-hue_style: {'continuous', 'discrete'} or None, optional
-    How to use the ``hue`` variable:
+    ds : Dataset
+    x, y : str
+        Variable names for the *x* and *y* grid positions.
+    u, v : str, optional
+        Variable names for the *u* and *v* velocities
+        (in *x* and *y* direction, respectively; quiver/streamplot plots only).
+    hue: str, optional
+        Variable by which to color scatter points or arrows.
+    hue_style: {'continuous', 'discrete'}, optional
+        How to use the ``hue`` variable:
 
-    - ``'continuous'`` -- continuous color scale
-        (default for numeric ``hue`` variables)
-    - ``'discrete'`` -- a color for each unique value, using the default color cycle
-        (default for non-numeric ``hue`` variables)
+        - ``'continuous'`` -- continuous color scale
+          (default for numeric ``hue`` variables)
+        - ``'discrete'`` -- a color for each unique value, using the default color cycle
+          (default for non-numeric ``hue`` variables)
+    markersize: str, optional
+        Variable by which to vary the size of scattered points (scatter plot only).
+    size_norm: matplotlib.colors.Normalize or tuple, optional
+        Used to normalize the ``markersize`` variable.
+        If a tuple is passed, the values will be passed to
+        :py:class:`matplotlib:matplotlib.colors.Normalize` as arguments.
+        Default: no normalization (``vmin=None``, ``vmax=None``, ``clip=False``).
+    scale: scalar, optional
+        Quiver only. Number of data units per arrow length unit.
+        Use this to control the length of the arrows: larger values lead to
+        smaller arrows.
+    add_guide: bool, optional, default: True
+        Add a guide that depends on ``hue_style``:
 
-row : Hashable or None, optional
-    If passed, make row faceted plots on this dimension name.
-col : Hashable or None, optional
-    If passed, make column faceted plots on this dimension name.
-col_wrap : int, None or "auto", optional
-    "Wrap" the grid for the column variable after this number of columns,
-    adding rows if ``col_wrap`` is less than the number of facets.
-    If "auto" align the grid to the figsize or keep it as square as possible.
-ax : matplotlib axes object or None, optional
-    If ``None``, use the current axes. Not applicable when using facets.
-figsize : Iterable[float] or None, optional
-    A tuple (width, height) of the figure in inches.
-    Mutually exclusive with ``size`` and ``ax``.
-size : scalar, optional
-    If provided, create a new figure for the plot with the given size.
-    Height (in inches) of each plot. See also: ``aspect``.
-aspect : "auto", "equal", scalar or None, optional
-    Aspect ratio of plot, so that ``aspect * size`` gives the width in
-    inches. Only used if a ``size`` is provided.
-sharex : bool or None, optional
-    If True all subplots share the same x-axis.
-sharey : bool or None, optional
-    If True all subplots share the same y-axis.
-add_guide: bool or None, optional
-    Add a guide that depends on ``hue_style``:
+        - ``'continuous'`` -- build a colorbar
+        - ``'discrete'`` -- build a legend
+    row : str, optional
+        If passed, make row faceted plots on this dimension name.
+    col : str, optional
+        If passed, make column faceted plots on this dimension name.
+    col_wrap : int, optional
+        Use together with ``col`` to wrap faceted plots.
+    ax : matplotlib axes object, optional
+        If ``None``, use the current axes. Not applicable when using facets.
+    subplot_kws : dict, optional
+        Dictionary of keyword arguments for Matplotlib subplots
+        (see :py:meth:`matplotlib:matplotlib.figure.Figure.add_subplot`).
+        Only applies to FacetGrid plotting.
+    aspect : scalar, optional
+        Aspect ratio of plot, so that ``aspect * size`` gives the *width* in
+        inches. Only used if a ``size`` is provided.
+    size : scalar, optional
+        If provided, create a new figure for the plot with the given size:
+        *height* (in inches) of each plot. See also: ``aspect``.
+    norm : matplotlib.colors.Normalize, optional
+        If ``norm`` has ``vmin`` or ``vmax`` specified, the corresponding
+        kwarg must be ``None``.
+    vmin, vmax : float, optional
+        Values to anchor the colormap, otherwise they are inferred from the
+        data and other keyword arguments. When a diverging dataset is inferred,
+        setting one of these values will fix the other by symmetry around
+        ``center``. Setting both values prevents use of a diverging colormap.
+        If discrete levels are provided as an explicit list, both of these
+        values are ignored.
+    cmap : matplotlib colormap name or colormap, optional
+        The mapping from data values to color space. Either a
+        Matplotlib colormap name or object. If not provided, this will
+        be either ``'viridis'`` (if the function infers a sequential
+        dataset) or ``'RdBu_r'`` (if the function infers a diverging
+        dataset).
+        See :doc:`Choosing Colormaps in Matplotlib <matplotlib:tutorials/colors/colormaps>`
+        for more information.
 
-    - ``'continuous'`` -- build a colorbar
-    - ``'discrete'`` -- build a legend
-
-subplot_kws : dict or None, optional
-    Dictionary of keyword arguments for Matplotlib subplots
-    (see :py:meth:`matplotlib:matplotlib.figure.Figure.add_subplot`).
-    Only applies to FacetGrid plotting.
-cbar_kwargs : dict, optional
-    Dictionary of keyword arguments to pass to the colorbar
-    (see :meth:`matplotlib:matplotlib.figure.Figure.colorbar`).
-cbar_ax : matplotlib axes object, optional
-    Axes in which to draw the colorbar.
-cmap : matplotlib colormap name or colormap, optional
-    The mapping from data values to color space. Either a
-    Matplotlib colormap name or object. If not provided, this will
-    be either ``'viridis'`` (if the function infers a sequential
-    dataset) or ``'RdBu_r'`` (if the function infers a diverging
-    dataset).
-    See :doc:`Choosing Colormaps in Matplotlib <matplotlib:users/explain/colors/colormaps>`
-    for more information.
-
-    If *seaborn* is installed, ``cmap`` may also be a
-    `seaborn color palette <https://seaborn.pydata.org/tutorial/color_palettes.html>`_.
-    Note: if ``cmap`` is a seaborn color palette,
-    ``levels`` must also be specified.
-vmin : float or None, optional
-    Lower value to anchor the colormap, otherwise it is inferred from the
-    data and other keyword arguments. When a diverging dataset is inferred,
-    setting `vmin` or `vmax` will fix the other by symmetry around
-    ``center``. Setting both values prevents use of a diverging colormap.
-    If discrete levels are provided as an explicit list, both of these
-    values are ignored.
-vmax : float or None, optional
-    Upper value to anchor the colormap, otherwise it is inferred from the
-    data and other keyword arguments. When a diverging dataset is inferred,
-    setting `vmin` or `vmax` will fix the other by symmetry around
-    ``center``. Setting both values prevents use of a diverging colormap.
-    If discrete levels are provided as an explicit list, both of these
-    values are ignored.
-norm : matplotlib.colors.Normalize, optional
-    If ``norm`` has ``vmin`` or ``vmax`` specified, the corresponding
-    kwarg must be ``None``.
-infer_intervals: bool | None
-    If True the intervals are inferred.
-center : float, optional
-    The value at which to center the colormap. Passing this value implies
-    use of a diverging colormap. Setting it to ``False`` prevents use of a
-    diverging colormap.
-robust : bool, optional
-    If ``True`` and ``vmin`` or ``vmax`` are absent, the colormap range is
-    computed with 2nd and 98th percentiles instead of the extreme values.
-colors : str or array-like of color-like, optional
-    A single color or a list of colors. The ``levels`` argument
-    is required.
-extend : {'neither', 'both', 'min', 'max'}, optional
-    How to draw arrows extending the colorbar beyond its limits. If not
-    provided, ``extend`` is inferred from ``vmin``, ``vmax`` and the data limits.
-levels : int or array-like, optional
-    Split the colormap (``cmap``) into discrete color intervals. If an integer
-    is provided, "nice" levels are chosen based on the data range: this can
-    imply that the final number of levels is not exactly the expected one.
-    Setting ``vmin`` and/or ``vmax`` with ``levels=N`` is equivalent to
-    setting ``levels=np.linspace(vmin, vmax, N)``.
-**kwargs : optional
-    Additional keyword arguments to wrapped Matplotlib function.
+        If *seaborn* is installed, ``cmap`` may also be a
+        `seaborn color palette <https://seaborn.pydata.org/tutorial/color_palettes.html>`_.
+        Note: if ``cmap`` is a seaborn color palette,
+        ``levels`` must also be specified.
+    colors : str or array-like of color-like, optional
+        A single color or a list of colors. The ``levels`` argument
+        is required.
+    center : float, optional
+        The value at which to center the colormap. Passing this value implies
+        use of a diverging colormap. Setting it to ``False`` prevents use of a
+        diverging colormap.
+    robust : bool, optional
+        If ``True`` and ``vmin`` or ``vmax`` are absent, the colormap range is
+        computed with 2nd and 98th percentiles instead of the extreme values.
+    extend : {'neither', 'both', 'min', 'max'}, optional
+        How to draw arrows extending the colorbar beyond its limits. If not
+        provided, ``extend`` is inferred from ``vmin``, ``vmax`` and the data limits.
+    levels : int or array-like, optional
+        Split the colormap (``cmap``) into discrete color intervals. If an integer
+        is provided, "nice" levels are chosen based on the data range: this can
+        imply that the final number of levels is not exactly the expected one.
+        Setting ``vmin`` and/or ``vmax`` with ``levels=N`` is equivalent to
+        setting ``levels=np.linspace(vmin, vmax, N)``.
+    **kwargs : optional
+        Additional keyword arguments to wrapped Matplotlib function.
     """
 
     # Build on the original docstring
     plotfunc.__doc__ = f"{plotfunc.__doc__}\n{commondoc}"
 
-    @functools.wraps(
-        plotfunc, assigned=("__module__", "__name__", "__qualname__", "__doc__")
-    )
+    @functools.wraps(plotfunc)
     def newplotfunc(
-        ds: Dataset,
-        *args: Any,
-        x: Hashable | None = None,
-        y: Hashable | None = None,
-        u: Hashable | None = None,
-        v: Hashable | None = None,
-        hue: Hashable | None = None,
-        hue_style: HueStyleOptions = None,
-        row: Hashable | None = None,
-        col: Hashable | None = None,
-        col_wrap: int | Literal["auto"] | None = None,
-        ax: Axes | None = None,
-        figsize: Iterable[float] | None = None,
-        size: float | None = None,
-        aspect: AspectOptions = None,
-        sharex: bool = True,
-        sharey: bool = True,
-        add_guide: bool | None = None,
-        subplot_kws: dict[str, Any] | None = None,
-        cbar_kwargs: dict[str, Any] | None = None,
-        cbar_ax: Axes | None = None,
-        cmap: str | Colormap | None = None,
-        vmin: float | None = None,
-        vmax: float | None = None,
-        norm: Normalize | None = None,
-        infer_intervals: bool | None = None,
-        center: float | None = None,
-        robust: bool | None = None,
-        colors: str | ArrayLike | None = None,
-        extend: ExtendOptions = None,
-        levels: ArrayLike | None = None,
-        **kwargs: Any,
-    ) -> Any:
-        if args:
-            # TODO: Deprecated since 2022.10:
-            msg = "Using positional arguments is deprecated for plot methods, use keyword arguments instead."
-            assert x is None
-            x = args[0]
-            if len(args) > 1:
-                assert y is None
-                y = args[1]
-            if len(args) > 2:
-                assert u is None
-                u = args[2]
-            if len(args) > 3:
-                assert v is None
-                v = args[3]
-            if len(args) > 4:
-                assert hue is None
-                hue = args[4]
-            if len(args) > 5:
-                raise ValueError(msg)
-            else:
-                emit_user_level_warning(msg, FutureWarning)
-            del msg
-        del args
+        ds,
+        x=None,
+        y=None,
+        u=None,
+        v=None,
+        hue=None,
+        hue_style=None,
+        col=None,
+        row=None,
+        ax=None,
+        figsize=None,
+        size=None,
+        col_wrap=None,
+        sharex=True,
+        sharey=True,
+        aspect=None,
+        subplot_kws=None,
+        add_guide=None,
+        cbar_kwargs=None,
+        cbar_ax=None,
+        vmin=None,
+        vmax=None,
+        norm=None,
+        infer_intervals=None,
+        center=None,
+        levels=None,
+        robust=None,
+        colors=None,
+        extend=None,
+        cmap=None,
+        **kwargs,
+    ):
 
         _is_facetgrid = kwargs.pop("_is_facetgrid", False)
         if _is_facetgrid:  # facetgrid call
@@ -228,8 +336,6 @@ levels : int or array-like, optional
             )
 
         hue_style = meta_data["hue_style"]
-
-        _check_col_wrap(col_wrap, row, col)
 
         # handle facetgrids first
         if col or row:
@@ -318,135 +424,122 @@ levels : int or array-like, optional
 
         return primitive
 
-    # we want to actually expose the signature of newplotfunc
-    # and not the copied **kwargs from the plotfunc which
-    # functools.wraps adds, so delete the wrapped attr
-    del newplotfunc.__wrapped__
+    @functools.wraps(newplotfunc)
+    def plotmethod(
+        _PlotMethods_obj,
+        x=None,
+        y=None,
+        u=None,
+        v=None,
+        hue=None,
+        hue_style=None,
+        col=None,
+        row=None,
+        ax=None,
+        figsize=None,
+        col_wrap=None,
+        sharex=True,
+        sharey=True,
+        aspect=None,
+        size=None,
+        subplot_kws=None,
+        add_guide=None,
+        cbar_kwargs=None,
+        cbar_ax=None,
+        vmin=None,
+        vmax=None,
+        norm=None,
+        infer_intervals=None,
+        center=None,
+        levels=None,
+        robust=None,
+        colors=None,
+        extend=None,
+        cmap=None,
+        **kwargs,
+    ):
+        """
+        The method should have the same signature as the function.
+
+        This just makes the method work on Plotmethods objects,
+        and passes all the other arguments straight through.
+        """
+        allargs = locals()
+        allargs["ds"] = _PlotMethods_obj._ds
+        allargs.update(kwargs)
+        for arg in ["_PlotMethods_obj", "newplotfunc", "kwargs"]:
+            del allargs[arg]
+        return newplotfunc(**allargs)
+
+    # Add to class _PlotMethods
+    setattr(_Dataset_PlotMethods, plotmethod.__name__, plotmethod)
 
     return newplotfunc
 
 
-@overload
-def quiver(  # type: ignore[misc,unused-ignore]  # None is hashable :(
-    ds: Dataset,
-    *args: Any,
-    x: Hashable | None = None,
-    y: Hashable | None = None,
-    u: Hashable | None = None,
-    v: Hashable | None = None,
-    hue: Hashable | None = None,
-    hue_style: HueStyleOptions = None,
-    col: None = None,  # no wrap -> primitive
-    row: None = None,  # no wrap -> primitive
-    ax: Axes | None = None,
-    figsize: Iterable[float] | None = None,
-    size: float | None = None,
-    col_wrap: int | Literal["auto"] | None = None,
-    sharex: bool = True,
-    sharey: bool = True,
-    aspect: AspectOptions = None,
-    subplot_kws: dict[str, Any] | None = None,
-    add_guide: bool | None = None,
-    cbar_kwargs: dict[str, Any] | None = None,
-    cbar_ax: Axes | None = None,
-    vmin: float | None = None,
-    vmax: float | None = None,
-    norm: Normalize | None = None,
-    infer_intervals: bool | None = None,
-    center: float | None = None,
-    levels: ArrayLike | None = None,
-    robust: bool | None = None,
-    colors: str | ArrayLike | None = None,
-    extend: ExtendOptions = None,
-    cmap: str | Colormap | None = None,
-    **kwargs: Any,
-) -> Quiver: ...
+@_dsplot
+def scatter(ds, x, y, ax, **kwargs):
+    """
+    Scatter Dataset data variables against each other.
 
+    Wraps :py:func:`matplotlib:matplotlib.pyplot.scatter`.
+    """
 
-@overload
-def quiver(
-    ds: Dataset,
-    *args: Any,
-    x: Hashable | None = None,
-    y: Hashable | None = None,
-    u: Hashable | None = None,
-    v: Hashable | None = None,
-    hue: Hashable | None = None,
-    hue_style: HueStyleOptions = None,
-    col: Hashable,  # wrap -> FacetGrid
-    row: Hashable | None = None,
-    ax: Axes | None = None,
-    figsize: Iterable[float] | None = None,
-    size: float | None = None,
-    col_wrap: int | Literal["auto"] | None = None,
-    sharex: bool = True,
-    sharey: bool = True,
-    aspect: AspectOptions = None,
-    subplot_kws: dict[str, Any] | None = None,
-    add_guide: bool | None = None,
-    cbar_kwargs: dict[str, Any] | None = None,
-    cbar_ax: Axes | None = None,
-    vmin: float | None = None,
-    vmax: float | None = None,
-    norm: Normalize | None = None,
-    infer_intervals: bool | None = None,
-    center: float | None = None,
-    levels: ArrayLike | None = None,
-    robust: bool | None = None,
-    colors: str | ArrayLike | None = None,
-    extend: ExtendOptions = None,
-    cmap: str | Colormap | None = None,
-    **kwargs: Any,
-) -> FacetGrid[Dataset]: ...
+    if "add_colorbar" in kwargs or "add_legend" in kwargs:
+        raise ValueError(
+            "Dataset.plot.scatter does not accept "
+            "'add_colorbar' or 'add_legend'. "
+            "Use 'add_guide' instead."
+        )
 
+    cmap_params = kwargs.pop("cmap_params")
+    hue = kwargs.pop("hue")
+    hue_style = kwargs.pop("hue_style")
+    markersize = kwargs.pop("markersize", None)
+    size_norm = kwargs.pop("size_norm", None)
+    size_mapping = kwargs.pop("size_mapping", None)  # set by facetgrid
 
-@overload
-def quiver(
-    ds: Dataset,
-    *args: Any,
-    x: Hashable | None = None,
-    y: Hashable | None = None,
-    u: Hashable | None = None,
-    v: Hashable | None = None,
-    hue: Hashable | None = None,
-    hue_style: HueStyleOptions = None,
-    col: Hashable | None = None,
-    row: Hashable,  # wrap -> FacetGrid
-    ax: Axes | None = None,
-    figsize: Iterable[float] | None = None,
-    size: float | None = None,
-    col_wrap: int | Literal["auto"] | None = None,
-    sharex: bool = True,
-    sharey: bool = True,
-    aspect: AspectOptions = None,
-    subplot_kws: dict[str, Any] | None = None,
-    add_guide: bool | None = None,
-    cbar_kwargs: dict[str, Any] | None = None,
-    cbar_ax: Axes | None = None,
-    vmin: float | None = None,
-    vmax: float | None = None,
-    norm: Normalize | None = None,
-    infer_intervals: bool | None = None,
-    center: float | None = None,
-    levels: ArrayLike | None = None,
-    robust: bool | None = None,
-    colors: str | ArrayLike | None = None,
-    extend: ExtendOptions = None,
-    cmap: str | Colormap | None = None,
-    **kwargs: Any,
-) -> FacetGrid[Dataset]: ...
+    # Remove `u` and `v` so they don't get passed to `ax.scatter`
+    kwargs.pop("u", None)
+    kwargs.pop("v", None)
+
+    # need to infer size_mapping with full dataset
+    data = _infer_scatter_data(ds, x, y, hue, markersize, size_norm, size_mapping)
+
+    if hue_style == "discrete":
+        primitive = []
+        # use pd.unique instead of np.unique because that keeps the order of the labels,
+        # which is important to keep them in sync with the ones used in
+        # FacetGrid.add_legend
+        for label in pd.unique(data["hue"].values.ravel()):
+            mask = data["hue"] == label
+            if data["sizes"] is not None:
+                kwargs.update(s=data["sizes"].where(mask, drop=True).values.flatten())
+
+            primitive.append(
+                ax.scatter(
+                    data["x"].where(mask, drop=True).values.flatten(),
+                    data["y"].where(mask, drop=True).values.flatten(),
+                    label=label,
+                    **kwargs,
+                )
+            )
+
+    elif hue is None or hue_style == "continuous":
+        if data["sizes"] is not None:
+            kwargs.update(s=data["sizes"].values.ravel())
+        if data["hue"] is not None:
+            kwargs.update(c=data["hue"].values.ravel())
+
+        primitive = ax.scatter(
+            data["x"].values.ravel(), data["y"].values.ravel(), **cmap_params, **kwargs
+        )
+
+    return primitive
 
 
 @_dsplot
-def quiver(
-    ds: Dataset,
-    x: Hashable,
-    y: Hashable,
-    ax: Axes,
-    u: Hashable,
-    v: Hashable,
-    **kwargs: Any,
-) -> Quiver:
+def quiver(ds, x, y, ax, u, v, **kwargs):
     """Quiver plot of Dataset variables.
 
     Wraps :py:func:`matplotlib:matplotlib.pyplot.quiver`.
@@ -456,9 +549,9 @@ def quiver(
     if x is None or y is None or u is None or v is None:
         raise ValueError("Must specify x, y, u, v for quiver plots.")
 
-    dx, dy, du, dv = broadcast(ds[x], ds[y], ds[u], ds[v])
+    x, y, u, v = broadcast(ds[x], ds[y], ds[u], ds[v])
 
-    args = [dx.values, dy.values, du.values, dv.values]
+    args = [x.values, y.values, u.values, v.values]
     hue = kwargs.pop("hue")
     cmap_params = kwargs.pop("cmap_params")
 
@@ -477,127 +570,8 @@ def quiver(
     return hdl
 
 
-@overload
-def streamplot(  # type: ignore[misc,unused-ignore]  # None is hashable :(
-    ds: Dataset,
-    *args: Any,
-    x: Hashable | None = None,
-    y: Hashable | None = None,
-    u: Hashable | None = None,
-    v: Hashable | None = None,
-    hue: Hashable | None = None,
-    hue_style: HueStyleOptions = None,
-    col: None = None,  # no wrap -> primitive
-    row: None = None,  # no wrap -> primitive
-    ax: Axes | None = None,
-    figsize: Iterable[float] | None = None,
-    size: float | None = None,
-    col_wrap: int | Literal["auto"] | None = None,
-    sharex: bool = True,
-    sharey: bool = True,
-    aspect: AspectOptions = None,
-    subplot_kws: dict[str, Any] | None = None,
-    add_guide: bool | None = None,
-    cbar_kwargs: dict[str, Any] | None = None,
-    cbar_ax: Axes | None = None,
-    vmin: float | None = None,
-    vmax: float | None = None,
-    norm: Normalize | None = None,
-    infer_intervals: bool | None = None,
-    center: float | None = None,
-    levels: ArrayLike | None = None,
-    robust: bool | None = None,
-    colors: str | ArrayLike | None = None,
-    extend: ExtendOptions = None,
-    cmap: str | Colormap | None = None,
-    **kwargs: Any,
-) -> LineCollection: ...
-
-
-@overload
-def streamplot(
-    ds: Dataset,
-    *args: Any,
-    x: Hashable | None = None,
-    y: Hashable | None = None,
-    u: Hashable | None = None,
-    v: Hashable | None = None,
-    hue: Hashable | None = None,
-    hue_style: HueStyleOptions = None,
-    col: Hashable,  # wrap -> FacetGrid
-    row: Hashable | None = None,
-    ax: Axes | None = None,
-    figsize: Iterable[float] | None = None,
-    size: float | None = None,
-    col_wrap: int | Literal["auto"] | None = None,
-    sharex: bool = True,
-    sharey: bool = True,
-    aspect: AspectOptions = None,
-    subplot_kws: dict[str, Any] | None = None,
-    add_guide: bool | None = None,
-    cbar_kwargs: dict[str, Any] | None = None,
-    cbar_ax: Axes | None = None,
-    vmin: float | None = None,
-    vmax: float | None = None,
-    norm: Normalize | None = None,
-    infer_intervals: bool | None = None,
-    center: float | None = None,
-    levels: ArrayLike | None = None,
-    robust: bool | None = None,
-    colors: str | ArrayLike | None = None,
-    extend: ExtendOptions = None,
-    cmap: str | Colormap | None = None,
-    **kwargs: Any,
-) -> FacetGrid[Dataset]: ...
-
-
-@overload
-def streamplot(
-    ds: Dataset,
-    *args: Any,
-    x: Hashable | None = None,
-    y: Hashable | None = None,
-    u: Hashable | None = None,
-    v: Hashable | None = None,
-    hue: Hashable | None = None,
-    hue_style: HueStyleOptions = None,
-    col: Hashable | None = None,
-    row: Hashable,  # wrap -> FacetGrid
-    ax: Axes | None = None,
-    figsize: Iterable[float] | None = None,
-    size: float | None = None,
-    col_wrap: int | Literal["auto"] | None = None,
-    sharex: bool = True,
-    sharey: bool = True,
-    aspect: AspectOptions = None,
-    subplot_kws: dict[str, Any] | None = None,
-    add_guide: bool | None = None,
-    cbar_kwargs: dict[str, Any] | None = None,
-    cbar_ax: Axes | None = None,
-    vmin: float | None = None,
-    vmax: float | None = None,
-    norm: Normalize | None = None,
-    infer_intervals: bool | None = None,
-    center: float | None = None,
-    levels: ArrayLike | None = None,
-    robust: bool | None = None,
-    colors: str | ArrayLike | None = None,
-    extend: ExtendOptions = None,
-    cmap: str | Colormap | None = None,
-    **kwargs: Any,
-) -> FacetGrid[Dataset]: ...
-
-
 @_dsplot
-def streamplot(
-    ds: Dataset,
-    x: Hashable,
-    y: Hashable,
-    ax: Axes,
-    u: Hashable,
-    v: Hashable,
-    **kwargs: Any,
-) -> LineCollection:
+def streamplot(ds, x, y, ax, u, v, **kwargs):
     """Plot streamlines of Dataset variables.
 
     Wraps :py:func:`matplotlib:matplotlib.pyplot.streamplot`.
@@ -612,32 +586,29 @@ def streamplot(
     # the dimension of x must be the second dimension. 'y' cannot vary with 'columns' so
     # the dimension of y must be the first dimension. If x and y are both 2d, assume the
     # user has got them right already.
-    xdim = ds[x].dims[0] if len(ds[x].dims) == 1 else None
-    ydim = ds[y].dims[0] if len(ds[y].dims) == 1 else None
+    if len(ds[x].dims) == 1:
+        xdim = ds[x].dims[0]
+    if len(ds[y].dims) == 1:
+        ydim = ds[y].dims[0]
     if xdim is not None and ydim is None:
-        ydims = set(ds[y].dims) - {xdim}
-        if len(ydims) == 1:
-            ydim = next(iter(ydims))
+        ydim = set(ds[y].dims) - set([xdim])
     if ydim is not None and xdim is None:
-        xdims = set(ds[x].dims) - {ydim}
-        if len(xdims) == 1:
-            xdim = next(iter(xdims))
+        xdim = set(ds[x].dims) - set([ydim])
 
-    dx, dy, du, dv = broadcast(ds[x], ds[y], ds[u], ds[v])
+    x, y, u, v = broadcast(ds[x], ds[y], ds[u], ds[v])
 
     if xdim is not None and ydim is not None:
         # Need to ensure the arrays are transposed correctly
-        dx = dx.transpose(ydim, xdim)
-        dy = dy.transpose(ydim, xdim)
-        du = du.transpose(ydim, xdim)
-        dv = dv.transpose(ydim, xdim)
+        x = x.transpose(ydim, xdim)
+        y = y.transpose(ydim, xdim)
+        u = u.transpose(ydim, xdim)
+        v = v.transpose(ydim, xdim)
 
+    args = [x.values, y.values, u.values, v.values]
     hue = kwargs.pop("hue")
     cmap_params = kwargs.pop("cmap_params")
 
     if hue:
-        if xdim is not None and ydim is not None:
-            ds[hue] = ds[hue].transpose(ydim, xdim)
         kwargs["color"] = ds[hue].values
 
         # TODO: Fix this by always returning a norm with vmin, vmax in cmap_params
@@ -647,445 +618,7 @@ def streamplot(
             )
 
     kwargs.pop("hue_style")
-    hdl = ax.streamplot(
-        dx.values, dy.values, du.values, dv.values, **kwargs, **cmap_params
-    )
+    hdl = ax.streamplot(*args, **kwargs, **cmap_params)
 
     # Return .lines so colorbar creation works properly
     return hdl.lines
-
-
-def _update_doc_to_dataset[F: Callable](
-    dataarray_plotfunc: Callable,
-) -> Callable[[F], F]:
-    """Add a common docstring by reusing the DataArray one.
-
-    TODO: Reduce code duplication.
-
-    * The goal is to reduce code duplication by moving all Dataset
-      specific plots to the DataArray side and use this thin wrapper to
-      handle the conversion between Dataset and DataArray.
-    * Improve docstring handling, maybe reword the DataArray versions to
-      explain Datasets better.
-
-    Parameters
-    ----------
-    dataarray_plotfunc : Callable
-        Function that returns a finished plot primitive.
-    """
-    # Build on the original docstring
-    da_doc = dataarray_plotfunc.__doc__
-    if da_doc is None:
-        raise NotImplementedError("DataArray plot method requires a docstring")
-
-    da_str = """
-    Parameters
-    ----------
-    darray : DataArray
-    """
-    ds_str = """
-
-    The `y` DataArray will be used as base, any other variables are added as coords.
-
-    Parameters
-    ----------
-    ds : Dataset
-    """
-    # TODO: improve this?
-    if da_str in da_doc:
-        ds_doc = da_doc.replace(da_str, ds_str).replace("darray", "ds")
-    else:
-        ds_doc = da_doc
-
-    @functools.wraps(dataarray_plotfunc)
-    def wrapper(dataset_plotfunc: F) -> F:
-        dataset_plotfunc.__doc__ = ds_doc
-        return dataset_plotfunc
-
-    return wrapper  # type: ignore[return-value]
-
-
-def _normalize_args(
-    plotmethod: str, args: tuple[Any, ...], kwargs: dict[str, Any]
-) -> dict[str, Any]:
-    from xarray.core.dataarray import DataArray
-
-    # Determine positional arguments keyword by inspecting the
-    # signature of the plotmethod:
-    locals_ = dict(
-        inspect.signature(getattr(DataArray().plot, plotmethod))
-        .bind(*args, **kwargs)
-        .arguments.items()
-    )
-    locals_.update(locals_.pop("kwargs", {}))
-
-    return locals_
-
-
-def _temp_dataarray(ds: Dataset, y: Hashable, locals_: dict[str, Any]) -> DataArray:
-    """Create a temporary datarray with extra coords."""
-    from xarray.core.dataarray import DataArray
-
-    coords = dict(ds[y].coords)
-    dims = set(ds[y].dims)
-
-    # Add extra coords to the DataArray from valid kwargs, if using all
-    # kwargs there is a risk that we add unnecessary dataarrays as
-    # coords straining RAM further for example:
-    # ds.both and extend="both" would add ds.both to the coords:
-    valid_coord_kwargs = {"x", "z", "markersize", "hue", "row", "col", "u", "v"}
-    coord_kwargs = locals_.keys() & valid_coord_kwargs
-    for k in coord_kwargs:
-        key = locals_[k]
-        darray = ds.get(key)
-        if darray is not None:
-            coords[key] = darray
-            dims.update(darray.dims)
-
-    # Trim dataset from unnecessary dims:
-    ds_trimmed = ds.drop_dims(ds.sizes.keys() - dims)  # TODO: Use ds.dims in the future
-
-    # The dataarray has to include all the dims. Broadcast to that shape
-    # and add the additional coords:
-    _y = ds[y].broadcast_like(ds_trimmed)
-
-    return DataArray(_y, coords=coords)
-
-
-@overload
-def scatter(  # type: ignore[misc,unused-ignore]  # None is hashable :(
-    ds: Dataset,
-    *,
-    x: Hashable | None = None,
-    y: Hashable | None = None,
-    z: Hashable | None = None,
-    hue: Hashable | None = None,
-    markersize: Hashable | None = None,
-    linewidth: Hashable | None = None,
-    figsize: Iterable[float] | None = None,
-    size: float | None = None,
-    aspect: float | None = None,
-    ax: Axes | None = None,
-    row: None = None,  # no wrap -> primitive
-    col: None = None,  # no wrap -> primitive
-    col_wrap: int | Literal["auto"] | None = None,
-    xincrease: bool | None = True,
-    yincrease: bool | None = True,
-    add_legend: bool | None = None,
-    add_colorbar: bool | None = None,
-    add_labels: bool | Iterable[bool] = True,
-    add_title: bool = True,
-    subplot_kws: dict[str, Any] | None = None,
-    xscale: ScaleOptions = None,
-    yscale: ScaleOptions = None,
-    xticks: ArrayLike | None = None,
-    yticks: ArrayLike | None = None,
-    xlim: ArrayLike | None = None,
-    ylim: ArrayLike | None = None,
-    cmap: str | Colormap | None = None,
-    vmin: float | None = None,
-    vmax: float | None = None,
-    norm: Normalize | None = None,
-    extend: ExtendOptions = None,
-    levels: ArrayLike | None = None,
-    **kwargs: Any,
-) -> PathCollection: ...
-
-
-@overload
-def scatter(
-    ds: Dataset,
-    *,
-    x: Hashable | None = None,
-    y: Hashable | None = None,
-    z: Hashable | None = None,
-    hue: Hashable | None = None,
-    markersize: Hashable | None = None,
-    linewidth: Hashable | None = None,
-    figsize: Iterable[float] | None = None,
-    size: float | None = None,
-    aspect: float | None = None,
-    ax: Axes | None = None,
-    row: Hashable | None = None,
-    col: Hashable,  # wrap -> FacetGrid
-    col_wrap: int | Literal["auto"] | None = None,
-    xincrease: bool | None = True,
-    yincrease: bool | None = True,
-    add_legend: bool | None = None,
-    add_colorbar: bool | None = None,
-    add_labels: bool | Iterable[bool] = True,
-    add_title: bool = True,
-    subplot_kws: dict[str, Any] | None = None,
-    xscale: ScaleOptions = None,
-    yscale: ScaleOptions = None,
-    xticks: ArrayLike | None = None,
-    yticks: ArrayLike | None = None,
-    xlim: ArrayLike | None = None,
-    ylim: ArrayLike | None = None,
-    cmap: str | Colormap | None = None,
-    vmin: float | None = None,
-    vmax: float | None = None,
-    norm: Normalize | None = None,
-    extend: ExtendOptions = None,
-    levels: ArrayLike | None = None,
-    **kwargs: Any,
-) -> FacetGrid[DataArray]: ...
-
-
-@overload
-def scatter(
-    ds: Dataset,
-    *,
-    x: Hashable | None = None,
-    y: Hashable | None = None,
-    z: Hashable | None = None,
-    hue: Hashable | None = None,
-    markersize: Hashable | None = None,
-    linewidth: Hashable | None = None,
-    figsize: Iterable[float] | None = None,
-    size: float | None = None,
-    aspect: float | None = None,
-    ax: Axes | None = None,
-    row: Hashable,  # wrap -> FacetGrid
-    col: Hashable | None = None,
-    col_wrap: int | Literal["auto"] | None = None,
-    xincrease: bool | None = True,
-    yincrease: bool | None = True,
-    add_legend: bool | None = None,
-    add_colorbar: bool | None = None,
-    add_labels: bool | Iterable[bool] = True,
-    add_title: bool = True,
-    subplot_kws: dict[str, Any] | None = None,
-    xscale: ScaleOptions = None,
-    yscale: ScaleOptions = None,
-    xticks: ArrayLike | None = None,
-    yticks: ArrayLike | None = None,
-    xlim: ArrayLike | None = None,
-    ylim: ArrayLike | None = None,
-    cmap: str | Colormap | None = None,
-    vmin: float | None = None,
-    vmax: float | None = None,
-    norm: Normalize | None = None,
-    extend: ExtendOptions = None,
-    levels: ArrayLike | None = None,
-    **kwargs: Any,
-) -> FacetGrid[DataArray]: ...
-
-
-@_update_doc_to_dataset(dataarray_plot.scatter)
-def scatter(
-    ds: Dataset,
-    *,
-    x: Hashable | None = None,
-    y: Hashable | None = None,
-    z: Hashable | None = None,
-    hue: Hashable | None = None,
-    markersize: Hashable | None = None,
-    linewidth: Hashable | None = None,
-    figsize: Iterable[float] | None = None,
-    size: float | None = None,
-    aspect: float | None = None,
-    ax: Axes | None = None,
-    row: Hashable | None = None,
-    col: Hashable | None = None,
-    col_wrap: int | Literal["auto"] | None = None,
-    xincrease: bool | None = True,
-    yincrease: bool | None = True,
-    add_legend: bool | None = None,
-    add_colorbar: bool | None = None,
-    add_labels: bool | Iterable[bool] = True,
-    add_title: bool = True,
-    subplot_kws: dict[str, Any] | None = None,
-    xscale: ScaleOptions = None,
-    yscale: ScaleOptions = None,
-    xticks: ArrayLike | None = None,
-    yticks: ArrayLike | None = None,
-    xlim: ArrayLike | None = None,
-    ylim: ArrayLike | None = None,
-    cmap: str | Colormap | None = None,
-    vmin: float | None = None,
-    vmax: float | None = None,
-    norm: Normalize | None = None,
-    extend: ExtendOptions = None,
-    levels: ArrayLike | None = None,
-    **kwargs: Any,
-) -> PathCollection | FacetGrid[DataArray]:
-    """Scatter plot Dataset data variables against each other."""
-    locals_ = locals()
-    del locals_["ds"]
-    locals_.update(locals_.pop("kwargs", {}))
-    da = _temp_dataarray(ds, y, locals_)
-
-    return da.plot.scatter(*locals_.pop("args", ()), **locals_)
-
-
-@overload
-def lines(  # type: ignore[misc,unused-ignore]  # None is hashable :(
-    ds: Dataset,
-    *args: Any,
-    x: Hashable | None = None,
-    y: Hashable | None = None,
-    z: Hashable | None = None,
-    hue: Hashable | None = None,
-    markersize: Hashable | None = None,
-    linewidth: Hashable | None = None,
-    figsize: Iterable[float] | None = None,
-    size: float | None = None,
-    aspect: float | None = None,
-    ax: Axes | None = None,
-    row: None = None,  # no wrap -> primitive
-    col: None = None,  # no wrap -> primitive
-    col_wrap: int | None = None,
-    xincrease: bool | None = True,
-    yincrease: bool | None = True,
-    add_legend: bool | None = None,
-    add_colorbar: bool | None = None,
-    add_labels: bool | Iterable[bool] = True,
-    add_title: bool = True,
-    subplot_kws: dict[str, Any] | None = None,
-    xscale: ScaleOptions = None,
-    yscale: ScaleOptions = None,
-    xticks: ArrayLike | None = None,
-    yticks: ArrayLike | None = None,
-    xlim: ArrayLike | None = None,
-    ylim: ArrayLike | None = None,
-    cmap: str | Colormap | None = None,
-    vmin: float | None = None,
-    vmax: float | None = None,
-    norm: Normalize | None = None,
-    extend: ExtendOptions = None,
-    levels: ArrayLike | None = None,
-    **kwargs: Any,
-) -> LineCollection: ...
-
-
-@overload
-def lines(
-    ds: Dataset,
-    *args: Any,
-    x: Hashable | None = None,
-    y: Hashable | None = None,
-    z: Hashable | None = None,
-    hue: Hashable | None = None,
-    markersize: Hashable | None = None,
-    linewidth: Hashable | None = None,
-    figsize: Iterable[float] | None = None,
-    size: float | None = None,
-    aspect: float | None = None,
-    ax: Axes | None = None,
-    row: Hashable | None = None,
-    col: Hashable,  # wrap -> FacetGrid
-    col_wrap: int | None = None,
-    xincrease: bool | None = True,
-    yincrease: bool | None = True,
-    add_legend: bool | None = None,
-    add_colorbar: bool | None = None,
-    add_labels: bool | Iterable[bool] = True,
-    add_title: bool = True,
-    subplot_kws: dict[str, Any] | None = None,
-    xscale: ScaleOptions = None,
-    yscale: ScaleOptions = None,
-    xticks: ArrayLike | None = None,
-    yticks: ArrayLike | None = None,
-    xlim: ArrayLike | None = None,
-    ylim: ArrayLike | None = None,
-    cmap: str | Colormap | None = None,
-    vmin: float | None = None,
-    vmax: float | None = None,
-    norm: Normalize | None = None,
-    extend: ExtendOptions = None,
-    levels: ArrayLike | None = None,
-    **kwargs: Any,
-) -> FacetGrid[DataArray]: ...
-
-
-@overload
-def lines(
-    ds: Dataset,
-    *args: Any,
-    x: Hashable | None = None,
-    y: Hashable | None = None,
-    z: Hashable | None = None,
-    hue: Hashable | None = None,
-    markersize: Hashable | None = None,
-    linewidth: Hashable | None = None,
-    figsize: Iterable[float] | None = None,
-    size: float | None = None,
-    aspect: float | None = None,
-    ax: Axes | None = None,
-    row: Hashable,  # wrap -> FacetGrid
-    col: Hashable | None = None,
-    col_wrap: int | None = None,
-    xincrease: bool | None = True,
-    yincrease: bool | None = True,
-    add_legend: bool | None = None,
-    add_colorbar: bool | None = None,
-    add_labels: bool | Iterable[bool] = True,
-    add_title: bool = True,
-    subplot_kws: dict[str, Any] | None = None,
-    xscale: ScaleOptions = None,
-    yscale: ScaleOptions = None,
-    xticks: ArrayLike | None = None,
-    yticks: ArrayLike | None = None,
-    xlim: ArrayLike | None = None,
-    ylim: ArrayLike | None = None,
-    cmap: str | Colormap | None = None,
-    vmin: float | None = None,
-    vmax: float | None = None,
-    norm: Normalize | None = None,
-    extend: ExtendOptions = None,
-    levels: ArrayLike | None = None,
-    **kwargs: Any,
-) -> FacetGrid[DataArray]: ...
-
-
-@_update_doc_to_dataset(dataarray_plot.lines)
-def lines(
-    ds: Dataset,
-    *args: Any,
-    x: Hashable | None = None,
-    y: Hashable | None = None,
-    z: Hashable | None = None,
-    hue: Hashable | None = None,
-    markersize: Hashable | None = None,
-    linewidth: Hashable | None = None,
-    figsize: Iterable[float] | None = None,
-    size: float | None = None,
-    aspect: float | None = None,
-    ax: Axes | None = None,
-    row: Hashable | None = None,
-    col: Hashable | None = None,
-    col_wrap: int | None = None,
-    xincrease: bool | None = True,
-    yincrease: bool | None = True,
-    add_legend: bool | None = None,
-    add_colorbar: bool | None = None,
-    add_labels: bool | Iterable[bool] = True,
-    add_title: bool = True,
-    subplot_kws: dict[str, Any] | None = None,
-    xscale: ScaleOptions = None,
-    yscale: ScaleOptions = None,
-    xticks: ArrayLike | None = None,
-    yticks: ArrayLike | None = None,
-    xlim: ArrayLike | None = None,
-    ylim: ArrayLike | None = None,
-    cmap: str | Colormap | None = None,
-    vmin: float | None = None,
-    vmax: float | None = None,
-    norm: Normalize | None = None,
-    extend: ExtendOptions = None,
-    levels: ArrayLike | None = None,
-    **kwargs: Any,
-) -> LineCollection | FacetGrid[DataArray]:
-    """Line plot Dataset data variables against each other.
-
-    Wraps :func:`matplotlib:matplotlib.collections.LineCollection` which allows
-    efficient plotting of many lines in a similar fashion to
-    :py:func:`xarray.plot.scatter`.
-    """
-    locals_ = locals()
-    del locals_["ds"]
-    locals_.update(locals_.pop("kwargs", {}))
-    da = _temp_dataarray(ds, y, locals_)
-
-    return da.plot.lines(*locals_.pop("args", ()), **locals_)

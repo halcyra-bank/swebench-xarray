@@ -1,31 +1,21 @@
-from __future__ import annotations
+import warnings
 
-from typing import Any, overload
-
-from xarray.core.dataarray import DataArray
-from xarray.core.dataset import Dataset
-from xarray.core.datatree import DataTree
-from xarray.core.utils import emit_user_level_warning
+from .dataarray import DataArray
+from .dataset import Dataset
 
 
 class AccessorRegistrationWarning(Warning):
     """Warning for conflicts in accessor registration."""
 
 
-class _CachedAccessor[Accessor]:
+class _CachedAccessor:
     """Custom property-like object (descriptor) for caching accessors."""
 
-    def __init__(self, name: str, accessor: type[Accessor]) -> None:
+    def __init__(self, name, accessor):
         self._name = name
         self._accessor = accessor
 
-    @overload
-    def __get__(self, obj: None, cls: type) -> type[Accessor]: ...
-
-    @overload
-    def __get__(self, obj: object, cls: type) -> Accessor: ...
-
-    def __get__(self, obj: Any, cls: type) -> type[Accessor] | Accessor:
+    def __get__(self, obj, cls):
         if obj is None:
             # we're accessing the attribute of the class, i.e., Dataset.geo
             return self._accessor
@@ -43,12 +33,12 @@ class _CachedAccessor[Accessor]:
             pass
 
         try:
-            accessor_obj = self._accessor(obj)  # type: ignore[call-arg]  # assume it is a valid accessor!
-        except AttributeError as err:
+            accessor_obj = self._accessor(obj)
+        except AttributeError:
             # __getattr__ on data object will swallow any AttributeErrors
             # raised when initializing the accessor, so we need to raise as
             # something else (GH933):
-            raise RuntimeError(f"error initializing {self._name!r} accessor.") from err
+            raise RuntimeError(f"error initializing {self._name!r} accessor.")
 
         cache[self._name] = accessor_obj
         return accessor_obj
@@ -57,10 +47,11 @@ class _CachedAccessor[Accessor]:
 def _register_accessor(name, cls):
     def decorator(accessor):
         if hasattr(cls, name):
-            emit_user_level_warning(
+            warnings.warn(
                 f"registration of accessor {accessor!r} under name {name!r} for type {cls!r} is "
                 "overriding a preexisting attribute with the same name.",
                 AccessorRegistrationWarning,
+                stacklevel=2,
             )
         setattr(cls, name, _CachedAccessor(name, accessor))
         return accessor
@@ -93,10 +84,6 @@ def register_dataset_accessor(name):
         Name under which the accessor should be registered. A warning is issued
         if this name conflicts with a preexisting attribute.
 
-    See Also
-    --------
-    register_dataarray_accessor
-
     Examples
     --------
     In your library code:
@@ -116,7 +103,6 @@ def register_dataset_accessor(name):
     ...     def plot(self):
     ...         # plot this array's data on a map, e.g., using Cartopy
     ...         pass
-    ...
 
     Back in an interactive IPython session:
 
@@ -126,22 +112,9 @@ def register_dataset_accessor(name):
     >>> ds.geo.center
     (10.0, 5.0)
     >>> ds.geo.plot()  # plots data on a map
-    """
-    return _register_accessor(name, Dataset)
-
-
-def register_datatree_accessor(name):
-    """Register a custom accessor on DataTree objects.
-
-    Parameters
-    ----------
-    name : str
-        Name under which the accessor should be registered. A warning is issued
-        if this name conflicts with a preexisting attribute.
 
     See Also
     --------
-    xarray.register_dataarray_accessor
-    xarray.register_dataset_accessor
+    register_dataarray_accessor
     """
-    return _register_accessor(name, DataTree)
+    return _register_accessor(name, Dataset)

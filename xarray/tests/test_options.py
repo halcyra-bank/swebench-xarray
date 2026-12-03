@@ -1,7 +1,3 @@
-from __future__ import annotations
-
-import re
-
 import pytest
 
 import xarray
@@ -32,12 +28,12 @@ def test_arithmetic_join() -> None:
         assert OPTIONS["arithmetic_join"] == "exact"
 
 
-def test_display_expand_groups_deprecated() -> None:
-    with pytest.warns(FutureWarning, match="display_expand_groups") as record:
-        with xarray.set_options(display_expand_groups=False):
-            assert OPTIONS["display_expand_groups"] is False
-    assert len(record) == 1
-    assert OPTIONS["display_expand_groups"] == "default"
+def test_enable_cftimeindex() -> None:
+    with pytest.raises(ValueError):
+        xarray.set_options(enable_cftimeindex=None)
+    with pytest.warns(FutureWarning, match="no-op"):
+        with xarray.set_options(enable_cftimeindex=True):
+            assert OPTIONS["enable_cftimeindex"]
 
 
 def test_file_cache_maxsize() -> None:
@@ -71,34 +67,6 @@ def test_nested_options() -> None:
     assert OPTIONS["display_width"] == original
 
 
-def test_netcdf_engine_order() -> None:
-    original = OPTIONS["netcdf_engine_order"]
-    with pytest.raises(
-        ValueError,
-        match=re.escape(
-            "option 'netcdf_engine_order' given an invalid value: ['invalid']. "
-            "Expected a subset of ['h5netcdf', 'netcdf4', 'scipy']"
-        ),
-    ):
-        xarray.set_options(netcdf_engine_order=["invalid"])
-    assert OPTIONS["netcdf_engine_order"] == original
-
-
-def test_facetgrid_figsize() -> None:
-    with pytest.raises(ValueError):
-        xarray.set_options(facetgrid_figsize="invalid")
-    with pytest.raises(ValueError):
-        xarray.set_options(facetgrid_figsize=(1.0,))
-    with pytest.raises(ValueError):
-        xarray.set_options(facetgrid_figsize=(1.0, 2.0, 3.0))
-    with xarray.set_options(facetgrid_figsize="rcparams"):
-        assert OPTIONS["facetgrid_figsize"] == "rcparams"
-    with xarray.set_options(facetgrid_figsize="computed"):
-        assert OPTIONS["facetgrid_figsize"] == "computed"
-    with xarray.set_options(facetgrid_figsize=(12.0, 8.0)):
-        assert OPTIONS["facetgrid_figsize"] == (12.0, 8.0)
-
-
 def test_display_style() -> None:
     original = "html"
     assert OPTIONS["display_style"] == original
@@ -127,14 +95,12 @@ class TestAttrRetention:
         ds = create_test_dataset_attrs()
         original_attrs = ds.attrs
 
-        # Test default behaviour (keeps attrs for reduction operations)
+        # Test default behaviour
         result = ds.mean()
-        assert result.attrs == original_attrs
+        assert result.attrs == {}
         with xarray.set_options(keep_attrs="default"):
             result = ds.mean()
-            assert (
-                result.attrs == original_attrs
-            )  # "default" uses operation's default which is True for reduce
+            assert result.attrs == {}
 
         with xarray.set_options(keep_attrs=True):
             result = ds.mean()
@@ -149,14 +115,12 @@ class TestAttrRetention:
         da = create_test_dataarray_attrs()
         original_attrs = da.attrs
 
-        # Test default behaviour (keeps attrs for reduction operations)
+        # Test default behaviour
         result = da.mean()
-        assert result.attrs == original_attrs
+        assert result.attrs == {}
         with xarray.set_options(keep_attrs="default"):
             result = da.mean()
-            assert (
-                result.attrs == original_attrs
-            )  # "default" uses operation's default which is True for reduce
+            assert result.attrs == {}
 
         with xarray.set_options(keep_attrs=True):
             result = da.mean()
@@ -199,6 +163,7 @@ class TestAttrRetention:
         result = concat([ds1, ds2], dim="dim1")
         assert result.attrs == original_attrs
 
+    @pytest.mark.xfail
     def test_merge_attr_retention(self) -> None:
         da1 = create_test_dataarray_attrs(var="var1")
         da2 = create_test_dataarray_attrs(var="var2")
@@ -245,7 +210,7 @@ class TestAttrRetention:
     [("left"), ("exact")],
 )
 def test_get_options_retention(set_value):
-    """Test to check if get_options will return changes made by set_options."""
+    """Test to check if get_options will return changes made by set_options"""
     with xarray.set_options(arithmetic_join=set_value):
         get_options = xarray.get_options()
         assert get_options["arithmetic_join"] == set_value

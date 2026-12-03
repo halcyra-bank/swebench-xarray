@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 import functools
 import operator
 import pickle
@@ -8,9 +6,11 @@ import numpy as np
 import pandas as pd
 import pytest
 from numpy.testing import assert_allclose, assert_array_equal
+from packaging.version import Version
 
 import xarray as xr
-from xarray.computation.apply_ufunc import (
+from xarray.core.alignment import broadcast
+from xarray.core.computation import (
     _UFuncSignature,
     apply_ufunc,
     broadcast_compat_data,
@@ -18,22 +18,16 @@ from xarray.computation.apply_ufunc import (
     join_dict_keys,
     ordered_set_intersection,
     ordered_set_union,
+    result_name,
     unified_dim_sizes,
 )
-from xarray.core.treenode import TreeIsomorphismError
-from xarray.core.utils import result_name
-from xarray.structure.alignment import broadcast
-from xarray.tests import (
-    dask_array_api,
-    dask_array_type,
-    raise_if_dask_computes,
-    requires_cftime,
-    requires_dask,
-)
+from xarray.core.pycompat import dask_version
+
+from . import has_dask, raise_if_dask_computes, requires_dask
 
 
 def assert_identical(a, b):
-    """Assert two objects are identical, also accepting numpy arrays."""
+    """A version of this function which accepts numpy arrays"""
     __tracebackhide__ = True
     from xarray.testing import assert_identical as assert_identical_
 
@@ -122,126 +116,6 @@ def test_apply_identity() -> None:
     assert_identical(data_array, apply_identity(data_array.groupby("x")))
     assert_identical(dataset, apply_identity(dataset))
     assert_identical(dataset, apply_identity(dataset.groupby("x")))
-
-
-def test_apply_dataarray_with_keys_coordinate_or_attribute() -> None:
-    # a DataArray with a coordinate or attribute named "keys" is not dict-like
-    array = np.arange(3)
-    with_coord = xr.DataArray(array, dims="x", coords={"keys": ("x", array)})
-    with_attr = xr.DataArray(array, dims="x", attrs={"keys": 1})
-    dataset = xr.Dataset({"y": ("x", array)})
-
-    for data_array in [with_coord, with_attr]:
-        assert_identical(data_array, apply_ufunc(identity, data_array))
-        assert_identical(data_array, np.abs(data_array))
-        assert_identical(data_array, data_array + 0)
-
-    expected = xr.Dataset({"y": ("x", 2 * array)}, coords={"keys": ("x", array)})
-    assert_identical(expected, apply_ufunc(operator.add, dataset, with_coord))
-    assert_identical(expected, dataset + with_coord)
-    assert_identical(expected, with_coord + dataset)
-
-
-def test_apply_identity_datatree() -> None:
-    tree = xr.DataTree.from_dict(
-        {
-            "/": xr.Dataset({"x": ("n", [1, 2])}, coords={"n": [10, 20]}),
-            "/child": xr.Dataset({"x": ("n", [3, 4])}),
-        },
-        name="tree",
-    )
-
-    actual = apply_ufunc(identity, tree)
-
-    assert_identical(tree, actual)
-
-
-def test_apply_datatree_with_core_dims_and_scalar() -> None:
-    tree = xr.DataTree.from_dict(
-        {
-            "/": xr.Dataset({"x": ("n", [1, 2])}),
-            "/child": xr.Dataset({"x": ("n", [3, 4])}),
-        }
-    )
-    expected = xr.DataTree.from_dict(
-        {
-            "/": xr.Dataset({"x": 7}),
-            "/child": xr.Dataset({"x": 15}),
-        }
-    )
-
-    actual = apply_ufunc(
-        lambda values, factor, offset: values.sum(axis=-1) * factor + offset,
-        tree,
-        2,
-        input_core_dims=[["n"], []],
-        kwargs={"offset": 1},
-    )
-
-    assert_identical(expected, actual)
-
-
-def test_apply_non_isomorphic_datatrees() -> None:
-    left = xr.DataTree.from_dict({"/child": xr.Dataset({"x": 1})})
-    right = xr.DataTree.from_dict({"/other": xr.Dataset({"x": 2})})
-
-    with pytest.raises(
-        TreeIsomorphismError, match="children at root node do not match"
-    ):
-        apply_ufunc(operator.add, left, right)
-
-
-def test_apply_two_datatrees() -> None:
-    left = xr.DataTree.from_dict(
-        {
-            "/": xr.Dataset({"x": ("n", [1, 2])}),
-            "/child": xr.Dataset({"x": ("n", [3, 4])}),
-        }
-    )
-    right = xr.DataTree.from_dict(
-        {
-            "/": xr.Dataset({"x": ("n", [10, 20])}),
-            "/child": xr.Dataset({"x": ("n", [30, 40])}),
-        }
-    )
-    expected = xr.DataTree.from_dict(
-        {
-            "/": xr.Dataset({"x": ("n", [11, 22])}),
-            "/child": xr.Dataset({"x": ("n", [33, 44])}),
-        }
-    )
-
-    actual = apply_ufunc(operator.add, left, right)
-
-    assert_identical(expected, actual)
-
-
-def test_apply_datatree_two_outputs() -> None:
-    tree = xr.DataTree.from_dict(
-        {
-            "/": xr.Dataset({"x": ("n", [1, 2])}),
-            "/child": xr.Dataset({"x": ("n", [3, 4])}),
-        },
-        name="tree",
-    )
-
-    actual_min, actual_max = apply_ufunc(
-        lambda values: (values.min(axis=-1), values.max(axis=-1)),
-        tree,
-        input_core_dims=[["n"]],
-        output_core_dims=[[], []],
-    )
-
-    expected_min = xr.DataTree.from_dict(
-        {"/": xr.Dataset({"x": 1}), "/child": xr.Dataset({"x": 3})},
-        name="tree",
-    )
-    expected_max = xr.DataTree.from_dict(
-        {"/": xr.Dataset({"x": 2}), "/child": xr.Dataset({"x": 4})},
-        name="tree",
-    )
-    assert_identical(expected_min, actual_min)
-    assert_identical(expected_max, actual_max)
 
 
 def add(a, b):
@@ -379,191 +253,6 @@ def test_apply_two_outputs() -> None:
     assert_identical(out1, dataset)
 
 
-def test_apply_dataset_error_mentions_variable_name() -> None:
-    # GH2078
-    ds_a = xr.Dataset({"status": (("x", "y"), np.zeros((2, 3)))})
-    ds_b = xr.Dataset({"status": ("y", np.zeros(3))})
-
-    # broadcast_compat_data only sees the Variable, the note adds its name
-    with pytest.raises(ValueError, match="unexpected dimensions") as excinfo:
-        apply_ufunc(lambda a, b: a, ds_a, ds_b, input_core_dims=[[], ["y"]])
-    assert "Raised while applying function to variable 'status'" in (
-        excinfo.value.__notes__
-    )
-
-    # errors from the applied function itself keep their type
-    def fail(x: np.ndarray) -> np.ndarray:
-        raise KeyError("boom")
-
-    with pytest.raises(KeyError, match="boom") as excinfo_key:
-        apply_ufunc(fail, ds_a)
-    assert "Raised while applying function to variable 'status'" in (
-        excinfo_key.value.__notes__
-    )
-
-
-def test_apply_missing_dims() -> None:
-    ## Single arg
-
-    def add_one(a, core_dims, on_missing_core_dim):
-        return apply_ufunc(
-            lambda x: x + 1,
-            a,
-            input_core_dims=core_dims,
-            output_core_dims=core_dims,
-            on_missing_core_dim=on_missing_core_dim,
-        )
-
-    array = np.arange(6).reshape(2, 3)
-    variable = xr.Variable(["x", "y"], array)
-    variable_no_y = xr.Variable(["x", "z"], array)
-
-    ds = xr.Dataset({"x_y": variable, "x_z": variable_no_y})
-
-    # Check the standard stuff works OK
-    assert_identical(
-        add_one(ds[["x_y"]], core_dims=[["y"]], on_missing_core_dim="raise"),
-        ds[["x_y"]] + 1,
-    )
-
-    # `raise` — should raise on a missing dim
-    with pytest.raises(ValueError):
-        add_one(ds, core_dims=[["y"]], on_missing_core_dim="raise")
-
-    # `drop` — should drop the var with the missing dim
-    assert_identical(
-        add_one(ds, core_dims=[["y"]], on_missing_core_dim="drop"),
-        (ds + 1).drop_vars("x_z"),
-    )
-
-    # `copy` — should not add one to the missing with `copy`
-    copy_result = add_one(ds, core_dims=[["y"]], on_missing_core_dim="copy")
-    assert_identical(copy_result["x_y"], (ds + 1)["x_y"])
-    assert_identical(copy_result["x_z"], ds["x_z"])
-
-    ## Multiple args
-
-    def sum_add(a, b, core_dims, on_missing_core_dim):
-        return apply_ufunc(
-            lambda a, b, axis=None: a.sum(axis) + b.sum(axis),
-            a,
-            b,
-            input_core_dims=core_dims,
-            on_missing_core_dim=on_missing_core_dim,
-        )
-
-    # Check the standard stuff works OK
-    assert_identical(
-        sum_add(
-            ds[["x_y"]],
-            ds[["x_y"]],
-            core_dims=[["x", "y"], ["x", "y"]],
-            on_missing_core_dim="raise",
-        ),
-        ds[["x_y"]].sum() * 2,
-    )
-
-    # `raise` — should raise on a missing dim
-    with pytest.raises(
-        ValueError,
-        match=r".*Missing core dims \{'y'\} from arg number 1 on a variable named `x_z`:\n.*<xarray.Variable \(x: 2, z: ",
-    ):
-        sum_add(
-            ds[["x_z"]],
-            ds[["x_z"]],
-            core_dims=[["x", "y"], ["x", "z"]],
-            on_missing_core_dim="raise",
-        )
-
-    # `raise` on a missing dim on a non-first arg
-    with pytest.raises(
-        ValueError,
-        match=r".*Missing core dims \{'y'\} from arg number 2 on a variable named `x_z`:\n.*<xarray.Variable \(x: 2, z: ",
-    ):
-        sum_add(
-            ds[["x_z"]],
-            ds[["x_z"]],
-            core_dims=[["x", "z"], ["x", "y"]],
-            on_missing_core_dim="raise",
-        )
-
-    # `drop` — should drop the var with the missing dim
-    assert_identical(
-        sum_add(
-            ds[["x_z"]],
-            ds[["x_z"]],
-            core_dims=[["x", "y"], ["x", "y"]],
-            on_missing_core_dim="drop",
-        ),
-        ds[[]],
-    )
-
-    # `copy` — should drop the var with the missing dim
-    assert_identical(
-        sum_add(
-            ds[["x_z"]],
-            ds[["x_z"]],
-            core_dims=[["x", "y"], ["x", "y"]],
-            on_missing_core_dim="copy",
-        ),
-        ds[["x_z"]],
-    )
-
-    ## Multiple vars per arg
-    assert_identical(
-        sum_add(
-            ds[["x_y", "x_y"]],
-            ds[["x_y", "x_y"]],
-            core_dims=[["x", "y"], ["x", "y"]],
-            on_missing_core_dim="raise",
-        ),
-        ds[["x_y", "x_y"]].sum() * 2,
-    )
-
-    assert_identical(
-        sum_add(
-            ds,
-            ds,
-            core_dims=[["x", "y"], ["x", "y"]],
-            on_missing_core_dim="drop",
-        ),
-        ds[["x_y"]].sum() * 2,
-    )
-
-    assert_identical(
-        sum_add(
-            # The first one has the wrong dims — using `z` for the `x_t` var
-            ds.assign(x_t=ds["x_z"])[["x_y", "x_t"]],
-            ds.assign(x_t=ds["x_y"])[["x_y", "x_t"]],
-            core_dims=[["x", "y"], ["x", "y"]],
-            on_missing_core_dim="drop",
-        ),
-        ds[["x_y"]].sum() * 2,
-    )
-
-    assert_identical(
-        sum_add(
-            ds.assign(x_t=ds["x_y"])[["x_y", "x_t"]],
-            # The second one has the wrong dims — using `z` for the `x_t` var (seems
-            # duplicative but this was a bug in the initial impl...)
-            ds.assign(x_t=ds["x_z"])[["x_y", "x_t"]],
-            core_dims=[["x", "y"], ["x", "y"]],
-            on_missing_core_dim="drop",
-        ),
-        ds[["x_y"]].sum() * 2,
-    )
-
-    assert_identical(
-        sum_add(
-            ds.assign(x_t=ds["x_y"])[["x_y", "x_t"]],
-            ds.assign(x_t=ds["x_z"])[["x_y", "x_t"]],
-            core_dims=[["x", "y"], ["x", "y"]],
-            on_missing_core_dim="copy",
-        ),
-        ds.drop_vars("x_z").assign(x_y=30, x_t=ds["x_y"]),
-    )
-
-
 @requires_dask
 def test_apply_dask_parallelized_two_outputs() -> None:
     data_array = xr.DataArray([[0, 1, 2], [1, 2, 3]], dims=("x", "y"))
@@ -645,7 +334,7 @@ def test_apply_output_core_dimension() -> None:
             return np.stack([x, -x], axis=-1)
 
         result = apply_ufunc(func, obj, output_core_dims=[["sign"]])
-        if isinstance(result, xr.Dataset | xr.DataArray):
+        if isinstance(result, (xr.Dataset, xr.DataArray)):
             result.coords["sign"] = [1, -1]
         return result
 
@@ -672,7 +361,7 @@ def test_apply_output_core_dimension() -> None:
             return (x, np.stack([x, -x], axis=-1))
 
         result = apply_ufunc(func, obj, output_core_dims=[[], ["sign"]])
-        if isinstance(result[1], xr.Dataset | xr.DataArray):
+        if isinstance(result[1], (xr.Dataset, xr.DataArray)):
             result[1].coords["sign"] = [1, -1]
         return result
 
@@ -713,7 +402,7 @@ def test_apply_exclude() -> None:
             output_core_dims=[[dim]],
             exclude_dims={dim},
         )
-        if isinstance(result, xr.Dataset | xr.DataArray):
+        if isinstance(result, (xr.Dataset, xr.DataArray)):
             # note: this will fail if dim is not a coordinate on any input
             new_coord = np.concatenate([obj.coords[dim] for obj in objects])
             result.coords[dim] = new_coord
@@ -723,7 +412,7 @@ def test_apply_exclude() -> None:
     variables = [xr.Variable("x", a) for a in arrays]
     data_arrays = [
         xr.DataArray(v, {"x": c, "y": ("x", range(len(c)))})
-        for v, c in zip(variables, [["a"], ["b", "c"]], strict=True)
+        for v, c in zip(variables, [["a"], ["b", "c"]])
     ]
     datasets = [xr.Dataset({"data": data_array}) for data_array in data_arrays]
 
@@ -779,7 +468,6 @@ def test_apply_groupby_add() -> None:
         add(data_array.groupby("y"), data_array.groupby("x"))
 
 
-@pytest.mark.filterwarnings("ignore:Duplicate dimension names present")
 def test_unified_dim_sizes() -> None:
     assert unified_dim_sizes([xr.Variable((), 0)]) == {}
     assert unified_dim_sizes([xr.Variable("x", [1]), xr.Variable("x", [1])]) == {"x": 1}
@@ -787,14 +475,17 @@ def test_unified_dim_sizes() -> None:
         "x": 1,
         "y": 2,
     }
-    assert unified_dim_sizes(
-        [xr.Variable(("x", "z"), [[1]]), xr.Variable(("y", "z"), [[1, 2], [3, 4]])],
-        exclude_dims={"z"},
-    ) == {"x": 1, "y": 2}
+    assert (
+        unified_dim_sizes(
+            [xr.Variable(("x", "z"), [[1]]), xr.Variable(("y", "z"), [[1, 2], [3, 4]])],
+            exclude_dims={"z"},
+        )
+        == {"x": 1, "y": 2}
+    )
 
-    with pytest.raises(ValueError, match="broadcasting cannot handle"):
-        with pytest.warns(UserWarning, match="Duplicate dimension names"):
-            unified_dim_sizes([xr.Variable(("x", "x"), [[1]])])
+    # duplicate dimensions
+    with pytest.raises(ValueError):
+        unified_dim_sizes([xr.Variable(("x", "x"), [[1]])])
 
     # mismatched lengths
     with pytest.raises(ValueError):
@@ -839,7 +530,10 @@ def test_broadcast_compat_data_2d() -> None:
 
 def test_keep_attrs() -> None:
     def add(a, b, keep_attrs):
-        return apply_ufunc(operator.add, a, b, keep_attrs=keep_attrs)
+        if keep_attrs:
+            return apply_ufunc(operator.add, a, b, keep_attrs=keep_attrs)
+        else:
+            return apply_ufunc(operator.add, a, b)
 
     a = xr.DataArray([0, 1], [("x", [0, 1])])
     a.attrs["attr"] = "da"
@@ -875,7 +569,7 @@ def test_keep_attrs() -> None:
         pytest.param(
             None,
             [{"a": 1}, {"a": 2}, {"a": 3}],
-            {"a": 1},
+            {},
             False,
             id="default",
         ),
@@ -944,7 +638,7 @@ def test_keep_attrs_strategies_variable(strategy, attrs, expected, error) -> Non
         pytest.param(
             None,
             [{"a": 1}, {"a": 2}, {"a": 3}],
-            {"a": 1},
+            {},
             False,
             id="default",
         ),
@@ -1014,7 +708,7 @@ def test_keep_attrs_strategies_dataarray(strategy, attrs, expected, error) -> No
         pytest.param(
             None,
             [{"a": 1}, {"a": 2}, {"a": 3}],
-            {"a": 1},
+            {},
             False,
             id="default",
         ),
@@ -1068,7 +762,7 @@ def test_keep_attrs_strategies_dataarray_variables(
     compute_attrs = {
         "dim": lambda attrs, default: (attrs, default),
         "coord": lambda attrs, default: (default, attrs),
-    }[variant]
+    }.get(variant)
 
     dim_attrs, coord_attrs = compute_attrs(attrs, [{}, {}, {}])
 
@@ -1109,7 +803,7 @@ def test_keep_attrs_strategies_dataarray_variables(
         pytest.param(
             None,
             [{"a": 1}, {"a": 2}, {"a": 3}],
-            {"a": 1},
+            {},
             False,
             id="default",
         ),
@@ -1179,7 +873,7 @@ def test_keep_attrs_strategies_dataset(strategy, attrs, expected, error) -> None
         pytest.param(
             None,
             [{"a": 1}, {"a": 2}, {"a": 3}],
-            {"a": 1},
+            {},
             False,
             id="default",
         ),
@@ -1234,8 +928,7 @@ def test_keep_attrs_strategies_dataset_variables(
         "data": lambda attrs, default: (attrs, default, default),
         "dim": lambda attrs, default: (default, attrs, default),
         "coord": lambda attrs, default: (default, default, attrs),
-    }[variant]
-
+    }.get(variant)
     data_attrs, dim_attrs, coord_attrs = compute_attrs(attrs, [{}, {}, {}])
 
     a = xr.Dataset(
@@ -1270,7 +963,7 @@ def test_dataset_join() -> None:
     ds1 = xr.Dataset({"a": ("x", [99, 3]), "x": [1, 2]})
 
     # by default, cannot have different labels
-    with pytest.raises(ValueError, match=r"cannot align.*join.*exact.*"):
+    with pytest.raises(ValueError, match=r"indexes .* are not equal"):
         apply_ufunc(operator.add, ds0, ds1)
     with pytest.raises(TypeError, match=r"must supply"):
         apply_ufunc(operator.add, ds0, ds1, dataset_join="outer")
@@ -1314,7 +1007,8 @@ def test_dataset_join() -> None:
 
 @requires_dask
 def test_apply_dask() -> None:
-    da = dask_array_api
+    import dask.array as da
+
     array = da.ones((2,), chunks=2)
     variable = xr.Variable("x", array)
     coords = xr.DataArray(variable).coords.variables
@@ -1333,7 +1027,7 @@ def test_apply_dask() -> None:
 
     # unknown setting for dask array handling
     with pytest.raises(ValueError):
-        apply_ufunc(identity, array, dask="unknown")  # type: ignore[arg-type]
+        apply_ufunc(identity, array, dask="unknown")
 
     def dask_safe_identity(x):
         return apply_ufunc(identity, x, dask="allowed")
@@ -1341,21 +1035,22 @@ def test_apply_dask() -> None:
     assert array is dask_safe_identity(array)
 
     actual = dask_safe_identity(variable)
-    assert isinstance(actual.data, dask_array_type)
+    assert isinstance(actual.data, da.Array)
     assert_identical(variable, actual)
 
     actual = dask_safe_identity(data_array)
-    assert isinstance(actual.data, dask_array_type)
+    assert isinstance(actual.data, da.Array)
     assert_identical(data_array, actual)
 
     actual = dask_safe_identity(dataset)
-    assert isinstance(actual["y"].data, dask_array_type)
+    assert isinstance(actual["y"].data, da.Array)
     assert_identical(dataset, actual)
 
 
 @requires_dask
 def test_apply_dask_parallelized_one_arg() -> None:
-    da = dask_array_api
+    import dask.array as da
+
     array = da.ones((2, 2), chunks=(1, 1))
     data_array = xr.DataArray(array, dims=("x", "y"))
 
@@ -1363,7 +1058,7 @@ def test_apply_dask_parallelized_one_arg() -> None:
         return apply_ufunc(identity, x, dask="parallelized", output_dtypes=[x.dtype])
 
     actual = parallel_identity(data_array)
-    assert isinstance(actual.data, dask_array_type)
+    assert isinstance(actual.data, da.Array)
     assert actual.data.chunks == array.chunks
     assert_identical(data_array, actual)
 
@@ -1374,7 +1069,8 @@ def test_apply_dask_parallelized_one_arg() -> None:
 
 @requires_dask
 def test_apply_dask_parallelized_two_args() -> None:
-    da = dask_array_api
+    import dask.array as da
+
     array = da.ones((2, 2), chunks=(1, 1), dtype=np.int64)
     data_array = xr.DataArray(array, dims=("x", "y"))
     data_array.name = None
@@ -1386,11 +1082,11 @@ def test_apply_dask_parallelized_two_args() -> None:
 
     def check(x, y):
         actual = parallel_add(x, y)
-        assert isinstance(actual.data, dask_array_type)
+        assert isinstance(actual.data, da.Array)
         assert actual.data.chunks == array.chunks
         assert_identical(data_array, actual)
 
-    check(data_array, 0)
+    check(data_array, 0),
     check(0, data_array)
     check(data_array, xr.DataArray(0))
     check(data_array, 0 * data_array)
@@ -1401,7 +1097,8 @@ def test_apply_dask_parallelized_two_args() -> None:
 
 @requires_dask
 def test_apply_dask_parallelized_errors() -> None:
-    da = dask_array_api
+    import dask.array as da
+
     array = da.ones((2, 2), chunks=(1, 1))
     data_array = xr.DataArray(array, dims=("x", "y"))
 
@@ -1426,16 +1123,16 @@ def test_apply_dask_parallelized_errors() -> None:
 @requires_dask
 @pytest.mark.filterwarnings("ignore:Mean of empty slice")
 def test_apply_dask_multiple_inputs() -> None:
-    da = dask_array_api
+    import dask.array as da
 
     def covariance(x, y):
         return (
             (x - x.mean(axis=-1, keepdims=True)) * (y - y.mean(axis=-1, keepdims=True))
         ).mean(axis=-1)
 
-    rs = np.random.default_rng(42)
-    array1 = da.from_array(rs.random((4, 4)), chunks=(2, 4))
-    array2 = da.from_array(rs.random((4, 4)), chunks=(2, 4))
+    rs = np.random.RandomState(42)
+    array1 = da.from_array(rs.randn(4, 4), chunks=(2, 4))
+    array2 = da.from_array(rs.randn(4, 4), chunks=(2, 4))
     data_array_1 = xr.DataArray(array1, dims=("x", "z"))
     data_array_2 = xr.DataArray(array2, dims=("y", "z"))
 
@@ -1452,7 +1149,7 @@ def test_apply_dask_multiple_inputs() -> None:
         input_core_dims=[["z"], ["z"]],
         dask="allowed",
     )
-    assert isinstance(allowed.data, dask_array_type)
+    assert isinstance(allowed.data, da.Array)
     xr.testing.assert_allclose(expected, allowed.compute())
 
     parallelized = apply_ufunc(
@@ -1463,13 +1160,14 @@ def test_apply_dask_multiple_inputs() -> None:
         dask="parallelized",
         output_dtypes=[float],
     )
-    assert isinstance(parallelized.data, dask_array_type)
+    assert isinstance(parallelized.data, da.Array)
     xr.testing.assert_allclose(expected, parallelized.compute())
 
 
 @requires_dask
 def test_apply_dask_new_output_dimension() -> None:
-    da = dask_array_api
+    import dask.array as da
+
     array = da.ones((2, 2), chunks=(1, 1))
     data_array = xr.DataArray(array, dims=("x", "y"))
 
@@ -1491,7 +1189,7 @@ def test_apply_dask_new_output_dimension() -> None:
     actual = stack_negative(data_array)
     assert actual.dims == ("x", "y", "sign")
     assert actual.shape == (2, 2, 2)
-    assert isinstance(actual.data, dask_array_type)
+    assert isinstance(actual.data, da.Array)
     assert_identical(expected, actual)
 
 
@@ -1517,27 +1215,8 @@ def test_apply_dask_new_output_sizes() -> None:
     expected = extract(ds)
 
     actual = extract(ds.chunk())
-    assert actual.sizes == {"lon_new": 3, "lat_new": 6}
+    assert actual.dims == {"lon_new": 3, "lat_new": 6}
     assert_identical(expected.chunk(), actual)
-
-
-@requires_dask
-def test_apply_dask_new_output_sizes_not_supplied_same_dim_names() -> None:
-    # test for missing output_sizes kwarg sneaking through
-    # see GH discussion 7503
-
-    data = np.random.randn(4, 4, 3, 2)
-    da = xr.DataArray(data=data, dims=("x", "y", "i", "j")).chunk(x=1, y=1)
-
-    with pytest.raises(ValueError, match="output_sizes"):
-        xr.apply_ufunc(
-            np.linalg.pinv,
-            da,
-            input_core_dims=[["i", "j"]],
-            output_core_dims=[["i", "j"]],
-            exclude_dims={"i", "j"},
-            dask="parallelized",
-        )
 
 
 def pandas_median(x):
@@ -1626,8 +1305,13 @@ def test_vectorize_dask_dtype_without_output_dtypes(data_array) -> None:
     assert expected.dtype == actual.dtype
 
 
+@pytest.mark.skipif(
+    dask_version > Version("2021.06"),
+    reason="dask/dask#7669: can no longer pass output_dtypes and meta",
+)
 @requires_dask
 def test_vectorize_dask_dtype_meta() -> None:
+    # meta dtype takes precedence
     data_array = xr.DataArray([[0, 1, 2], [1, 2, 3]], dims=("x", "y"))
     expected = xr.DataArray([1, 2], dims=["x"])
 
@@ -1637,6 +1321,7 @@ def test_vectorize_dask_dtype_meta() -> None:
         input_core_dims=[["y"]],
         vectorize=True,
         dask="parallelized",
+        output_dtypes=[int],
         dask_gufunc_kwargs=dict(meta=np.ndarray((0, 0), dtype=float)),
     )
 
@@ -1686,172 +1371,27 @@ def test_vectorize_exclude_dims_dask() -> None:
     assert_identical(expected, actual)
 
 
-@pytest.mark.parametrize(
-    "vectorize, expected_shapes",
-    [
-        (["t"], [((3, 1, 5), (1, 2, 5))] * 4),
-        ("t", [((3, 1, 5), (1, 2, 5))] * 4),
-        (["t", "r"], [((1, 5), (2, 5))] * 12),
-    ],
-)
-def test_vectorize_dims(
-    use_dask: bool,
-    vectorize: str | list[str],
-    expected_shapes: list[tuple[tuple[int, ...], tuple[int, ...]]],
-) -> None:
-    rng = np.random.default_rng(0)
-    a = xr.DataArray(rng.random((4, 3, 5)), dims=("t", "r", "z"))
-    b = xr.DataArray(rng.random((4, 2, 5)), dims=("t", "s", "z"))
-    if use_dask:
-        a, b = a.chunk(t=2), b.chunk(t=2)
-    shapes = []
-
-    def dot(x: np.ndarray, y: np.ndarray) -> np.ndarray:
-        shapes.append((x.shape, y.shape))
-        return (x * y).sum(axis=-1)
-
-    actual = apply_ufunc(
-        dot,
-        a,
-        b,
-        input_core_dims=[["z"], ["z"]],
-        vectorize=vectorize,
-        dask="parallelized",
-        output_dtypes=[float],
-    ).compute()
-    expected = (a * b).sum("z").transpose("t", "r", "s").compute()
-    xr.testing.assert_allclose(actual, expected)
-    # only the given dimensions are looped over, all others are passed in bulk
-    assert shapes == expected_shapes
-
-
-def test_vectorize_dims_empty() -> None:
-    # no loop dimensions, same as vectorize=False
-    a = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "z"))
-    b = xr.DataArray(np.arange(3.0), dims="z")
-    shapes = []
-
-    def dot(x: np.ndarray, y: np.ndarray) -> np.ndarray:
-        shapes.append((x.shape, y.shape))
-        return (x * y).sum(axis=-1)
-
-    actual = apply_ufunc(dot, a, b, input_core_dims=[["z"], ["z"]], vectorize=[])
-    assert_identical(actual, xr.DataArray([5.0, 14.0], dims="x"))
-    assert shapes == [((2, 3), (3,))]
-
-
-def test_vectorize_dims_loop_order() -> None:
-    a = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
-    calls = []
-
-    def func(x: np.ndarray) -> np.ndarray:
-        calls.append(x.item())
-        return x
-
-    actual = apply_ufunc(func, a, vectorize=["y", "x"])
-    assert_identical(actual, a)
-    assert calls == [0.0, 3.0, 1.0, 4.0, 2.0, 5.0]
-
-
-def test_vectorize_dims_missing_on_some_inputs() -> None:
-    a = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "z"))
-    b = xr.DataArray(np.arange(3.0), dims="z")
-    shapes = []
-
-    def dot(x: np.ndarray, y: np.ndarray) -> np.ndarray:
-        shapes.append((x.shape, y.shape))
-        return (x * y).sum(axis=-1)
-
-    actual = apply_ufunc(dot, a, b, input_core_dims=[["z"], ["z"]], vectorize=["x"])
-    assert_identical(actual, xr.DataArray([5.0, 14.0], dims="x"))
-    assert shapes == [((3,), (3,))] * 2
-
-
-def test_vectorize_dims_dataset() -> None:
-    # the loop dimension is missing on one of the data variables
-    ds = xr.Dataset(
-        {"a": (("x", "z"), np.arange(6.0).reshape(2, 3)), "b": ("z", np.arange(3.0))}
-    )
-    actual = apply_ufunc(
-        np.sum, ds, input_core_dims=[["z"]], kwargs={"axis": -1}, vectorize=["x"]
-    )
-    assert_identical(actual, ds.sum("z"))
-
-
-def test_vectorize_dims_multiple_outputs() -> None:
-    a = xr.DataArray(np.arange(12.0).reshape(2, 2, 3), dims=("x", "y", "z"))
-    b = xr.DataArray(np.ones((2, 3)), dims=("x", "z"))
-
-    def func(x: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        return (x * y).sum(axis=-1), (x * y).max(axis=-1)
-
-    actual_sum, actual_max = apply_ufunc(
-        func,
-        a,
-        b,
-        input_core_dims=[["z"], ["z"]],
-        output_core_dims=[[], []],
-        vectorize=["x"],
-    )
-    assert_identical(actual_sum, a.sum("z"))
-    assert_identical(actual_max, a.max("z"))
-
-
-def test_vectorize_dims_empty_loop() -> None:
-    a = xr.DataArray(np.zeros((0, 3, 2)), dims=("x", "y", "z"))
-    b = xr.DataArray(np.zeros((0, 2)), dims=("x", "z"))
-
-    def func(x: np.ndarray, y: np.ndarray) -> np.ndarray:
-        raise AssertionError("must not be called")
-
-    actual = apply_ufunc(
-        func,
-        a,
-        b,
-        input_core_dims=[["z"], ["z"]],
-        vectorize=["x"],
-        output_dtypes=[float],
-    )
-    assert actual.sizes == {"x": 0, "y": 3}
-    assert actual.dtype == float
-
-    with pytest.raises(ValueError, match=r"empty loop dimension"):
-        apply_ufunc(func, a, b, input_core_dims=[["z"], ["z"]], vectorize=["x"])
-
-
-def test_vectorize_dims_invalid() -> None:
-    a = xr.DataArray([[1.0]], dims=("x", "y"))
-    with pytest.raises(ValueError, match=r"only loop over broadcast dimensions"):
-        apply_ufunc(np.sum, a, input_core_dims=[["y"]], vectorize=["y"])
-    with pytest.raises(ValueError, match=r"not present on any of the arguments"):
-        apply_ufunc(np.sum, a, input_core_dims=[["y"]], vectorize=["z"])
-
-
 def test_corr_only_dataarray() -> None:
-    with pytest.raises(TypeError, match=r"Only xr.DataArray is supported"):
-        xr.corr(xr.Dataset(), xr.Dataset())  # type: ignore[type-var]
+    with pytest.raises(TypeError, match="Only xr.DataArray is supported"):
+        xr.corr(xr.Dataset(), xr.Dataset())
 
 
-@pytest.fixture(scope="module")
-def arrays():
+def arrays_w_tuples():
     da = xr.DataArray(
         np.random.random((3, 21, 4)),
         coords={"time": pd.date_range("2000-01-01", freq="1D", periods=21)},
         dims=("a", "time", "x"),
     )
 
-    return [
-        da.isel(time=range(18)),
+    arrays = [
+        da.isel(time=range(0, 18)),
         da.isel(time=range(2, 20)).rolling(time=3, center=True).mean(),
         xr.DataArray([[1, 2], [1, np.nan]], dims=["x", "time"]),
         xr.DataArray([[1, 2], [np.nan, np.nan]], dims=["x", "time"]),
         xr.DataArray([[1, 2], [2, 1]], dims=["x", "time"]),
     ]
 
-
-@pytest.fixture(scope="module")
-def array_tuples(arrays):
-    return [
+    array_tuples = [
         (arrays[0], arrays[0]),
         (arrays[0], arrays[1]),
         (arrays[1], arrays[1]),
@@ -1863,18 +1403,26 @@ def array_tuples(arrays):
         (arrays[4], arrays[4]),
     ]
 
+    return arrays, array_tuples
+
 
 @pytest.mark.parametrize("ddof", [0, 1])
-@pytest.mark.parametrize("n", [3, 4, 5, 6, 7, 8])
+@pytest.mark.parametrize(
+    "da_a, da_b",
+    [
+        arrays_w_tuples()[1][3],
+        arrays_w_tuples()[1][4],
+        arrays_w_tuples()[1][5],
+        arrays_w_tuples()[1][6],
+        arrays_w_tuples()[1][7],
+        arrays_w_tuples()[1][8],
+    ],
+)
 @pytest.mark.parametrize("dim", [None, "x", "time"])
 @requires_dask
-def test_lazy_corrcov(
-    n: int, dim: str | None, ddof: int, array_tuples: tuple[xr.DataArray, xr.DataArray]
-) -> None:
+def test_lazy_corrcov(da_a, da_b, dim, ddof) -> None:
     # GH 5284
     from dask import is_dask_collection
-
-    da_a, da_b = array_tuples[n]
 
     with raise_if_dask_computes():
         cov = xr.cov(da_a.chunk(), da_b.chunk(), dim=dim, ddof=ddof)
@@ -1885,13 +1433,12 @@ def test_lazy_corrcov(
 
 
 @pytest.mark.parametrize("ddof", [0, 1])
-@pytest.mark.parametrize("n", [0, 1, 2])
+@pytest.mark.parametrize(
+    "da_a, da_b",
+    [arrays_w_tuples()[1][0], arrays_w_tuples()[1][1], arrays_w_tuples()[1][2]],
+)
 @pytest.mark.parametrize("dim", [None, "time"])
-def test_cov(
-    n: int, dim: str | None, ddof: int, array_tuples: tuple[xr.DataArray, xr.DataArray]
-) -> None:
-    da_a, da_b = array_tuples[n]
-
+def test_cov(da_a, da_b, dim, ddof) -> None:
     if dim is not None:
 
         def np_cov_ind(ts1, ts2, a, x):
@@ -1938,13 +1485,12 @@ def test_cov(
         assert_allclose(actual, expected)
 
 
-@pytest.mark.parametrize("n", [0, 1, 2])
+@pytest.mark.parametrize(
+    "da_a, da_b",
+    [arrays_w_tuples()[1][0], arrays_w_tuples()[1][1], arrays_w_tuples()[1][2]],
+)
 @pytest.mark.parametrize("dim", [None, "time"])
-def test_corr(
-    n: int, dim: str | None, array_tuples: tuple[xr.DataArray, xr.DataArray]
-) -> None:
-    da_a, da_b = array_tuples[n]
-
+def test_corr(da_a, da_b, dim) -> None:
     if dim is not None:
 
         def np_corr_ind(ts1, ts2, a, x):
@@ -1987,12 +1533,12 @@ def test_corr(
         assert_allclose(actual, expected)
 
 
-@pytest.mark.parametrize("n", range(9))
+@pytest.mark.parametrize(
+    "da_a, da_b",
+    arrays_w_tuples()[1],
+)
 @pytest.mark.parametrize("dim", [None, "time", "x"])
-def test_covcorr_consistency(
-    n: int, dim: str | None, array_tuples: tuple[xr.DataArray, xr.DataArray]
-) -> None:
-    da_a, da_b = array_tuples[n]
+def test_covcorr_consistency(da_a, da_b, dim) -> None:
     # Testing that xr.corr and xr.cov are consistent with each other
     # 1. Broadcast the two arrays
     da_a, da_b = broadcast(da_a, da_b)
@@ -2009,13 +1555,9 @@ def test_covcorr_consistency(
 
 
 @requires_dask
-@pytest.mark.parametrize("n", range(9))
+@pytest.mark.parametrize("da_a, da_b", arrays_w_tuples()[1])
 @pytest.mark.parametrize("dim", [None, "time", "x"])
-@pytest.mark.filterwarnings("ignore:invalid value encountered in .*divide")
-def test_corr_lazycorr_consistency(
-    n: int, dim: str | None, array_tuples: tuple[xr.DataArray, xr.DataArray]
-) -> None:
-    da_a, da_b = array_tuples[n]
+def test_corr_lazycorr_consistency(da_a, da_b, dim) -> None:
     da_al = da_a.chunk()
     da_bl = da_b.chunk()
     c_abl = xr.corr(da_al, da_bl, dim=dim)
@@ -2034,115 +1576,20 @@ def test_corr_dtype_error():
     xr.testing.assert_equal(xr.corr(da_a, da_b), xr.corr(da_a, da_b.chunk()))
 
 
-@pytest.mark.parametrize("n", range(5))
+@pytest.mark.parametrize(
+    "da_a",
+    arrays_w_tuples()[0],
+)
 @pytest.mark.parametrize("dim", [None, "time", "x", ["time", "x"]])
-def test_autocov(n: int, dim: str | None, arrays) -> None:
-    da = arrays[n]
-
+def test_autocov(da_a, dim) -> None:
     # Testing that the autocovariance*(N-1) is ~=~ to the variance matrix
     # 1. Ignore the nans
-    valid_values = da.notnull()
+    valid_values = da_a.notnull()
     # Because we're using ddof=1, this requires > 1 value in each sample
-    da = da.where(valid_values.sum(dim=dim) > 1)
-    expected = ((da - da.mean(dim=dim)) ** 2).sum(dim=dim, skipna=True, min_count=1)
-    actual = xr.cov(da, da, dim=dim) * (valid_values.sum(dim) - 1)
+    da_a = da_a.where(valid_values.sum(dim=dim) > 1)
+    expected = ((da_a - da_a.mean(dim=dim)) ** 2).sum(dim=dim, skipna=True, min_count=1)
+    actual = xr.cov(da_a, da_a, dim=dim) * (valid_values.sum(dim) - 1)
     assert_allclose(actual, expected)
-
-
-def test_complex_cov() -> None:
-    da = xr.DataArray([1j, -1j])
-    actual = xr.cov(da, da)
-    assert abs(actual.item()) == 2
-
-
-@pytest.mark.parametrize("weighted", [True, False])
-def test_bilinear_cov_corr(weighted: bool) -> None:
-    # Test the bilinear properties of covariance and correlation
-    da = xr.DataArray(
-        np.random.random((3, 21, 4)),
-        coords={"time": pd.date_range("2000-01-01", freq="1D", periods=21)},
-        dims=("a", "time", "x"),
-    )
-    db = xr.DataArray(
-        np.random.random((3, 21, 4)),
-        coords={"time": pd.date_range("2000-01-01", freq="1D", periods=21)},
-        dims=("a", "time", "x"),
-    )
-    dc = xr.DataArray(
-        np.random.random((3, 21, 4)),
-        coords={"time": pd.date_range("2000-01-01", freq="1D", periods=21)},
-        dims=("a", "time", "x"),
-    )
-    if weighted:
-        weights = xr.DataArray(
-            np.abs(np.random.random(4)),
-            dims=("x"),
-        )
-    else:
-        weights = None
-    k = np.random.random(1)[0]
-
-    # Test covariance properties
-    assert_allclose(
-        xr.cov(da + k, db, weights=weights), xr.cov(da, db, weights=weights)
-    )
-    assert_allclose(
-        xr.cov(da, db + k, weights=weights), xr.cov(da, db, weights=weights)
-    )
-    assert_allclose(
-        xr.cov(da + dc, db, weights=weights),
-        xr.cov(da, db, weights=weights) + xr.cov(dc, db, weights=weights),
-    )
-    assert_allclose(
-        xr.cov(da, db + dc, weights=weights),
-        xr.cov(da, db, weights=weights) + xr.cov(da, dc, weights=weights),
-    )
-    assert_allclose(
-        xr.cov(k * da, db, weights=weights), k * xr.cov(da, db, weights=weights)
-    )
-    assert_allclose(
-        xr.cov(da, k * db, weights=weights), k * xr.cov(da, db, weights=weights)
-    )
-
-    # Test correlation properties
-    assert_allclose(
-        xr.corr(da + k, db, weights=weights), xr.corr(da, db, weights=weights)
-    )
-    assert_allclose(
-        xr.corr(da, db + k, weights=weights), xr.corr(da, db, weights=weights)
-    )
-    assert_allclose(
-        xr.corr(k * da, db, weights=weights), xr.corr(da, db, weights=weights)
-    )
-    assert_allclose(
-        xr.corr(da, k * db, weights=weights), xr.corr(da, db, weights=weights)
-    )
-
-
-def test_equally_weighted_cov_corr() -> None:
-    # Test that equal weights for all values produces same results as weights=None
-    da = xr.DataArray(
-        np.random.random((3, 21, 4)),
-        coords={"time": pd.date_range("2000-01-01", freq="1D", periods=21)},
-        dims=("a", "time", "x"),
-    )
-    db = xr.DataArray(
-        np.random.random((3, 21, 4)),
-        coords={"time": pd.date_range("2000-01-01", freq="1D", periods=21)},
-        dims=("a", "time", "x"),
-    )
-    assert_allclose(
-        xr.cov(da, db, weights=None), xr.cov(da, db, weights=xr.DataArray(1))
-    )
-    assert_allclose(
-        xr.cov(da, db, weights=None), xr.cov(da, db, weights=xr.DataArray(2))
-    )
-    assert_allclose(
-        xr.corr(da, db, weights=None), xr.corr(da, db, weights=xr.DataArray(1))
-    )
-    assert_allclose(
-        xr.corr(da, db, weights=None), xr.corr(da, db, weights=xr.DataArray(2))
-    )
 
 
 @requires_dask
@@ -2198,10 +1645,7 @@ def test_output_wrong_number() -> None:
     def tuple3x(x):
         return (x, x, x)
 
-    with pytest.raises(
-        ValueError,
-        match=r"number of outputs.* Received a <class 'numpy.ndarray'> with 10 elements. Expected a tuple of 2 elements:\n\narray\(\[0",
-    ):
+    with pytest.raises(ValueError, match=r"number of outputs"):
         apply_ufunc(identity, variable, output_core_dims=[(), ()])
 
     with pytest.raises(ValueError, match=r"number of outputs"):
@@ -2217,10 +1661,7 @@ def test_output_wrong_dims() -> None:
     def remove_dim(x):
         return x[..., 0]
 
-    with pytest.raises(
-        ValueError,
-        match=r"unexpected number of dimensions.*from:\n\n.*array\(\[\[0",
-    ):
+    with pytest.raises(ValueError, match=r"unexpected number of dimensions"):
         apply_ufunc(add_dim, variable, output_core_dims=[("y", "z")])
 
     with pytest.raises(ValueError, match=r"unexpected number of dimensions"):
@@ -2290,7 +1731,12 @@ def test_output_wrong_dim_size() -> None:
     )
 
 
-def test_dot(use_dask: bool) -> None:
+@pytest.mark.parametrize("use_dask", [True, False])
+def test_dot(use_dask) -> None:
+    if use_dask:
+        if not has_dask:
+            pytest.skip("test for dask.")
+
     a = np.arange(30 * 4).reshape(30, 4)
     b = np.arange(30 * 4 * 5).reshape(30, 4, 5)
     c = np.arange(5 * 60).reshape(5, 60)
@@ -2301,7 +1747,7 @@ def test_dot(use_dask: bool) -> None:
         da_a = da_a.chunk({"a": 3})
         da_b = da_b.chunk({"a": 3})
         da_c = da_c.chunk({"c": 3})
-    actual = xr.dot(da_a, da_b, dim=["a", "b"])
+    actual = xr.dot(da_a, da_b, dims=["a", "b"])
     assert actual.dims == ("c",)
     assert (actual.data == np.einsum("ij,ijk->k", a, b)).all()
     assert isinstance(actual.variable.data, type(da_a.variable.data))
@@ -2325,33 +1771,33 @@ def test_dot(use_dask: bool) -> None:
     if use_dask:
         da_a = da_a.chunk({"a": 3})
         da_b = da_b.chunk({"a": 3})
-        actual = xr.dot(da_a, da_b, dim=["b"])
+        actual = xr.dot(da_a, da_b, dims=["b"])
         assert actual.dims == ("a", "c")
         assert (actual.data == np.einsum("ij,ijk->ik", a, b)).all()
         assert isinstance(actual.variable.data, type(da_a.variable.data))
 
-    actual = xr.dot(da_a, da_b, dim=["b"])
+    actual = xr.dot(da_a, da_b, dims=["b"])
     assert actual.dims == ("a", "c")
     assert (actual.data == np.einsum("ij,ijk->ik", a, b)).all()
 
-    actual = xr.dot(da_a, da_b, dim="b")
+    actual = xr.dot(da_a, da_b, dims="b")
     assert actual.dims == ("a", "c")
     assert (actual.data == np.einsum("ij,ijk->ik", a, b)).all()
 
-    actual = xr.dot(da_a, da_b, dim="a")
+    actual = xr.dot(da_a, da_b, dims="a")
     assert actual.dims == ("b", "c")
     assert (actual.data == np.einsum("ij,ijk->jk", a, b)).all()
 
-    actual = xr.dot(da_a, da_b, dim="c")
+    actual = xr.dot(da_a, da_b, dims="c")
     assert actual.dims == ("a", "b")
     assert (actual.data == np.einsum("ij,ijk->ij", a, b)).all()
 
-    actual = xr.dot(da_a, da_b, da_c, dim=["a", "b"])
+    actual = xr.dot(da_a, da_b, da_c, dims=["a", "b"])
     assert actual.dims == ("c", "e")
     assert (actual.data == np.einsum("ij,ijk,kl->kl ", a, b, c)).all()
 
     # should work with tuple
-    actual = xr.dot(da_a, da_b, dim=("c",))
+    actual = xr.dot(da_a, da_b, dims=("c",))
     assert actual.dims == ("a", "b")
     assert (actual.data == np.einsum("ij,ijk->ij", a, b)).all()
 
@@ -2361,47 +1807,47 @@ def test_dot(use_dask: bool) -> None:
     assert (actual.data == np.einsum("ij,ijk,kl->l ", a, b, c)).all()
 
     # 1 array summation
-    actual = xr.dot(da_a, dim="a")
+    actual = xr.dot(da_a, dims="a")
     assert actual.dims == ("b",)
     assert (actual.data == np.einsum("ij->j ", a)).all()
 
     # empty dim
-    actual = xr.dot(da_a.sel(a=[]), da_a.sel(a=[]), dim="a")
+    actual = xr.dot(da_a.sel(a=[]), da_a.sel(a=[]), dims="a")
     assert actual.dims == ("b",)
     assert (actual.data == np.zeros(actual.shape)).all()
 
     # Ellipsis (...) sums over all dimensions
-    actual = xr.dot(da_a, da_b, dim=...)
+    actual = xr.dot(da_a, da_b, dims=...)
     assert actual.dims == ()
     assert (actual.data == np.einsum("ij,ijk->", a, b)).all()
 
-    actual = xr.dot(da_a, da_b, da_c, dim=...)
+    actual = xr.dot(da_a, da_b, da_c, dims=...)
     assert actual.dims == ()
     assert (actual.data == np.einsum("ij,ijk,kl-> ", a, b, c)).all()
 
-    actual = xr.dot(da_a, dim=...)
+    actual = xr.dot(da_a, dims=...)
     assert actual.dims == ()
     assert (actual.data == np.einsum("ij-> ", a)).all()
 
-    actual = xr.dot(da_a.sel(a=[]), da_a.sel(a=[]), dim=...)
+    actual = xr.dot(da_a.sel(a=[]), da_a.sel(a=[]), dims=...)
     assert actual.dims == ()
     assert (actual.data == np.zeros(actual.shape)).all()
 
     # Invalid cases
     if not use_dask:
         with pytest.raises(TypeError):
-            xr.dot(da_a, dim="a", invalid=None)
+            xr.dot(da_a, dims="a", invalid=None)
     with pytest.raises(TypeError):
-        xr.dot(da_a.to_dataset(name="da"), dim="a")
+        xr.dot(da_a.to_dataset(name="da"), dims="a")
     with pytest.raises(TypeError):
-        xr.dot(dim="a")
+        xr.dot(dims="a")
 
     # einsum parameters
-    actual = xr.dot(da_a, da_b, dim=["b"], order="C")
+    actual = xr.dot(da_a, da_b, dims=["b"], order="C")
     assert (actual.data == np.einsum("ij,ijk->ik", a, b)).all()
     assert actual.values.flags["C_CONTIGUOUS"]
     assert not actual.values.flags["F_CONTIGUOUS"]
-    actual = xr.dot(da_a, da_b, dim=["b"], order="F")
+    actual = xr.dot(da_a, da_b, dims=["b"], order="F")
     assert (actual.data == np.einsum("ij,ijk->ik", a, b)).all()
     # dask converts Fortran arrays to C order when merging the final array
     if not use_dask:
@@ -2415,8 +1861,13 @@ def test_dot(use_dask: bool) -> None:
     pickle.loads(pickle.dumps(xr.dot(da_a)))
 
 
-def test_dot_align_coords(use_dask: bool) -> None:
+@pytest.mark.parametrize("use_dask", [True, False])
+def test_dot_align_coords(use_dask) -> None:
     # GH 3694
+
+    if use_dask:
+        if not has_dask:
+            pytest.skip("test for dask.")
 
     a = np.arange(30 * 4).reshape(30, 4)
     b = np.arange(30 * 4 * 5).reshape(30, 4, 5)
@@ -2438,12 +1889,12 @@ def test_dot_align_coords(use_dask: bool) -> None:
     expected = (da_a * da_b).sum(["a", "b"])
     xr.testing.assert_allclose(expected, actual)
 
-    actual = xr.dot(da_a, da_b, dim=...)
+    actual = xr.dot(da_a, da_b, dims=...)
     expected = (da_a * da_b).sum()
     xr.testing.assert_allclose(expected, actual)
 
     with xr.set_options(arithmetic_join="exact"):
-        with pytest.raises(ValueError, match=r"cannot align.*join.*exact.*not equal.*"):
+        with pytest.raises(ValueError, match=r"indexes along dimension"):
             xr.dot(da_a, da_b)
 
     # NOTE: dot always uses `join="inner"` because `(a * b).sum()` yields the same for all
@@ -2471,361 +1922,72 @@ def test_where() -> None:
     assert_identical(expected, actual)
 
 
-def test_where_attrs() -> None:
-    cond = xr.DataArray([True, False], coords={"a": [0, 1]}, attrs={"attr": "cond_da"})
-    cond["a"].attrs = {"attr": "cond_coord"}
-    input_cond = cond.copy()
-    x = xr.DataArray([1, 1], coords={"a": [0, 1]}, attrs={"attr": "x_da"})
-    x["a"].attrs = {"attr": "x_coord"}
-    y = xr.DataArray([0, 0], coords={"a": [0, 1]}, attrs={"attr": "y_da"})
-    y["a"].attrs = {"attr": "y_coord"}
+@pytest.mark.parametrize("use_dask", [True, False])
+@pytest.mark.parametrize("use_datetime", [True, False])
+def test_polyval(use_dask, use_datetime) -> None:
+    if use_dask and not has_dask:
+        pytest.skip("requires dask")
 
-    # 3 DataArrays, takes attrs from x
-    actual = xr.where(cond, x, y, keep_attrs=True)
-    expected = xr.DataArray([1, 0], coords={"a": [0, 1]}, attrs={"attr": "x_da"})
-    expected["a"].attrs = {"attr": "x_coord"}
-    assert_identical(expected, actual)
-    # Check also that input coordinate attributes weren't modified by reference
-    assert x["a"].attrs == {"attr": "x_coord"}
-    assert y["a"].attrs == {"attr": "y_coord"}
-    assert cond["a"].attrs == {"attr": "cond_coord"}
-    assert_identical(cond, input_cond)
-
-    # 3 DataArrays, drop attrs
-    actual = xr.where(cond, x, y, keep_attrs=False)
-    expected = xr.DataArray([1, 0], coords={"a": [0, 1]})
-    assert_identical(expected, actual)
-    assert_identical(expected.coords["a"], actual.coords["a"])
-    # Check also that input coordinate attributes weren't modified by reference
-    assert x["a"].attrs == {"attr": "x_coord"}
-    assert y["a"].attrs == {"attr": "y_coord"}
-    assert cond["a"].attrs == {"attr": "cond_coord"}
-    assert_identical(cond, input_cond)
-
-    # x as a scalar, takes no attrs
-    actual = xr.where(cond, 0, y, keep_attrs=True)
-    expected = xr.DataArray([0, 0], coords={"a": [0, 1]})
-    assert_identical(expected, actual)
-
-    # y as a scalar, takes attrs from x
-    actual = xr.where(cond, x, 0, keep_attrs=True)
-    expected = xr.DataArray([1, 0], coords={"a": [0, 1]}, attrs={"attr": "x_da"})
-    expected["a"].attrs = {"attr": "x_coord"}
-    assert_identical(expected, actual)
-
-    # x and y as a scalar, takes no attrs
-    actual = xr.where(cond, 1, 0, keep_attrs=True)
-    expected = xr.DataArray([1, 0], coords={"a": [0, 1]})
-    assert_identical(expected, actual)
-
-    # x and y as a scalar, takes no attrs
-    actual = xr.where(cond, 1, 0, keep_attrs=False)
-    expected = xr.DataArray([1, 0], coords={"a": [0, 1]})
-    assert_identical(expected, actual)
-
-    # cond and y as a scalar, takes attrs from x
-    actual = xr.where(True, x, y, keep_attrs=True)
-    expected = xr.DataArray([1, 1], coords={"a": [0, 1]}, attrs={"attr": "x_da"})
-    expected["a"].attrs = {"attr": "x_coord"}
-    assert_identical(expected, actual)
-
-    # no xarray objects, handle no attrs
-    actual_np = xr.where(True, 0, 1, keep_attrs=True)
-    expected_np = np.array(0)
-    assert_identical(expected_np, actual_np)
-
-    # DataArray and 2 Datasets, takes attrs from x
-    ds_x = xr.Dataset(data_vars={"x": x}, attrs={"attr": "x_ds"})
-    ds_y = xr.Dataset(data_vars={"x": y}, attrs={"attr": "y_ds"})
-    ds_actual = xr.where(cond, ds_x, ds_y, keep_attrs=True)
-    ds_expected = xr.Dataset(
-        data_vars={
-            "x": xr.DataArray([1, 0], coords={"a": [0, 1]}, attrs={"attr": "x_da"})
-        },
-        attrs={"attr": "x_ds"},
-    )
-    ds_expected["a"].attrs = {"attr": "x_coord"}
-    assert_identical(ds_expected, ds_actual)
-
-    # 2 DataArrays and 1 Dataset, takes attrs from x
-    ds_actual = xr.where(cond, x.rename("x"), ds_y, keep_attrs=True)
-    ds_expected = xr.Dataset(
-        data_vars={
-            "x": xr.DataArray([1, 0], coords={"a": [0, 1]}, attrs={"attr": "x_da"})
-        },
-    )
-    ds_expected["a"].attrs = {"attr": "x_coord"}
-    assert_identical(ds_expected, ds_actual)
-
-
-@pytest.mark.parametrize(
-    ["x", "coeffs", "expected"],
-    [
-        pytest.param(
-            xr.DataArray([1, 2, 3], dims="x"),
-            xr.DataArray([2, 3, 4], dims="degree", coords={"degree": [0, 1, 2]}),
-            xr.DataArray([9, 2 + 6 + 16, 2 + 9 + 36], dims="x"),
-            id="simple",
-        ),
-        pytest.param(
-            xr.DataArray([1, 2, 3], dims="x"),
-            xr.DataArray(
-                [[0, 1], [0, 1]], dims=("y", "degree"), coords={"degree": [0, 1]}
-            ),
-            xr.DataArray([[1, 1], [2, 2], [3, 3]], dims=("x", "y")),
-            id="broadcast-x",
-        ),
-        pytest.param(
-            xr.DataArray([1, 2, 3], dims="x"),
-            xr.DataArray(
-                [[0, 1], [1, 0], [1, 1]],
-                dims=("x", "degree"),
-                coords={"degree": [0, 1]},
-            ),
-            xr.DataArray([1, 1, 1 + 3], dims="x"),
-            id="shared-dim",
-        ),
-        pytest.param(
-            xr.DataArray([1, 2, 3], dims="x"),
-            xr.DataArray([1, 0, 0], dims="degree", coords={"degree": [2, 1, 0]}),
-            xr.DataArray([1, 2**2, 3**2], dims="x"),
-            id="reordered-index",
-        ),
-        pytest.param(
-            xr.DataArray([1, 2, 3], dims="x"),
-            xr.DataArray([5], dims="degree", coords={"degree": [3]}),
-            xr.DataArray([5, 5 * 2**3, 5 * 3**3], dims="x"),
-            id="sparse-index",
-        ),
-        pytest.param(
-            xr.DataArray([1, 2, 3], dims="x"),
-            xr.Dataset(
-                {"a": ("degree", [0, 1]), "b": ("degree", [1, 0])},
-                coords={"degree": [0, 1]},
-            ),
-            xr.Dataset({"a": ("x", [1, 2, 3]), "b": ("x", [1, 1, 1])}),
-            id="array-dataset",
-        ),
-        pytest.param(
-            xr.Dataset({"a": ("x", [1, 2, 3]), "b": ("x", [2, 3, 4])}),
-            xr.DataArray([1, 1], dims="degree", coords={"degree": [0, 1]}),
-            xr.Dataset({"a": ("x", [2, 3, 4]), "b": ("x", [3, 4, 5])}),
-            id="dataset-array",
-        ),
-        pytest.param(
-            xr.Dataset({"a": ("x", [1, 2, 3]), "b": ("y", [2, 3, 4])}),
-            xr.Dataset(
-                {"a": ("degree", [0, 1]), "b": ("degree", [1, 1])},
-                coords={"degree": [0, 1]},
-            ),
-            xr.Dataset({"a": ("x", [1, 2, 3]), "b": ("y", [3, 4, 5])}),
-            id="dataset-dataset",
-        ),
-        pytest.param(
-            xr.DataArray(pd.date_range("1970-01-01", freq="s", periods=3), dims="x"),
-            xr.DataArray([0, 1], dims="degree", coords={"degree": [0, 1]}),
-            xr.DataArray(
-                [0, 1e9, 2e9],
-                dims="x",
-                coords={"x": pd.date_range("1970-01-01", freq="s", periods=3)},
-            ),
-            id="datetime",
-        ),
-        pytest.param(
-            # Force a non-ns unit for the coordinate, make sure we convert to `ns`
-            # for backwards compatibility at the moment. This can be relaxed in the future.
-            xr.DataArray(
-                pd.date_range("1970-01-01", freq="s", periods=3, unit="s"), dims="x"
-            ),
-            xr.DataArray([0, 1], dims="degree", coords={"degree": [0, 1]}),
-            xr.DataArray(
-                [0, 1e9, 2e9],
-                dims="x",
-                coords={"x": pd.date_range("1970-01-01", freq="s", periods=3)},
-            ),
-            id="datetime-non-ns",
-        ),
-        pytest.param(
-            xr.DataArray(
-                np.array([1000, 2000, 3000], dtype="timedelta64[ns]"), dims="x"
-            ),
-            xr.DataArray([0, 1], dims="degree", coords={"degree": [0, 1]}),
-            xr.DataArray([1000.0, 2000.0, 3000.0], dims="x"),
-            id="timedelta",
-        ),
-        pytest.param(
-            xr.DataArray([1, 2, 3], dims="x"),
-            xr.DataArray(
-                [2, 3, 4],
-                dims="degree",
-                coords={"degree": np.array([0, 1, 2], dtype=np.int64)},
-            ),
-            xr.DataArray([9, 2 + 6 + 16, 2 + 9 + 36], dims="x"),
-            id="int64-degree",
-        ),
-        pytest.param(
-            xr.DataArray([1, 2, 3], dims="x"),
-            xr.DataArray(
-                [2, 3, 4],
-                dims="degree",
-                coords={"degree": np.array([0, 1, 2], dtype=np.int32)},
-            ),
-            xr.DataArray([9, 2 + 6 + 16, 2 + 9 + 36], dims="x"),
-            id="int32-degree",
-        ),
-        pytest.param(
-            xr.DataArray([1, 2, 3], dims="x"),
-            xr.DataArray(
-                [2, 3, 4],
-                dims="degree",
-                coords={"degree": np.array([0, 1, 2], dtype=np.uint8)},
-            ),
-            xr.DataArray([9, 2 + 6 + 16, 2 + 9 + 36], dims="x"),
-            id="uint8-degree",
-        ),
-    ],
-)
-def test_polyval(
-    use_dask: bool,
-    x: xr.DataArray | xr.Dataset,
-    coeffs: xr.DataArray | xr.Dataset,
-    expected: xr.DataArray | xr.Dataset,
-) -> None:
-    if use_dask:
-        coeffs = coeffs.chunk({"degree": 2})
-        x = x.chunk({"x": 2})
-
-    with raise_if_dask_computes():
-        actual = xr.polyval(coord=x, coeffs=coeffs)
-
-    xr.testing.assert_allclose(actual, expected)
-
-
-@requires_cftime
-@pytest.mark.parametrize("date", ["1970-01-01", "0753-04-21"])
-def test_polyval_cftime(use_dask: bool, date: str) -> None:
-    import cftime
-
-    x = xr.DataArray(
-        xr.date_range(date, freq="1s", periods=3, use_cftime=True),
-        dims="x",
-    )
-    coeffs = xr.DataArray([0, 1], dims="degree", coords={"degree": [0, 1]})
-
-    if use_dask:
-        coeffs = coeffs.chunk({"degree": 2})
-        x = x.chunk({"x": 2})
-
-    with raise_if_dask_computes(max_computes=1):
-        actual = xr.polyval(coord=x, coeffs=coeffs)
-
-    t0 = xr.date_range(date, periods=1)[0]
-    offset = (t0 - cftime.DatetimeGregorian(1970, 1, 1)).total_seconds() * 1e9
-    expected = (
-        xr.DataArray(
-            [0, 1e9, 2e9],
-            dims="x",
-            coords={"x": xr.date_range(date, freq="1s", periods=3, use_cftime=True)},
+    if use_datetime:
+        xcoord = xr.DataArray(
+            pd.date_range("2000-01-01", freq="D", periods=10), dims=("x",), name="x"
         )
-        + offset
+        x = xr.core.missing.get_clean_interp_index(xcoord, "x")
+    else:
+        x = np.arange(10)
+        xcoord = xr.DataArray(x, dims=("x",), name="x")
+
+    da = xr.DataArray(
+        np.stack((1.0 + x + 2.0 * x ** 2, 1.0 + 2.0 * x + 3.0 * x ** 2)),
+        dims=("d", "x"),
+        coords={"x": xcoord, "d": [0, 1]},
     )
-    xr.testing.assert_allclose(actual, expected)
-
-
-def test_polyval_degree_dim_checks() -> None:
-    x = xr.DataArray([1, 2, 3], dims="x")
-    coeffs = xr.DataArray([2, 3, 4], dims="degree", coords={"degree": [0, 1, 2]})
-    with pytest.raises(ValueError):
-        xr.polyval(x, coeffs.drop_vars("degree"))
-    with pytest.raises(ValueError):
-        xr.polyval(x, coeffs.assign_coords(degree=coeffs.degree.astype(float)))
-
-
-def test_polyval_timedelta_nat() -> None:
-    # NaT in a timedelta coordinate must propagate as NaN, not a huge sentinel value (GH #11462).
-    x = xr.DataArray(np.array([0, "NaT", 2], dtype="timedelta64[D]"), dims="x")
-    coeffs = xr.DataArray([2.0, 1.0], dims="degree", coords={"degree": [1, 0]})
-    actual = xr.polyval(x, coeffs)
-    assert np.isnan(actual.values[1])
-    assert not np.isnan(actual.values[[0, 2]]).any()
-
-
-@pytest.mark.parametrize(
-    "x",
-    [
-        pytest.param(xr.DataArray([0, 1, 2], dims="x"), id="simple"),
-        pytest.param(
-            xr.DataArray(pd.date_range("1970-01-01", freq="ns", periods=3), dims="x"),
-            id="datetime",
-        ),
-        # Force a non-ns unit for the coordinate, make sure we convert to `ns` in both polyfit & polval
-        # for backwards compatibility at the moment. This can be relaxed in the future.
-        pytest.param(
-            xr.DataArray(
-                pd.date_range("1970-01-01", freq="s", unit="s", periods=3), dims="x"
-            ),
-            id="datetime-non-ns",
-        ),
-        pytest.param(
-            xr.DataArray(np.array([0, 1, 2], dtype="timedelta64[ns]"), dims="x"),
-            id="timedelta",
-        ),
-    ],
-)
-@pytest.mark.parametrize(
-    "y",
-    [
-        pytest.param(xr.DataArray([1, 6, 17], dims="x"), id="1D"),
-        pytest.param(
-            xr.DataArray([[1, 6, 17], [34, 57, 86]], dims=("y", "x")), id="2D"
-        ),
-    ],
-)
-def test_polyfit_polyval_integration(
-    use_dask: bool, x: xr.DataArray, y: xr.DataArray
-) -> None:
-    y.coords["x"] = x
+    coeffs = xr.DataArray(
+        [[2, 1, 1], [3, 2, 1]],
+        dims=("d", "degree"),
+        coords={"d": [0, 1], "degree": [2, 1, 0]},
+    )
     if use_dask:
-        y = y.chunk({"x": 2})
+        coeffs = coeffs.chunk({"d": 2})
 
-    fit = y.polyfit(dim="x", deg=2)
-    evaluated = xr.polyval(y.x, fit.polyfit_coefficients)
-    expected = y.transpose(*evaluated.dims)
-    xr.testing.assert_allclose(evaluated.variable, expected.variable)
+    da_pv = xr.polyval(da.x, coeffs)
+
+    xr.testing.assert_allclose(da, da_pv.T)
 
 
+@pytest.mark.parametrize("use_dask", [False, True])
 @pytest.mark.parametrize(
     "a, b, ae, be, dim, axis",
     [
         [
             xr.DataArray([1, 2, 3]),
             xr.DataArray([4, 5, 6]),
-            np.array([1, 2, 3]),
-            np.array([4, 5, 6]),
+            [1, 2, 3],
+            [4, 5, 6],
             "dim_0",
             -1,
         ],
         [
             xr.DataArray([1, 2]),
             xr.DataArray([4, 5, 6]),
-            np.array([1, 2, 0]),
-            np.array([4, 5, 6]),
+            [1, 2],
+            [4, 5, 6],
             "dim_0",
             -1,
         ],
         [
             xr.Variable(dims=["dim_0"], data=[1, 2, 3]),
             xr.Variable(dims=["dim_0"], data=[4, 5, 6]),
-            np.array([1, 2, 3]),
-            np.array([4, 5, 6]),
+            [1, 2, 3],
+            [4, 5, 6],
             "dim_0",
             -1,
         ],
         [
             xr.Variable(dims=["dim_0"], data=[1, 2]),
             xr.Variable(dims=["dim_0"], data=[4, 5, 6]),
-            np.array([1, 2, 0]),
-            np.array([4, 5, 6]),
+            [1, 2],
+            [4, 5, 6],
             "dim_0",
             -1,
         ],
@@ -2853,8 +2015,7 @@ def test_polyfit_polyval_integration(
             "cartesian",
             1,
         ],
-        # Test 1 sized arrays with coords:
-        pytest.param(
+        [  # Test 1 sized arrays with coords:
             xr.DataArray(
                 np.array([1]),
                 dims=["cartesian"],
@@ -2865,14 +2026,12 @@ def test_polyfit_polyval_integration(
                 dims=["cartesian"],
                 coords=dict(cartesian=(["cartesian"], ["x", "y", "z"])),
             ),
-            np.array([0, 0, 1]),
-            np.array([4, 5, 6]),
+            [0, 0, 1],
+            [4, 5, 6],
             "cartesian",
             -1,
-            marks=(pytest.mark.xfail(),),
-        ),
-        # Test filling in between with coords:
-        pytest.param(
+        ],
+        [  # Test filling inbetween with coords:
             xr.DataArray(
                 [1, 2],
                 dims=["cartesian"],
@@ -2883,40 +2042,21 @@ def test_polyfit_polyval_integration(
                 dims=["cartesian"],
                 coords=dict(cartesian=(["cartesian"], ["x", "y", "z"])),
             ),
-            np.array([1, 0, 2]),
-            np.array([4, 5, 6]),
+            [1, 0, 2],
+            [4, 5, 6],
             "cartesian",
             -1,
-            marks=(pytest.mark.xfail(),),
-        ),
+        ],
     ],
 )
 def test_cross(a, b, ae, be, dim: str, axis: int, use_dask: bool) -> None:
     expected = np.cross(ae, be, axis=axis)
 
     if use_dask:
+        if not has_dask:
+            pytest.skip("test for dask.")
         a = a.chunk()
         b = b.chunk()
 
     actual = xr.cross(a, b, dim=dim)
     xr.testing.assert_duckarray_allclose(expected, actual)
-
-
-@pytest.mark.parametrize("compute_backend", ["numbagg"], indirect=True)
-def test_complex_number_reduce(compute_backend):
-    da = xr.DataArray(np.ones((2,), dtype=np.complex64), dims=["x"])
-    # Check that xarray doesn't call into numbagg, which doesn't compile for complex
-    # numbers at the moment (but will when numba supports dynamic compilation)
-    da.min()
-
-
-@pytest.mark.filterwarnings("ignore:numpy.fix is deprecated.")
-def test_fix() -> None:
-    val = 3.0
-    val_fixed = np.fix(val)
-
-    da = xr.DataArray([val])
-    expected = xr.DataArray([val_fixed])
-
-    actual = np.fix(da)
-    assert_identical(expected, actual)

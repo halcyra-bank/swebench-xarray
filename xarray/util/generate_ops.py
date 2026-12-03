@@ -1,25 +1,16 @@
 """Generate module and stub file for arithmetic operators of various xarray classes.
 
-For internal xarray development use only. Requires that jinja2 is installed.
+For internal xarray development use only.
 
 Usage:
-    pixi run generate-ops
-
-or, without pixi:
-    python xarray/util/generate_ops.py > xarray/core/_typed_ops.py
-    pre-commit run --files xarray/core/_typed_ops.py
+    python xarray/util/generate_ops.py --module > xarray/core/_typed_ops.py
+    python xarray/util/generate_ops.py --stubs > xarray/core/_typed_ops.pyi
 
 """
-
 # Note: the comments in https://github.com/pydata/xarray/pull/4904 provide some
 # background to some of the design choices made here.
 
-from __future__ import annotations
-
-from collections.abc import Iterator, Mapping, Sequence
-from typing import Any
-
-import jinja2
+import sys
 
 BINOPS_EQNE = (("__eq__", "nputils.array_eq"), ("__ne__", "nputils.array_ne"))
 BINOPS_CMP = (
@@ -39,8 +30,6 @@ BINOPS_NUM = (
     ("__and__", "operator.and_"),
     ("__xor__", "operator.xor"),
     ("__or__", "operator.or_"),
-    ("__lshift__", "operator.lshift"),
-    ("__rshift__", "operator.rshift"),
 )
 BINOPS_REFLEXIVE = (
     ("__radd__", "operator.add"),
@@ -65,8 +54,6 @@ BINOPS_INPLACE = (
     ("__iand__", "operator.iand"),
     ("__ixor__", "operator.ixor"),
     ("__ior__", "operator.ior"),
-    ("__ilshift__", "operator.ilshift"),
-    ("__irshift__", "operator.irshift"),
 )
 UNARY_OPS = (
     ("__neg__", "operator.neg"),
@@ -75,7 +62,7 @@ UNARY_OPS = (
     ("__invert__", "operator.invert"),
 )
 # round method and numpy/pandas unary methods which don't modify the data shape,
-# so the result should still be wrapped in a Variable/DataArray/Dataset
+# so the result should still be wrapped in an Variable/DataArray/Dataset
 OTHER_UNARY_METHODS = (
     ("round", "ops.round_"),
     ("argsort", "ops.argsort"),
@@ -83,314 +70,195 @@ OTHER_UNARY_METHODS = (
     ("conjugate", "ops.conjugate"),
 )
 
-
-required_method_binary = """
-    def _binary_op{{ type_params }}(
-        self, other: {{ other_type }}, f: Callable, reflexive: bool = False
-    ) -> {{ return_type }}:
-        raise NotImplementedError"""
 template_binop = """
-    def {{ method }}{{ type_params }}(self, other: {{ other_type }}) -> {{ return_type }}:{{ type_ignore }}
-        return self._binary_op(other, {{ func }})"""
-template_binop_overload = """
-{%- for overload_type in overload_types %}
-    @overload{{ overload_type_ignore if loop.first else "" }}
-{%- if overload_type in subclass_overload_types %}
-    def {{ method }}[T: {{ overload_type }}](self, other: T) -> T: ...
-{%- else %}
-    def {{ method }}(self, other: {{ overload_type }}) -> {{ overload_type }}: ...
-{%- endif %}
-{% endfor %}
-    @overload
-    def {{method}}(self, other: {{ other_type }}) -> {{ return_type }}: ...
-
-    def {{ method }}(self, other: {{ other_type }}) -> {{ return_type }} | {{ ' | '.join(overload_types) }}:{{ type_ignore }}
-        return self._binary_op(other, {{ func }})"""
+    def {method}(self, other):
+        return self._binary_op(other, {func})"""
 template_reflexive = """
-    def {{ method }}{{ type_params }}(self, other: {{ other_type }}) -> {{ return_type }}:
-        return self._binary_op(other, {{ func }}, reflexive=True)"""
-
-required_method_inplace = """
-    def _inplace_binary_op(self, other: {{ other_type }}, f: Callable) -> Self:
-        raise NotImplementedError"""
+    def {method}(self, other):
+        return self._binary_op(other, {func}, reflexive=True)"""
 template_inplace = """
-    def {{ method }}(self, other: {{ other_type }}) -> Self:{{type_ignore}}
-        return self._inplace_binary_op(other, {{ func }})"""
-
-required_method_unary = """
-    def _unary_op(self, f: Callable, *args: Any, **kwargs: Any) -> {{ return_type }}:
-        raise NotImplementedError"""
+    def {method}(self, other):
+        return self._inplace_binary_op(other, {func})"""
 template_unary = """
-    def {{ method }}(self) -> {{ return_type }}:
-        return self._unary_op({{ func }})"""
+    def {method}(self):
+        return self._unary_op({func})"""
 template_other_unary = """
-    def {{ method }}(self, *args: Any, **kwargs: Any) -> {{ return_type }}:
-        return self._unary_op({{ func }}, *args, **kwargs)"""
-unhashable = """
-    # When __eq__ is defined but __hash__ is not, then an object is unhashable,
-    # and it should be declared as follows:
-    __hash__: None  # type:ignore[assignment]"""
+    def {method}(self, *args, **kwargs):
+        return self._unary_op({func}, *args, **kwargs)"""
+required_method_unary = """
+    def _unary_op(self, f, *args, **kwargs):
+        raise NotImplementedError"""
+required_method_binary = """
+    def _binary_op(self, other, f, reflexive=False):
+        raise NotImplementedError"""
+required_method_inplace = """
+    def _inplace_binary_op(self, other, f):
+        raise NotImplementedError"""
 
-# __eq__ and __ne__ return an array instead of the `bool` of `object.__eq__`, so
-# they need a "# type: ignore[override]". Keep an eye out for:
-# https://discuss.python.org/t/make-type-hints-for-eq-of-primitives-less-strict/34240
-#
-# The overloads tell type checkers that e.g. Variable + DataArray = DataArray. At
-# runtime, Variable.__add__ returns NotImplemented and Python calls
-# DataArray.__radd__ instead. Type checkers would do the same, if Variable.__add__
-# didn't accept a DataArray. But VarCompatible contains ArrayLike, which every
-# object with an __array__ method matches, so it does accept DataArray.
-#
-# In-place operations keep the type of the left operand, e.g. Variable += DataArray
-# is still a Variable. Mypy reports this as incompatible with the overloads of the
-# corresponding binary operator, which requires a "# type: ignore[misc]".
+# For some methods we override return type `bool` defined by base class `object`.
+OVERRIDE_TYPESHED = {"override": "  # type: ignore[override]"}
+NO_OVERRIDE = {"override": ""}
+
+# Note: in some of the overloads below the return value in reality is NotImplemented,
+# which cannot accurately be expressed with type hints,e.g. Literal[NotImplemented]
+# or type(NotImplemented) are not allowed and NoReturn has a different meaning.
+# In such cases we are lending the type checkers a hand by specifying the return type
+# of the corresponding reflexive method on `other` which will be called instead.
+stub_ds = """\
+    def {method}(self: T_Dataset, other: DsCompatible) -> T_Dataset: ...{override}"""
+stub_da = """\
+    @overload{override}
+    def {method}(self, other: T_Dataset) -> T_Dataset: ...
+    @overload
+    def {method}(self, other: "DatasetGroupBy") -> "Dataset": ...  # type: ignore[misc]
+    @overload
+    def {method}(self: T_DataArray, other: DaCompatible) -> T_DataArray: ..."""
+stub_var = """\
+    @overload{override}
+    def {method}(self, other: T_Dataset) -> T_Dataset: ...
+    @overload
+    def {method}(self, other: T_DataArray) -> T_DataArray: ...
+    @overload
+    def {method}(self: T_Variable, other: VarCompatible) -> T_Variable: ..."""
+stub_dsgb = """\
+    @overload{override}
+    def {method}(self, other: T_Dataset) -> T_Dataset: ...
+    @overload
+    def {method}(self, other: "DataArray") -> "Dataset": ...  # type: ignore[misc]
+    @overload
+    def {method}(self, other: GroupByIncompatible) -> NoReturn: ..."""
+stub_dagb = """\
+    @overload{override}
+    def {method}(self, other: T_Dataset) -> T_Dataset: ...
+    @overload
+    def {method}(self, other: T_DataArray) -> T_DataArray: ...
+    @overload
+    def {method}(self, other: GroupByIncompatible) -> NoReturn: ..."""
+stub_unary = """\
+    def {method}(self: {self_type}) -> {self_type}: ..."""
+stub_other_unary = """\
+    def {method}(self: {self_type}, *args, **kwargs) -> {self_type}: ..."""
+stub_required_unary = """\
+    def _unary_op(self, f, *args, **kwargs): ..."""
+stub_required_binary = """\
+    def _binary_op(self, other, f, reflexive=...): ..."""
+stub_required_inplace = """\
+    def _inplace_binary_op(self, other, f): ..."""
 
 
-def _type_ignore(ignore: str) -> str:
-    return f"  # type:ignore[{ignore}]" if ignore else ""
-
-
-FuncType = Sequence[tuple[str | None, str | None]]
-OpsType = tuple[FuncType, str, dict[str, Any]]
-
-
-def binops(
-    other_type: str,
-    return_type: str = "Self",
-    type_ignore_eq: str = "override",
-    type_params: str = "",
-) -> list[OpsType]:
-    extras = {
-        "other_type": other_type,
-        "return_type": return_type,
-        "type_params": type_params,
-    }
+def unops(self_type):
+    extra_context = {"self_type": self_type}
     return [
-        ([(None, None)], required_method_binary, extras),
-        (BINOPS_NUM + BINOPS_CMP, template_binop, extras | {"type_ignore": ""}),
-        (
-            BINOPS_EQNE,
-            template_binop,
-            extras | {"type_ignore": _type_ignore(type_ignore_eq)},
-        ),
-        ([(None, None)], unhashable, extras),
-        (BINOPS_REFLEXIVE, template_reflexive, extras),
+        ([(None, None)], required_method_unary, stub_required_unary, {}),
+        (UNARY_OPS, template_unary, stub_unary, extra_context),
+        (OTHER_UNARY_METHODS, template_other_unary, stub_other_unary, extra_context),
     ]
 
 
-def binops_overload(
-    other_type: str,
-    overload_types: list[str],
-    subclass_overload_types: Sequence[str] = (),
-    return_type: str = "Self",
-    type_ignore_eq: str = "override",
-    return_type_cmp: str | None = None,
-) -> list[OpsType]:
-    """Binary operations with an overload for each of ``overload_types``.
-
-    The overloads of ``subclass_overload_types`` return the type of ``other``, so
-    that subclasses are kept. Comparisons return ``return_type_cmp``, which
-    defaults to ``return_type``.
-    """
-    extras = {
-        "other_type": other_type,
-        "return_type": return_type,
-        "type_params": "",
-        "subclass_overload_types": subclass_overload_types,
-    }
-    extras_cmp = extras | {"return_type": return_type_cmp or return_type}
+def binops(stub=""):
     return [
-        ([(None, None)], required_method_binary, extras),
-        (
-            BINOPS_NUM,
-            template_binop_overload,
-            extras
-            | {
-                "overload_types": overload_types,
-                "type_ignore": "",
-                "overload_type_ignore": "",
-            },
-        ),
-        (
-            BINOPS_CMP,
-            template_binop_overload,
-            extras_cmp
-            | {
-                "overload_types": overload_types,
-                "type_ignore": "",
-                "overload_type_ignore": "",
-            },
-        ),
-        (
-            BINOPS_EQNE,
-            template_binop_overload,
-            extras_cmp
-            | {
-                "overload_types": overload_types,
-                "type_ignore": "",
-                "overload_type_ignore": _type_ignore(type_ignore_eq),
-            },
-        ),
-        ([(None, None)], unhashable, extras),
-        (BINOPS_REFLEXIVE, template_reflexive, extras),
+        ([(None, None)], required_method_binary, stub_required_binary, {}),
+        (BINOPS_NUM + BINOPS_CMP, template_binop, stub, NO_OVERRIDE),
+        (BINOPS_EQNE, template_binop, stub, OVERRIDE_TYPESHED),
+        (BINOPS_REFLEXIVE, template_reflexive, stub, NO_OVERRIDE),
     ]
 
 
-def inplace(other_type: str, type_ignore: str = "") -> list[OpsType]:
-    extras = {"other_type": other_type}
+def inplace():
     return [
-        ([(None, None)], required_method_inplace, extras),
-        (
-            BINOPS_INPLACE,
-            template_inplace,
-            extras | {"type_ignore": _type_ignore(type_ignore)},
-        ),
+        ([(None, None)], required_method_inplace, stub_required_inplace, {}),
+        (BINOPS_INPLACE, template_inplace, "", {}),
     ]
 
 
-def unops(
-    return_type: str = "Self",
-    required_return_type: str = "Self",
-    return_types: Mapping[str, str] | None = None,
-) -> list[OpsType]:
-    """Unary operations.
-
-    The operations return ``return_type`` or the type from ``return_types`` for
-    their name. ``_unary_op`` returns ``required_return_type``.
-    """
-    return_types = return_types or {}
-
-    def per_op(ops: FuncType, template: str) -> list[OpsType]:
-        return [
-            ([op], template, {"return_type": return_types.get(op[0], return_type)})
-            for op in ops
-        ]
-
-    return [
-        ([(None, None)], required_method_unary, {"return_type": required_return_type}),
-        *per_op(UNARY_OPS, template_unary),
-        *per_op(OTHER_UNARY_METHODS, template_other_unary),
-    ]
-
-
-ops_info = {
-    # TODO add inplace ops for DataTree?
-    "DataTreeOpsMixin": binops(other_type="DtCompatible") + unops(),
-    "DatasetOpsMixin": (
-        binops_overload(other_type="DsCompatible", overload_types=["DataTree"])
-        + inplace(other_type="DsCompatible", type_ignore="misc")
-        + unops()
-    ),
-    "DataArrayOpsMixin": (
-        binops_overload(
-            other_type="DaCompatible", overload_types=["Dataset", "DataTree"]
-        )
-        + inplace(other_type="DaCompatible", type_ignore="misc")
-        + unops()
-    ),
-    # Binary and unary operations return a Variable, also for subclasses (e.g. an
-    # IndexVariable), with the shape and dtype that they can change. Binary
-    # operations can change the shape by broadcasting.
-    "VariableOpsMixin": (
-        binops_overload(
-            other_type="VarCompatible",
-            overload_types=["DataArray", "Dataset", "DataTree"],
-            subclass_overload_types=["DataArray"],
-            return_type="Variable[Shape, Any, DimType_co]",
-            return_type_cmp="Variable[Shape, np.dtype[np.bool_], DimType_co]",
-        )
-        + inplace(other_type="VarCompatible", type_ignore="misc")
-        + unops(
-            return_type="Variable[ShapeType_co, DType_co, DimType_co]",
-            required_return_type="Variable[Any, Any, DimType_co]",
-            return_types={
-                # e.g. complex to float
-                "__abs__": "Variable[ShapeType_co, Any, DimType_co]",
-                "argsort": "Variable[ShapeType_co, np.dtype[np.intp], DimType_co]",
-            },
-        )
-    ),
-    "DatasetGroupByOpsMixin": binops(
-        other_type="Dataset | DataArray", return_type="Dataset"
-    ),
-    # the result has the type of the other operand
-    "DataArrayGroupByOpsMixin": binops(
-        other_type="T", return_type="T", type_params="[T: (DataArray, Dataset)]"
-    ),
-}
+ops_info = {}
+ops_info["DatasetOpsMixin"] = binops(stub_ds) + inplace() + unops("T_Dataset")
+ops_info["DataArrayOpsMixin"] = binops(stub_da) + inplace() + unops("T_DataArray")
+ops_info["VariableOpsMixin"] = binops(stub_var) + inplace() + unops("T_Variable")
+ops_info["DatasetGroupByOpsMixin"] = binops(stub_dsgb)
+ops_info["DataArrayGroupByOpsMixin"] = binops(stub_dagb)
 
 MODULE_PREAMBLE = '''\
 """Mixin classes with arithmetic operators."""
-
 # This file was generated using xarray.util.generate_ops. Do not edit manually.
 
-from __future__ import annotations
-
 import operator
-from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, Generic, Self, overload
+
+from . import nputils, ops'''
+
+STUBFILE_PREAMBLE = '''\
+"""Stub file for mixin classes with arithmetic operators."""
+# This file was generated using xarray.util.generate_ops. Do not edit manually.
+
+from typing import NoReturn, TypeVar, Union, overload
 
 import numpy as np
 
-from xarray.computation import ops
-from xarray.core import nputils
-from xarray.core.types import DaCompatible, DsCompatible, DtCompatible, VarCompatible
-from xarray.namedarray._typing import DimType_co, DType_co, ShapeType_co
+from .dataarray import DataArray
+from .dataset import Dataset
+from .groupby import DataArrayGroupBy, DatasetGroupBy, GroupBy
+from .npcompat import ArrayLike
+from .types import (
+    DaCompatible,
+    DsCompatible,
+    GroupByIncompatible,
+    ScalarOrArray,
+    VarCompatible,
+)
+from .variable import Variable
 
-if TYPE_CHECKING:
-    from xarray.core.dataarray import DataArray
-    from xarray.core.dataset import Dataset
-    from xarray.core.datatree import DataTree
-    from xarray.core.variable import Variable
-    from xarray.namedarray._typing import Shape'''
+try:
+    from dask.array import Array as DaskArray
+except ImportError:
+    DaskArray = np.ndarray
+
+# DatasetOpsMixin etc. are parent classes of Dataset etc.
+# Because of https://github.com/pydata/xarray/issues/5755, we redefine these. Generally
+# we use the ones in `types`. (We're open to refining this, and potentially integrating
+# the `py` & `pyi` files to simplify them.)
+T_Dataset = TypeVar("T_Dataset", bound="DatasetOpsMixin")
+T_DataArray = TypeVar("T_DataArray", bound="DataArrayOpsMixin")
+T_Variable = TypeVar("T_Variable", bound="VariableOpsMixin")'''
 
 
 CLASS_PREAMBLE = """{newline}
-class {cls_name}{bases}:{comment}
+class {cls_name}:
     __slots__ = ()"""
-
-# Base classes, e.g. to make a mixin generic. Generic type parameters of classes
-# are covariant TypeVars, as PEP 695 would infer them as invariant.
-CLASS_BASES = {
-    "VariableOpsMixin": (
-        "(Generic[ShapeType_co, DType_co, DimType_co])",
-        "  # noqa: UP046",
-    )
-}
 
 COPY_DOCSTRING = """\
     {method}.__doc__ = {func}.__doc__"""
 
 
-def render(ops_info: dict[str, list[OpsType]]) -> Iterator[str]:
+def render(ops_info, is_module):
     """Render the module or stub file."""
-    yield MODULE_PREAMBLE
+    yield MODULE_PREAMBLE if is_module else STUBFILE_PREAMBLE
 
     for cls_name, method_blocks in ops_info.items():
-        bases, comment = CLASS_BASES.get(cls_name, ("", ""))
-        yield CLASS_PREAMBLE.format(
-            cls_name=cls_name, bases=bases, comment=comment, newline="\n"
-        )
-        yield from _render_classbody(method_blocks)
+        yield CLASS_PREAMBLE.format(cls_name=cls_name, newline="\n" * is_module)
+        yield from _render_classbody(method_blocks, is_module)
 
 
-def _render_classbody(method_blocks: list[OpsType]) -> Iterator[str]:
-    environment = jinja2.Environment()
-
-    for method_func_pairs, template, extra in method_blocks:
+def _render_classbody(method_blocks, is_module):
+    for method_func_pairs, method_template, stub_template, extra in method_blocks:
+        template = method_template if is_module else stub_template
         if template:
             for method, func in method_func_pairs:
-                yield environment.from_string(template).render(
-                    method=method, func=func, **extra
-                )
+                yield template.format(method=method, func=func, **extra)
 
-    yield ""
-    for method_func_pairs, *_ in method_blocks:
-        for method, func in method_func_pairs:
-            if method and func:
-                yield COPY_DOCSTRING.format(method=method, func=func)
+    if is_module:
+        yield ""
+        for method_func_pairs, *_ in method_blocks:
+            for method, func in method_func_pairs:
+                if method and func:
+                    yield COPY_DOCSTRING.format(method=method, func=func)
 
 
 if __name__ == "__main__":
-    for line in render(ops_info):
+
+    option = sys.argv[1].lower() if len(sys.argv) == 2 else None
+    if option not in {"--module", "--stubs"}:
+        raise SystemExit(f"Usage: {sys.argv[0]} --module | --stubs")
+    is_module = option == "--module"
+
+    for line in render(ops_info, is_module):
         print(line)

@@ -1,9 +1,6 @@
-from __future__ import annotations
-
 import threading
 from collections import OrderedDict
-from collections.abc import Callable, Iterator, MutableMapping
-from typing import Any, TypeVar
+from typing import Any, Callable, Iterator, MutableMapping, Optional, TypeVar
 
 K = TypeVar("K")
 V = TypeVar("V")
@@ -24,16 +21,15 @@ class LRUCache(MutableMapping[K, V]):
     the cache, e.g., ``cache.maxsize = new_size``.
     """
 
-    _cache: OrderedDict[K, V]
+    _cache: "OrderedDict[K, V]"
     _maxsize: int
     _lock: threading.RLock
-    _on_evict: Callable[[K, V], Any] | None
+    _on_evict: Optional[Callable[[K, V], Any]]
 
     __slots__ = ("_cache", "_lock", "_maxsize", "_on_evict")
 
-    def __init__(self, maxsize: int, on_evict: Callable[[K, V], Any] | None = None):
-        """Initialize the cache.
-
+    def __init__(self, maxsize: int, on_evict: Callable[[K, V], Any] = None):
+        """
         Parameters
         ----------
         maxsize : int

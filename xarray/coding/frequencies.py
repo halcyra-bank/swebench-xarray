@@ -1,5 +1,4 @@
-"""FrequencyInferer analog for cftime.datetime objects."""
-
+"""FrequencyInferer analog for cftime.datetime objects"""
 # The infer_freq method and the _CFTimeFrequencyInferer
 # subclass defined here were copied and adapted for
 # use with cftime.datetime objects based on the source code in
@@ -40,16 +39,13 @@
 # THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 # (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-from __future__ import annotations
 
 import numpy as np
 import pandas as pd
-from packaging.version import Version
 
-from xarray.coding.cftime_offsets import _MONTH_ABBREVIATIONS
-from xarray.coding.cftimeindex import CFTimeIndex
-from xarray.core.common import _contains_datetime_like_objects
-from xarray.core.dtypes import _is_numpy_subdtype
+from ..core.common import _contains_datetime_like_objects
+from .cftime_offsets import _MONTH_ABBREVIATIONS
+from .cftimeindex import CFTimeIndex
 
 _ONE_MICRO = 1
 _ONE_MILLI = _ONE_MICRO * 1000
@@ -60,7 +56,8 @@ _ONE_DAY = 24 * _ONE_HOUR
 
 
 def infer_freq(index):
-    """Infer the most likely frequency given the input index.
+    """
+    Infer the most likely frequency given the input index.
 
     Parameters
     ----------
@@ -79,48 +76,18 @@ def infer_freq(index):
         If the index is not datetime-like.
     ValueError
         If there are fewer than three values or the index is not 1D.
-
-    See Also
-    --------
-    pandas.infer_freq
-
-    Examples
-    --------
-    >>> times = pd.date_range("2000-01-01", periods=5, freq="D")
-    >>> xr.infer_freq(times)
-    'D'
-    >>> times = pd.date_range("2000-01-01", periods=5, freq="2h")
-    >>> xr.infer_freq(times)
-    '2h'
-
-    It also works on time coordinates and with non-standard calendars:
-
-    >>> times = xr.date_range(
-    ...     "2000-01-01", periods=3, freq="MS", calendar="noleap", use_cftime=True
-    ... )
-    >>> da = xr.DataArray([1, 2, 3], dims="time", coords={"time": times})
-    >>> xr.infer_freq(da.time)
-    'MS'
-
-    ``None`` is returned if there is no regular frequency:
-
-    >>> times = pd.DatetimeIndex(["2000-01-01", "2000-01-02", "2000-01-04"])
-    >>> print(xr.infer_freq(times))
-    None
     """
     from xarray.core.dataarray import DataArray
-    from xarray.core.variable import Variable
 
-    if isinstance(index, DataArray | pd.Series):
+    if isinstance(index, (DataArray, pd.Series)):
         if index.ndim != 1:
             raise ValueError("'index' must be 1D")
-        elif not _contains_datetime_like_objects(Variable("dim", index)):
+        elif not _contains_datetime_like_objects(DataArray(index)):
             raise ValueError("'index' must contain datetime-like objects")
         dtype = np.asarray(index).dtype
-
-        if _is_numpy_subdtype(dtype, "datetime64"):
+        if dtype == "datetime64[ns]":
             index = pd.DatetimeIndex(index.values)
-        elif _is_numpy_subdtype(dtype, "timedelta64"):
+        elif dtype == "timedelta64[ns]":
             index = pd.TimedeltaIndex(index.values)
         else:
             index = CFTimeIndex(index.values)
@@ -129,11 +96,7 @@ def infer_freq(index):
         inferer = _CFTimeFrequencyInferer(index)
         return inferer.get_freq()
 
-    if Version(pd.__version__) >= Version("3.1.0.dev0"):
-        with pd.option_context({"future.infer_freq_returns_offset": False}):
-            return pd.infer_freq(index)
-    else:
-        return pd.infer_freq(index)
+    return pd.infer_freq(index)
 
 
 class _CFTimeFrequencyInferer:  # (pd.tseries.frequencies._FrequencyInferer):
@@ -153,7 +116,7 @@ class _CFTimeFrequencyInferer:  # (pd.tseries.frequencies._FrequencyInferer):
         self._month_deltas = None
 
     def get_freq(self):
-        """Find the frequency string describing the inferred frequency of self.index.
+        """Find the appropriate frequency string to describe the inferred frequency of self.index
 
         Adapted from `pandas.tsseries.frequencies._FrequencyInferer.get_freq` for CFTimeIndexes.
 
@@ -169,19 +132,19 @@ class _CFTimeFrequencyInferer:  # (pd.tseries.frequencies._FrequencyInferer):
             return self._infer_daily_rule()
         # There is no possible intraday frequency with a non-unique delta
         # Different from pandas: we don't need to manage DST and business offsets in cftime
-        elif len(self.deltas) != 1:
+        elif not len(self.deltas) == 1:
             return None
 
         if _is_multiple(delta, _ONE_HOUR):
-            return _maybe_add_count("h", delta / _ONE_HOUR)
+            return _maybe_add_count("H", delta / _ONE_HOUR)
         elif _is_multiple(delta, _ONE_MINUTE):
-            return _maybe_add_count("min", delta / _ONE_MINUTE)
+            return _maybe_add_count("T", delta / _ONE_MINUTE)
         elif _is_multiple(delta, _ONE_SECOND):
-            return _maybe_add_count("s", delta / _ONE_SECOND)
+            return _maybe_add_count("S", delta / _ONE_SECOND)
         elif _is_multiple(delta, _ONE_MILLI):
-            return _maybe_add_count("ms", delta / _ONE_MILLI)
+            return _maybe_add_count("L", delta / _ONE_MILLI)
         else:
-            return _maybe_add_count("us", delta / _ONE_MICRO)
+            return _maybe_add_count("U", delta / _ONE_MICRO)
 
     def _infer_daily_rule(self):
         annual_rule = self._get_annual_rule()
@@ -218,7 +181,7 @@ class _CFTimeFrequencyInferer:  # (pd.tseries.frequencies._FrequencyInferer):
         if len(np.unique(self.index.month)) > 1:
             return None
 
-        return {"cs": "YS", "ce": "YE"}.get(month_anchor_check(self.index))
+        return {"cs": "AS", "ce": "A"}.get(month_anchor_check(self.index))
 
     def _get_quartely_rule(self):
         if len(self.month_deltas) > 1:
@@ -227,13 +190,13 @@ class _CFTimeFrequencyInferer:  # (pd.tseries.frequencies._FrequencyInferer):
         if self.month_deltas[0] % 3 != 0:
             return None
 
-        return {"cs": "QS", "ce": "QE"}.get(month_anchor_check(self.index))
+        return {"cs": "QS", "ce": "Q"}.get(month_anchor_check(self.index))
 
     def _get_monthly_rule(self):
         if len(self.month_deltas) > 1:
             return None
 
-        return {"cs": "MS", "ce": "ME"}.get(month_anchor_check(self.index))
+        return {"cs": "MS", "ce": "M"}.get(month_anchor_check(self.index))
 
     @property
     def deltas(self):
@@ -258,17 +221,17 @@ class _CFTimeFrequencyInferer:  # (pd.tseries.frequencies._FrequencyInferer):
 
 
 def _unique_deltas(arr):
-    """Return the sorted unique deltas of a numpy array."""
+    """Sorted unique deltas of numpy array"""
     return np.sort(np.unique(np.diff(arr)))
 
 
 def _is_multiple(us, mult: int):
-    """Return whether us is a multiple of mult."""
+    """Whether us is a multiple of mult"""
     return us % mult == 0
 
 
 def _maybe_add_count(base: str, count: float):
-    """Add count to the base offset string if it is not 1."""
+    """If count is greater than 1, add it to the base offset string"""
     if count != 1:
         assert count == int(count)
         count = int(count)
