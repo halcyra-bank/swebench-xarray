@@ -973,8 +973,58 @@ class Coarsen(CoarsenArithmetic, Generic[T_Xarray]):
             else:
                 reshaped[key] = var
 
+        # Preserve coordinates that were originally coordinates
         should_be_coords = set(window_dim) & set(self.obj.coords)
         result = reshaped.set_coords(should_be_coords)
+
+        # Ensure non-dimensional coordinates are preserved
+        for coord_name, coord_var in self.obj.coords.items():
+            if coord_name not in result.coords:
+                # If the coordinate was not already added, add it back
+                if any(d in window_dim for d in coord_var.dims):
+                    # If the coordinate depends on a coarsened dimension, coarsen it
+                    coarsened_dims = {d: self.windows[d] for d in window_dim if d in coord_var.dims}
+                    coarsened_coord = coord_var.variable.coarsen(
+                        coarsened_dims,
+                        self.coord_func[coord_name],
+                        self.boundary,
+                        self.side,
+                    )
+                    new_dims = tuple(window_dim.get(dim, dim) for dim in coord_var.dims)
+                    result[coord_name] = (new_dims, coarsened_coord)
+                    result = result.set_coords(coord_name)
+                else:
+                    # If the coordinate does not depend on coarsened dimensions, keep it as is
+                    result[coord_name] = coord_var
+                    result = result.set_coords(coord_name)
+
+        # Ensure coordinates have the correct dimensions
+        for coord_name, coord_var in result.coords.items():
+            if coord_name in self.obj.coords:
+                original_dims = self.obj.coords[coord_name].dims
+                new_dims = tuple(window_dim.get(dim, dim) for dim in original_dims)
+                
+                # Flatten the dimensions if they are tuples
+                if isinstance(coord_var.dims[0], tuple):
+                    new_dims = tuple(d for dim_tuple in coord_var.dims for d in (dim_tuple if isinstance(dim_tuple, tuple) else [dim_tuple]))
+                
+                # Compute the new coordinate values
+                if len(new_dims) == 1:
+                    # If the new coordinate is 1D, just use the values
+                    result[coord_name] = (new_dims, coord_var.values)
+                else:
+                    # If the new coordinate is multi-dimensional, compute the mean or another appropriate function
+                    coord_func = self.coord_func.get(coord_name, duck_array_ops.mean)
+                    coarsened_coord = coord_var.variable.coarsen(
+                        {d: self.windows[d] for d in window_dim if d in coord_var.dims},
+                        coord_func,
+                        self.boundary,
+                        self.side,
+                    )
+                    result[coord_name] = (new_dims, coarsened_coord)
+                
+                result = result.set_coords(coord_name)
+
         if isinstance(self.obj, DataArray):
             return self.obj._from_temp_dataset(result)
         else:
